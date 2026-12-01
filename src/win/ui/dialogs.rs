@@ -421,7 +421,7 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             let chosen = text_of(lp as HWND);
             with_state(|s| {
                 if let Some(combo) = s.q.combo.as_mut() {
-                    combo.2 = chosen;
+                    combo.2 = control::combo_value(&chosen).to_owned();
                 }
             });
         }

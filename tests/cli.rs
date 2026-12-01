@@ -265,7 +265,7 @@ fn a_check_installs_and_status_looks_only_at_the_disk() {
 
     host.remote.reset();
     let ran = tss(&host, "status");
-    expect(&ran, 0, &["Skills folder: ", "Last check: just now. Checked every ", "(the default).", "    alpha: Installed", "Local check: "]);
+    expect(&ran, 0, &["Skills folder: ", "Last check: just now. Sync every ", "(the default).", "    alpha: Installed", "Local check: "]);
     assert!(ran.err.is_empty(), "{ran:?}");
 
     host.world.write("alpha/SKILL.md", "mine\n");
@@ -607,7 +607,7 @@ fn repositories_are_added_once_and_named_unambiguously() {
 
     host.remote.seed_standard(REPO);
     let ran = tss(&host, "add o/fixtures --every 6h --yes");
-    expect(&ran, 0, &["Added o/fixtures as 'o-fixtures'. Checked every 6 hours.", "tss check o-fixtures"]);
+    expect(&ran, 0, &["Added o/fixtures as 'o-fixtures'. Sync every 6 hours.", "tss check o-fixtures"]);
     let config = host.config();
     assert_eq!(config.sources().len(), 1);
     assert_eq!(config.sources()[0].interval.map(|i| i.to_string()), Some("6h".to_string()));

@@ -110,6 +110,7 @@ pub fn status(record: &LooseSourceState, current: &crate::source::DestinationBin
     if record.binding() != current {
         return Err("the loose destination binding changed".into());
     }
+    current.check_layout()?;
     let leaf = record.leaf(name).ok_or("file is not recorded")?;
     let version = leaf.installed.as_ref().filter(|_| !leaf.interrupted()).ok_or("file has an interrupted change")?;
     let dir = current.directory();

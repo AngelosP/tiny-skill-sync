@@ -22,8 +22,8 @@ use std::time::Instant;
 use crate::board::{Board, Health, Level, Row, SourceView, capitalized, preview_source_view, previewed_plugins, recorded_plugin_rows, source_label};
 use crate::config::{Config, Paths};
 use crate::engine::{
-    Access, DiffReport, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, ResolveReport, SkillFacts, Stamp, StartupReport,
-    SyncOptions, SyncReport, VerifyReport, Which,
+    Access, CheckTarget, DiffReport, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, ResolveReport, SkillFacts, Stamp,
+    StartupReport, SyncOptions, SyncReport, VerifyReport, Which,
 };
 use crate::interval::{Interval, UnixSecs};
 use crate::location::{Location, Target};
@@ -61,8 +61,8 @@ pub enum Job {
     Look,
     /// The timer: check the repositories whose time has come. Never a look at the disk first.
     Poll,
-    /// The user asked: look at the disk, then check every enabled repository (`None`) or one.
-    Check(Option<String>),
+    /// Look at the disk, then check the selected source or lane; `None` checks everything.
+    Check(Option<CheckTarget>),
     PreviewSource(Arc<DraftInput>),
     /// Save the reviewed location; with `true`, approve the reviewed plugins after the save.
     SaveSource(Arc<DraftInput>, Arc<PreviewSnapshot>, Box<SourceConfig>, bool),
@@ -287,14 +287,22 @@ pub(crate) fn remove_source(engine: &mut Engine, cfg: &Config, id: &str, delete_
 }
 
 impl Job {
+    pub fn check_source(id: String) -> Self {
+        Self::Check(Some(CheckTarget::Source(id)))
+    }
+
+    pub fn check_lane(id: String) -> Self {
+        Self::Check(Some(CheckTarget::Lane(id)))
+    }
+
     pub fn shows_work(&self) -> bool {
         !matches!(self, Job::LoadSettings | Job::Look | Job::Flush | Job::Plan | Job::Diff { .. } | Job::PreviewSource(_) | Job::SaveSource(..))
     }
 
     fn target(&self) -> Option<&str> {
         match self {
-            Job::Check(Some(id))
-            | Job::DeleteGone(id)
+            Job::Check(Some(target)) => Some(target.id()),
+            Job::DeleteGone(id)
             | Job::Resolve { repo: id, .. }
             | Job::ResolvePlugin { repo: id, .. }
             | Job::Remove { repo: id, .. }
@@ -316,6 +324,18 @@ impl Job {
             _ => None,
         }
     }
+}
+
+/// Applied at every settings handoff while queued, and again against the worker's reload before starting.
+fn check_still_current(target: &CheckTarget, before: &Config, after: &Config) -> bool {
+    let active = |cfg: &Config| cfg.repos().iter().any(|r| target.includes(r));
+    let id = target.id();
+    active(before)
+        && active(after)
+        && before.lanes_of(id) == after.lanes_of(id)
+        && before.find_source(id).zip(after.find_source(id)).is_some_and(|(old, new)| {
+            old.id == new.id && old.effective_policy(before.global()).is_ok_and(|policy| new.effective_policy(after.global()) == Ok(policy))
+        })
 }
 
 /// Where settings live. Portable companion files are probed on the worker; local config is loaded there at start
@@ -670,7 +690,9 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
         run().map(Answer::AppUpdate).map_err(EngineError::Failed)
     } else if target.is_some_and(|id| {
         moved
-            || if matches!(order.job, Job::Remove { .. }) {
+            || if let Job::Check(Some(selected)) = &order.job {
+                !check_still_current(selected, &order.cfg, &cfg)
+            } else if matches!(order.job, Job::Remove { .. }) {
                 order.cfg.find_source(id).is_none() || cfg.find_source(id) != order.cfg.find_source(id)
             } else {
                 order.cfg.find(id).is_none() || cfg.find(id) != order.cfg.find(id)
@@ -694,8 +716,8 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
                 engine.retain_plugin_attention_rows(&order.plugin_rows);
                 engine.sync(&cfg, &Which::Due, &SyncOptions::default(), cancel).map(|sync| Answer::Checked { verified: None, sync })
             }
-            Job::Check(which) => engine.verify(&cfg, Access::Write).and_then(|verified| {
-                let which = which.as_ref().map_or(Which::All, |id| Which::One(id.clone()));
+            Job::Check(target) => engine.verify_scoped(&cfg, Access::Write, target.as_ref()).and_then(|verified| {
+                let which = target.clone().map_or(Which::All, Which::Selected);
                 let sync = engine.sync(&cfg, &which, &SyncOptions::default(), cancel)?;
                 Ok(Answer::Checked { verified: Some(verified), sync })
             }),
@@ -725,23 +747,28 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
             Job::AppUpdate(_) | Job::ScheduledUpdate | Job::InstallOnQuit { .. } => unreachable!("release jobs are handled separately"),
         }
     };
+    let reported = || {
+        cfg.repos().iter().filter(|r| match &order.job {
+            Job::Check(Some(target)) => matches!(result, Ok(Answer::Checked { .. })) && target.includes(r),
+            _ => true,
+        })
+    };
     Done {
         job: order.job.clone(),
         next_wake: engine.next_wake(&cfg),
-        last_checks: cfg.repos().iter().filter_map(|r| engine.last_check(&r.id).map(|at| (r.id.clone(), at))).collect(),
-        kept: cfg.repos().iter().map(|r| (r.id.clone(), engine.kept(&r.id))).collect(),
-        facts: cfg.repos().iter().filter(|r| r.kind != SourceKind::Plugins).map(|r| (r.id.clone(), engine.facts(&r.id))).collect(),
+        last_checks: reported().filter_map(|r| engine.last_check(&r.id).map(|at| (r.id.clone(), at))).collect(),
+        kept: reported().map(|r| (r.id.clone(), engine.kept(&r.id))).collect(),
+        facts: reported().filter(|r| r.kind != SourceKind::Plugins).map(|r| (r.id.clone(), engine.facts(&r.id))).collect(),
         plugin_records: if matches!(result, Ok(Answer::Started(_) | Answer::Looked(_) | Answer::Checked { .. } | Answer::PluginResolved(_))) {
-            cfg.repos()
-                .iter()
+            reported()
                 .filter(|r| r.kind == SourceKind::Plugins)
                 .map(|r| (r.id.clone(), engine.plugin_record(r).map(recorded_plugin_rows).unwrap_or_default()))
                 .collect()
         } else {
             Vec::new()
         },
-        lists_nothing: cfg.repos().iter().map(|r| (r.id.clone(), engine.lists_nothing(&r.id))).collect(),
-        private: cfg.repos().iter().map(|r| (r.id.clone(), engine.needs_token(&r.id))).collect(),
+        lists_nothing: reported().map(|r| (r.id.clone(), engine.lists_nothing(&r.id))).collect(),
+        private: reported().map(|r| (r.id.clone(), engine.needs_token(&r.id))).collect(),
         stamp: engine.state_stamp(),
         settings,
         config_saves,
@@ -1146,6 +1173,9 @@ impl App {
         }
         self.queue.retain(|job| {
             job.target().is_none_or(|repo| {
+                if let Job::Check(Some(target)) = job {
+                    return !moved && check_still_current(target, &self.cfg, cfg);
+                }
                 if matches!(job, Job::Remove { .. }) {
                     return !moved
                         && self
@@ -1217,7 +1247,7 @@ impl App {
         self.next_wake
     }
 
-    /// The stamp of `state.json` as the last job left it. Another stamp on disk means another program changed it.
+    /// The last state stamp covering all lanes. A scoped check does not acknowledge the home watcher's global look.
     pub fn state_stamp(&self) -> Option<Stamp> {
         self.state_stamp
     }
@@ -1238,7 +1268,7 @@ impl App {
         let covered = match &job {
             Job::Poll | Job::Check(Some(_)) => has(&self.queue, |j| *j == Job::Check(None)),
             // The first look after sign-in is still to come, and it looks anyway.
-            Job::Look => self.sign_in_wait || has(&self.queue, |j| matches!(j, Job::Startup | Job::Look | Job::Check(_))),
+            Job::Look => self.sign_in_wait || has(&self.queue, |j| matches!(j, Job::Startup | Job::Look | Job::Check(None))),
             Job::Plan => !self.queue.is_empty(),
             _ => false,
         };
@@ -1389,6 +1419,12 @@ impl App {
                 }
             }
             Ok(answer) => {
+                // Only a completed global look can acknowledge changes on behalf of every lane.
+                if matches!(answer, Answer::Started(_) | Answer::Looked(_))
+                    || (job == Job::Check(None) && matches!(answer, Answer::Checked { verified: Some(_), .. }))
+                {
+                    self.state_stamp = done.stamp;
+                }
                 if !matches!(
                     answer,
                     Answer::Flushed
@@ -1435,12 +1471,7 @@ impl App {
                                 match approved {
                                     Ok(()) => {
                                         settled.feedback = Some(format!("Added {label} [{id}]."));
-                                        // Any lane but the plugins one checks the whole source.
-                                        let lanes = self.cfg.lanes_of(&id);
-                                        if let Some(lane) = lanes.iter().find(|r| r.kind != SourceKind::Plugins).or(lanes.first()) {
-                                            let lane = lane.id.clone();
-                                            self.want(Job::Check(Some(lane)));
-                                        }
+                                        self.want(Job::check_source(id));
                                     }
                                     Err(why) => {
                                         self.board.say(now, Level::Error, why.clone());
@@ -1544,7 +1575,7 @@ impl App {
                     // A lane that syncs again, because its source or its type was turned back on, is checked now.
                     for r in save.after.repos() {
                         if r.enabled && save.before.find(&r.id).is_none_or(|old| !old.enabled) {
-                            self.want(Job::Check(Some(r.id.clone())));
+                            self.want(Job::check_lane(r.id.clone()));
                         }
                     }
                 }
@@ -1566,7 +1597,6 @@ impl App {
         for (id, needs_token) in &done.private {
             self.board.note_private(id, *needs_token);
         }
-        self.state_stamp = done.stamp;
         if job == Job::Poll {
             self.hold(now + MIN_POLL_GAP);
         }
@@ -2058,8 +2088,8 @@ mod tests {
         done.config_saves = vec![ConfigSave { before, after: after.clone(), portable: false, revert_on_failure: false }.outcome(Ok(()))];
         app.finish(done, 10);
         assert_eq!(app.cfg, after);
-        assert!(app.queue.contains(&Job::Check(Some(agents))), "the lane turned on is checked: {:?}", app.queue);
-        assert!(!app.queue.contains(&Job::Check(Some(skills))), "a lane that was on already waits for its schedule");
+        assert!(app.queue.contains(&Job::check_lane(agents)), "the lane turned on is checked: {:?}", app.queue);
+        assert!(!app.queue.contains(&Job::check_lane(skills)), "a lane that was on already waits for its schedule");
     }
 
     fn app_update_done(job: Job, generation: u64, result: Result<Answer, EngineError>) -> Done {

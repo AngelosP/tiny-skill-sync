@@ -166,7 +166,7 @@ impl Engine {
                     }
                 }
                 _ => match s.state.loose_sources().get(&lane.id) {
-                    Some(r) if r.poll.source != source_key(lane) => return None,
+                    Some(r) if r.poll.source != source_key(lane) || r.binding().check_layout().is_err() => return None,
                     Some(r) => r.poll.etag.clone()?,
                     None => s.state.lane_poll(lane)?.etag.clone()?,
                 },

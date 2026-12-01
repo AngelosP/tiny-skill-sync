@@ -500,7 +500,7 @@ function Test-Mixed {
         $stateHash = Get-BlobId $firstState
         $preview = Tss $c @('add', $agentsUrl, '--preview') $first
         Check 'CLI preview names the type, match and exact existing destination without writing' (
-            $preview.Code -eq 0 -and $preview.Text -match '(?m)^Agents: Sync on\r?$' -and $preview.Text -match '(?m)^  review\.agent\.md\b.*: will sync\r?$' -and $preview.Text.Contains("Destination: $nested") -and
+            $preview.Code -eq 0 -and $preview.Text -match '(?m)^Agents: Sync on\r?$' -and $preview.Text -match '(?m)^  review\.agent\.md\b.*: will sync\r?$' -and $preview.Text -match ('(?m)^\s*Destination: ' + [regex]::Escape($first.TSS_AGENTS_DIR) + '\r?$') -and
             (Get-BlobId $configFile) -eq $configHash -and (Get-BlobId $firstState) -eq $stateHash -and (Get-Entries $nested) -eq 'personal.agent.md,review.agent.md'
         )
         if ((Tss $c @('portable') $first).Code -ne 0) { throw 'could not export the Skills folder source' }
@@ -539,7 +539,14 @@ function Test-Mixed {
             $ask = Wait-Live { $d = Find-Ask $c.Tray; if ($d -ne [IntPtr]::Zero) { $d } } 'the Add source question' 10
             Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) $Url
             Click-Ui $ask $AskPanel $AskId.Ok
-            [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'the read-only source preview' 60)
+            [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'the read-only source preview' 60 -Explain {
+                $info = Read-Ui $win $UiPanel.Page $UiId.InfoText
+                $dialog = Find-Ask $c.Tray
+                $detail = if ($dialog -ne [IntPtr]::Zero -and (Read-Ui $dialog $AskPanel $AskId.Heading) -eq 'Add source') {
+                    "; Add source hint: '$(Read-Ui $dialog $AskPanel $AskId.Hint)'"
+                } else { '; no open Add source question' }
+                "$(& $trayShowed); preview detail: '$info'$detail"
+            })
             Read-SourcePage $win
         }
         # What the tray showed instead of an installation: its status line (a refused click says why there), the page
@@ -655,20 +662,21 @@ function Test-Mixed {
             -not ($shared.global -and $shared.global.types) -and $agentLane -and $ruleLane
         ) ($shared | ConvertTo-Json -Depth 6 -Compress)
         $ambiguous = Tss $c @('check', $c.Repo) $first
-        $adopt = Tss $c @('check', $agentId) $first
+        $installAgent = Tss $c @('check', $agentId) $first
         $rules = Tss $c @('check', $ruleId) $first
-        Check 'CLI needs exact IDs and adopts the repo-namespaced agent' (
-            $ambiguous.Code -eq 3 -and $ambiguous.Text -match 'use the id' -and $adopt.Code -eq 0 -and
-            $adopt.Text -match 'Now managing review.agent.md' -and $rules.Code -eq 0
-        ) "exit $($ambiguous.Code), $($adopt.Code), $($rules.Code)"
+        Check 'CLI needs exact IDs and installs the agent in the root despite a matching nested copy' (
+            $ambiguous.Code -eq 3 -and $ambiguous.Text -match 'use the id' -and $installAgent.Code -eq 0 -and
+            $installAgent.Text -match 'Installed review\.agent\.md' -and $rules.Code -eq 0
+        ) "exit $($ambiguous.Code), $($installAgent.Code), $($rules.Code)"
         Check 'both profiles have only the expected files in all three destinations' (
-            (Get-Entries $first.TSS_AGENTS_DIR) -eq (Split-Path -Leaf $nested) -and (Get-Entries $nested) -eq 'personal.agent.md,review.agent.md' -and
+            (Get-Entries $first.TSS_AGENTS_DIR) -eq ((@($repoName, 'review.agent.md') | Sort-Object) -join ',') -and (Get-Entries $nested) -eq 'personal.agent.md,review.agent.md' -and
+            [IO.File]::ReadAllText((Join-Path $first.TSS_AGENTS_DIR 'review.agent.md')) -ceq $agent -and
             (Get-Entries $second.TSS_AGENTS_DIR) -eq 'review.agent.md' -and [IO.File]::ReadAllText($flatAgent) -ceq $agent -and
             (Get-Entries $first.TSS_INSTRUCTIONS_DIR) -eq 'style.instructions.md' -and (Get-Entries $second.TSS_INSTRUCTIONS_DIR) -eq 'style.instructions.md' -and
             [IO.File]::ReadAllText($flatRule) -ceq $rule -and [IO.File]::ReadAllText((Join-Path $first.TSS_INSTRUCTIONS_DIR 'style.instructions.md')) -ceq $rule -and
             (Get-Entries $first.TSS_SKILLS_DIR) -eq 'starter' -and (Get-Entries $second.TSS_SKILLS_DIR) -eq 'starter'
         ) "first: $(Get-Entries $first.TSS_AGENTS_DIR) | $(Get-Entries $first.TSS_INSTRUCTIONS_DIR); second: $(Get-Entries $second.TSS_AGENTS_DIR) | $(Get-Entries $second.TSS_INSTRUCTIONS_DIR)"
-        Check 'the adopted copy, local skill edit and handwritten neighbor retain their exact bytes' (
+        Check 'the nested copy, local skill edit and handwritten neighbor retain their exact bytes' (
             (Get-BlobId $existing) -eq $existingHash -and (Get-BlobId $neighbor) -eq $neighborHash -and [IO.File]::ReadAllText($localSkill) -ceq $edit
         )
         $a = [IO.File]::ReadAllText($firstState) | ConvertFrom-Json
@@ -677,7 +685,7 @@ function Test-Mixed {
         Check 'shared IDs, independent ownership and work folders' (
             $a.version -eq 3 -and $b.version -eq 3 -and $null -ne $a.repos.$skillsId -and $null -ne $b.repos.$skillsId -and
             $a.skills_dir -eq $first.TSS_SKILLS_DIR -and $b.skills_dir -eq $second.TSS_SKILLS_DIR -and
-            $a.loose_sources.$agentLane.binding.root -eq $first.TSS_AGENTS_DIR -and $a.loose_sources.$agentLane.binding.child -eq (Split-Path -Leaf $nested) -and
+            $a.loose_sources.$agentLane.binding.root -eq $first.TSS_AGENTS_DIR -and -not $a.loose_sources.$agentLane.binding.child -and
             $b.loose_sources.$agentLane.binding.root -eq $second.TSS_AGENTS_DIR -and -not $b.loose_sources.$agentLane.binding.child -and
             $a.loose_sources.$ruleLane.binding.root -eq $first.TSS_INSTRUCTIONS_DIR -and $b.loose_sources.$ruleLane.binding.root -eq $second.TSS_INSTRUCTIONS_DIR -and
             (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $first.TSS_AGENTS_DIR) '.tss-leaf-work\.owner')) -and
@@ -1511,35 +1519,45 @@ function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [str
     $margin = & $px 6
     $x = $pb[0] + $margin
     $below = if ($hero) { [TssLive]::GetDlgItem($Window, $UiPanel.Nav) } else { $panel }
+    # At fractional DPI the last pixel of a centred swatch can fall on the first source.
+    # Use the measured empty space to the left of the row instead.
+    $gutter = if ($hero) {
+        $row = Get-Ui $Window $UiPanel.Nav $UiId.NavRepo
+        [int](([TssLive]::Bounds($row) -split ',')[0]) - $pb[0]
+    } else { & $px 12 }
+    $paperW = [math]::Min($size, $gutter)
+    if ($paperW -lt 1) { Check $what $false "no clear gutter ($gutter px)"; return }
+    $paperX = $pb[0] + [int][math]::Floor($gutter / 2)
     # At 14 DIPs from the right, paint::hill puts the first two ridges about 5 and 37 DIPs down.
     # The 4-DIP swatch at 20 is between them and outside even the narrow diff's rightmost button.
     $spots = @(
         [pscustomobject]@{ Name = 'sky'; X = $x; Y = [int][math]::Floor(($lb[1] + $lb[3]) / 2); H = $size; Panel = $panel },
-        [pscustomobject]@{ Name = 'content'; X = $x; Y = $bottom + $margin; H = $size; Panel = $below },
+        [pscustomobject]@{ Name = 'content'; X = $paperX; Y = $bottom + $margin; H = $size; Panel = $below },
         [pscustomobject]@{ Name = 'hill'; X = $pb[2] - (& $px 14); Y = $pb[1] + (& $px 20); H = $size; Panel = $panel },
         [pscustomobject]@{ Name = 'last band row'; X = $x; Y = $bottom - 1; H = 1; Panel = $panel },
-        [pscustomobject]@{ Name = 'first content row'; X = $x; Y = $bottom; H = 1; Panel = $below }
+        [pscustomobject]@{ Name = 'first content row'; X = $paperX; Y = $bottom; H = 1; Panel = $below }
     )
     foreach ($s in $spots) {
-        $sx = $s.X - [int][math]::Floor($size / 2)
+        $sw = if ($s.Name -in 'content', 'first content row') { $paperW } else { $size }
+        $sx = $s.X - [int][math]::Floor($sw / 2)
         $sy = $s.Y - [int][math]::Floor($s.H / 2)
         $box = [int[]](([TssLive]::Bounds($s.Panel)) -split ',')
-        if ($sx -lt $box[0] -or $sx + $size -gt $box[2] -or $sy -lt $box[1] -or $sy + $s.H -gt $box[3] -or
-            $sx -lt $w[0] -or $sx + $size -gt $w[2] -or $sy -lt $w[1] -or $sy + $s.H -gt $w[3] -or
+        if ($sx -lt $box[0] -or $sx + $sw -gt $box[2] -or $sy -lt $box[1] -or $sy + $s.H -gt $box[3] -or
+            $sx -lt $w[0] -or $sx + $sw -gt $w[2] -or $sy -lt $w[1] -or $sy + $s.H -gt $w[3] -or
             ($s.Name -in 'sky', 'hill' -and $sy + $s.H -gt $bottom)) {
             Check $what $false "$($s.Name) sample outside its area: $sx,$sy"; return
         }
         foreach ($o in (Get-Layout $s.Panel | Where-Object { $_.Shown })) {
             $cx = $box[0] + $o.X
             $cy = $box[1] + $o.Y
-            if ($sx -lt $cx + $o.W -and $sx + $size -gt $cx -and $sy -lt $cy + $o.H -and $sy + $s.H -gt $cy) {
+            if ($sx -lt $cx + $o.W -and $sx + $sw -gt $cx -and $sy -lt $cy + $o.H -and $sy + $s.H -gt $cy) {
                 Check $what $false "$($s.Name) sample overlaps control $($o.Id)"; return
             }
         }
         $leftPx = $sx - $w[0]
         $topPx = $sy - $w[1]
-        $s | Add-Member -NotePropertyName Rgb -NotePropertyValue ([TssLive]::Mean($Shot.Path, $leftPx, $topPx, $size, $s.H))
-        $s | Add-Member -NotePropertyName Varies -NotePropertyValue ([TssLive]::Contrast($Shot.Path, $leftPx, $topPx, $size, $s.H))
+        $s | Add-Member -NotePropertyName Rgb -NotePropertyValue ([TssLive]::Mean($Shot.Path, $leftPx, $topPx, $sw, $s.H))
+        $s | Add-Member -NotePropertyName Varies -NotePropertyValue ([TssLive]::Contrast($Shot.Path, $leftPx, $topPx, $sw, $s.H))
         $s | Add-Member -NotePropertyName At -NotePropertyValue "$leftPx,$topPx"
     }
     $sky, $content, $hill, $last, $first = $spots
@@ -1701,6 +1719,14 @@ function Test-ListSplitter($c, [IntPtr]$Window, [switch]$Diff) {
         Check "${state}: hovering and leaving do not change its width" ($before -eq $overList -and $before -eq (Get-Width $nav)) "list $before, $overList, $(Get-Width $nav) px"
 
         $size = [TssLive]::Client($splitter) -split ','
+        $thin = [TssLive]::DividerWidth($splitter)
+        Move-Pointer $splitter
+        $maxThin = [math]::Ceiling($dpi / 96)
+        $lit = Wait-Maybe { $ink = [TssLive]::DividerWidth($splitter); if ($ink -gt $maxThin) { $ink } } 3
+        Check "${state}: the whole divider widens on hover, with no resting grip or change of list width" (
+            $thin -ge 1 -and $thin -le $maxThin -and $lit -gt $maxThin -and (Get-Width $nav) -eq $before
+        ) "continuous centred width: rest $thin; hover $lit"
+        Move-Pointer $pane
         $x = [int]([int]$size[0] / 2)
         $y = [int]([int]$size[1] / 2) -shl 16
         $press = [IntPtr]($y -bor $x)
@@ -1995,6 +2021,13 @@ function Test-Ui {
         $tray = $null
         $dot = [string][char]0x00B7
 
+        # Stage the second source before the first preview can cache the run branch's root listing.
+        $longFolder = 'a-folder-with-a-rather-long-name-for-the-layout/and-a-second-level-that-keeps-on-going'
+        $longSkill = 'a-skill-whose-name-is-long-as-well'
+        $longPath = "$longFolder/$longSkill/SKILL.md"
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = $longPath; Text = "---`nname: $longSkill`ndescription: Layout fixture`n---`nFixture skill.`n" }) 'long-name layout fixture')
+        [void](Wait-Live { (Get-PublicFiles $c.Repo $c.Branch '').Contains($longPath) } 'the public branch-root listing to show the long-name fixture' 150 15000)
+
         # ---- the first start: nothing is set up, so the window opens by itself, on the welcome page
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $tray = Start-Tray $c
@@ -2023,7 +2056,7 @@ function Test-Ui {
         $folder = Wait-Maybe { Read-Ui $win $UiPanel.Page $UiId.SkillsDir } 5
         Check 'Settings shows the skills folder the app was given' ($folder -eq $c.Skills) $folder
         $default = Read-Ui $win $UiPanel.Page $UiId.DefaultEvery
-        Check 'the default check interval is 1 day' ($default -eq '1 day') $default
+        Check 'the default Sync every interval is 1 day' ($default -match '^Sync every\r?\n1 day$') $default
         # The saved token is shared by every copy of the app, so either way is right; what is shown must agree with it.
         $token = Read-Ui $win $UiPanel.Page $UiId.TokenText
         $save = Read-Ui $win $UiPanel.Page 323
@@ -2076,16 +2109,26 @@ function Test-Ui {
         $note = Read-Ui $ask $AskPanel $AskId.Note
         Check 'it has no box for a token; a note says private repositories work by themselves' ($note -like 'Private repositories work automatically*' -and $said -notmatch 'Use my token|Private repository$') $note
         Check 'it asks for the location only: no type picker, as the app finds every type' ($null -eq (Read-Ui $ask $AskPanel $AskId.Choice) -and (Read-Ui $ask $AskPanel $AskId.Label) -eq 'GitHub repository, branch or folder') (Read-Ui $ask $AskPanel $AskId.Label)
-        Check 'it offers how often to check, starting at the default' ((Read-Ui $ask $AskPanel $AskId.Combo) -eq 'Default (1 day)') (Read-Ui $ask $AskPanel $AskId.Combo)
+        Check 'the Add question names the schedule and its current value' (
+            (Read-Ui $ask $AskPanel $AskId.ComboLabel) -ceq 'Sync every' -and
+            (Read-Ui $ask $AskPanel $AskId.Combo) -cmatch '^Sync every\r?\nDefault \(1 day\)$'
+        ) (Read-Ui $ask $AskPanel $AskId.Combo)
         Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) (Get-Address $c)
         $hint = Wait-Maybe { $t = Read-Ui $ask $AskPanel $AskId.Hint; if ($t -eq "$($c.Repo) $dot $($c.Ref)/skills (GitHub tells where the branch name ends)") { $t } } 5
         Check 'as the address is typed, the question says what it reads it as' ($null -ne $hint) (Read-Ui $ask $AskPanel $AskId.Hint)
         $askArea = [System.Windows.Forms.Screen]::FromHandle($ask).WorkingArea
         $askBox = [int[]]([TssLive]::Bounds($ask) -split ',')
-        Check 'the Add source question fits in the work area' ($askBox[1] -ge $askArea.Top -and $askBox[3] -le $askArea.Bottom) (
-            "window $($askBox -join ','); work area top $($askArea.Top), bottom $($askArea.Bottom)")
+        Check 'the Add source question fits in the work area' (
+            $askBox[0] -ge $askArea.Left -and $askBox[2] -le $askArea.Right -and $askBox[1] -ge $askArea.Top -and $askBox[3] -le $askArea.Bottom
+        ) "window $($askBox -join ','); work area $askArea"
         $pane = [TssLive]::GetDlgItem($ask, $AskPanel)
         $paneBox = [int[]]([TssLive]::Bounds($pane) -split ',')
+        $labelBox = [int[]]([TssLive]::Bounds((Get-Ui $ask $AskPanel $AskId.ComboLabel)) -split ',')
+        $comboBox = [int[]]([TssLive]::Bounds((Get-Ui $ask $AskPanel $AskId.Combo)) -split ',')
+        Check 'the schedule label and choice are aligned and do not overlap' (
+            $labelBox[0] -eq $comboBox[0] -and $labelBox[3] -le $comboBox[1] -and
+            $labelBox[0] -ge $paneBox[0] -and $labelBox[2] -le $paneBox[2] -and $comboBox[2] -le $paneBox[2]
+        ) "label $($labelBox -join ','); choice $($comboBox -join ',')"
         $shows = { param($id)
             $box = [int[]]([TssLive]::Bounds((Get-Ui $ask $AskPanel $id)) -split ',')
             $box[1] -ge $paneBox[1] -and $box[3] -le $paneBox[3]
@@ -2121,7 +2164,7 @@ function Test-Ui {
             (Test-SourceSettingsEditable $win) -and
             $previewRows.Count -eq 3 -and @($previewRows | Where-Object { $_.Tag -ne 'Preview' -or $_.Buttons.Count }).Count -eq 0 -and
             ($previewRows.Name -join ',') -eq 'alpha,beta,gamma' -and
-            $null -eq (Read-Ui $win $UiPanel.Page $UiId.More) -and
+            $null -eq (Read-Ui $win $UiPanel.Page $UiId.More) -and $null -eq (Read-Ui $win $UiPanel.Page $UiId.CheckNow) -and
             (Get-Entries $c.Skills) -eq '' -and @(Read-Nav $win).Count -eq 0
         ) "$(Get-Entries $c.Skills); $(@(Read-Nav $win).Count) source(s)"
         Check 'the preview switch text says Keep in sync: Off' (
@@ -2182,6 +2225,8 @@ function Test-Ui {
             (Read-Ui $win $UiPanel.Page $UiId.SectionKind) -eq 'Skills (3), expanded.' -and
             $null -ne (Read-Ui $win $UiPanel.Page $UiId.Skill)
         )
+        $head = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SectionWhat)) -split ',')
+        Check 'the collapsed section is a full card row' ([math]::Abs($head[3] - $head[1] - 56 * [TssLive]::GetDpiForWindow($win) / 96) -le 1)
         Expand-SourceSections $win
         $types = @(0..3 | ForEach-Object { (Read-Ui $win $UiPanel.Page ($UiId.SourceType + $_)) -replace "`r?`n", ' / ' })
         Check 'its What to sync card follows Settings for every type, repo-specific items and folder rules' (
@@ -2194,8 +2239,8 @@ function Test-Ui {
         Note ('the skills: ' + (($skills | ForEach-Object { "$($_.Name) / $($_.Tag)" }) -join ' ;; '))
         Check 'alpha, beta and gamma each show installed status and facts without repair buttons' ((($skills | ForEach-Object { $_.Name }) -join ',') -eq 'alpha,beta,gamma' -and @($skills | Where-Object { $_.Tag -notmatch '^(Installed|Up to date)$' -or -not $_.Facts -or $_.Buttons.Count }).Count -eq 0)
         Check 'the skills are on disk, equal to upstream' ((Compare-WithUpstream $c.Skills $c.Repo $c.Ref 'skills').Count -eq 0)
-        Check 'Check every shows the default, and Keep in sync is on' (
-            (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Check every\r?\nDefault \(1 day\)$' -and
+        Check 'Sync every shows the default, and Keep in sync is on' (
+            (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Sync every\r?\nDefault \(1 day\)$' -and
             (Get-Checked $win $UiPanel.Page $UiId.Enabled)
         ) (Read-Ui $win $UiPanel.Page $UiId.Every)
         $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Title -eq 'All skills are up to date') { $h } } 8
@@ -2203,8 +2248,10 @@ function Test-Ui {
         $pic = Save-Shot $win '05-installed'
         $sourceBox = [int[]](([TssLive]::Bounds((Get-Ui $win $UiPanel.Nav $UiId.NavRepo))) -split ',')
         $sourceDpi = [int][TssLive]::GetDpiForWindow($win)
-        Check 'the source list entry uses two lines at this display scale' (
-            [math]::Abs(($sourceBox[3] - $sourceBox[1]) - 56 * $sourceDpi / 96) -le 1
+        $listBox = [int[]]([TssLive]::Bounds([TssLive]::GetDlgItem($win, $UiPanel.Nav)) -split ',')
+        Check 'the first source is a single navigation row with no heading above it' (
+            [math]::Abs(($sourceBox[3] - $sourceBox[1]) - 36 * $sourceDpi / 96) -le 1 -and
+            [math]::Abs(($sourceBox[1] - $listBox[1]) - 5 * $sourceDpi / 96) -le 1
         ) "$($sourceBox[3] - $sourceBox[1]) px at $sourceDpi dpi"
         Test-Painted $pic $win 'a repository added' @(@($UiPanel.Hero, $UiId.HeroTitle), @($UiPanel.Hero, $UiId.Sync), @($UiPanel.Nav, $UiId.NavRepo), @($UiPanel.Nav, $UiId.NavSettings), @($UiPanel.Page, $UiId.Title), @($UiPanel.Page, $UiId.Every), @($UiPanel.Page, $UiId.Skill))
         Test-Layout $win 'a repository added'
@@ -2217,12 +2264,12 @@ function Test-Ui {
         Check 'Activity tells what was done' ($notes -match 'alpha' -or $notes -match 'nstalled') (Read-Panel $win $UiPanel.Page)
         [void](Save-Shot $win '06-activity')
 
-        # ---- Check every, of the repository and the default
+        # ---- Sync every, of the repository and the default
         Open-Repo $win 0
         Choose-Ui $win $UiPanel.Page $UiId.Every '12 hours'
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.sources[0].interval -eq '12h') { $x } } 8
-        Check 'choosing 12 hours in "Check every" is saved for that repository, and shown' (
-            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Check every\r?\n12 hours$'
+        Check 'choosing 12 hours in "Sync every" is saved for that repository, and shown' (
+            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Sync every\r?\n12 hours$'
         ) (Read-Ui $win $UiPanel.Page $UiId.Every)
         $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Sub -like "3 skills from 1 source $dot checked * $dot next check in *") { $h } } 5
         Check 'once the user does something else, the top of the window sums up: the skills, when they were checked, the next check' ($null -ne $hero) ((Read-Hero $win).Sub)
@@ -2258,7 +2305,7 @@ function Test-Ui {
         Choose-Ui $win $UiPanel.Page $UiId.Every 'Default (6 hours)'
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not $x.sources[0].interval) { $x } } 8
         Check 'choosing "Default (6 hours)" makes the repository follow the default' (
-            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Check every\r?\nDefault \(6 hours\)$'
+            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Sync every\r?\nDefault \(6 hours\)$'
         ) (Read-Ui $win $UiPanel.Page $UiId.Every)
 
         # ---- Keep in sync
@@ -2541,9 +2588,10 @@ function Test-Ui {
 
         # ---- failed checks: what the window says about each
         $c.Proxy.SetMode('api', 'close')
-        Click-Ui $win $UiPanel.Hero $UiId.Sync
+        Check 'Check now is on the saved source page' ((Read-Ui $win $UiPanel.Page $UiId.CheckNow) -ceq 'Check now')
+        Click-Ui $win $UiPanel.Page $UiId.CheckNow
         $nav = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -ge 1 -and $n[0].Sub -eq 'No connection') { $n[0] } } 30
-        Check 'with the network down, Sync now ends with the list saying "No connection"' ($null -ne $nav) (Show-Nav $win)
+        Check 'with the network down, Check now ends with the source saying "No connection"' ($null -ne $nav) (Show-Nav $win)
         $hero = Read-Hero $win
         Check 'the top of the window says the source can not be read, and why' ($hero.Title -match '^1 source can.t be read$' -and $hero.Sub -match 'connection') "$($hero.Title) / $($hero.Sub)"
         $lead = Read-Ui $win $UiPanel.Page $UiId.InfoLead
@@ -2678,26 +2726,25 @@ function Test-Ui {
             }
 
             # ---- a second source with a long folder name, in a narrow and a wide window
-            $longFolder = 'a-folder-with-a-rather-long-name-for-the-layout/and-a-second-level-that-keeps-on-going'
-            $longSkill = 'a-skill-whose-name-is-long-as-well'
-            $pin = Push-Upstream $c.Repo $c.Ref @(@{ Path = "$longFolder/$longSkill/SKILL.md"; Text = "---`nname: $longSkill`ndescription: Layout fixture`n---`nFixture skill.`n" }) 'long-name layout fixture'
-            $pushed = Get-Date
-            $published = Wait-Maybe { (Get-PublicCommit $c.Repo $c.Ref) -eq $pin } 90 5000
-            Check 'the long-name fixture reached the branch' ($null -ne $published)
-            # The preview just above read this branch's listing, and GitHub may answer the same request from its
-            # cache for 60 seconds (Cache-Control max-age=60), so the new folder is previewed after that.
-            $left = 65 - ((Get-Date) - $pushed).TotalSeconds
-            if ($null -ne $published -and $left -gt 0) { Start-Sleep -Seconds ([int][math]::Ceiling($left)) }
             Click-Ui $win $UiPanel.Nav $UiId.NavAdd
             $ask = Wait-Maybe { $d = Find-Ask $tray; if ($d -ne [IntPtr]::Zero) { $d } } 8
-            if ($null -ne $published -and $null -ne $ask) {
+            if ($null -ne $ask) {
                 Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) (Get-Address $c $longFolder)
-                Start-Sleep -Milliseconds 300
+                $combo = Get-Ui $ask $AskPanel $AskId.Combo
+                Click-RowAt $combo ([int]((Get-Width $combo) / 2))
+                $menu = Wait-Menu $tray
+                if ($menu -eq [IntPtr]::Zero) { throw 'The Add schedule menu did not open.' }
+                $index = [array]::IndexOf(@([TssLive]::MenuItems($menu)), '12 hours')
+                if ($index -lt 0) { Send-Key $menu $VK_ESCAPE; throw 'The Add schedule menu is missing 12 hours.' }
+                Choose-MenuItem $menu $index
+                $chosen = Wait-Maybe { [TssLive]::Focused($ask) -eq $combo -and [TssLive]::Text($combo) -cmatch '^Sync every\r?\n12 hours$' } 5
+                Check 'the focused schedule keeps its purpose and new value after a native menu choice' ($null -ne $chosen)
                 Click-Ui $ask $AskPanel $AskId.Ok
                 $offer = Wait-Maybe { if ((Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync') { $true } } 40
                 Check 'the long folder preview offers Add and keep in sync, with Keep in sync initially off' (
                     $null -ne $offer -and -not (Get-Checked $win $UiPanel.Page $UiId.Enabled)
                 ) ((Read-SourcePage $win) -replace '\s+', ' ')
+                Check 'the preview uses the interval selected in the Add question' ((Read-Ui $win $UiPanel.Page $UiId.Every) -cmatch '^Sync every\r?\n12 hours$')
                 if ($null -ne $offer) { Click-Ui $win $UiPanel.Page $UiId.ConfirmSource }
                 $two = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -eq 2 -and @($n | Where-Object { $_.Folder -eq $longFolder -and $_.Kinds -eq 'Skills 1' -and $_.Sub -eq 'Up to date' }).Count -eq 1) { $n } } 60
                 Check 'the list has one row per source, and the long one keeps its whole folder and branch in its accessible name' (
@@ -2723,6 +2770,20 @@ function Test-Ui {
                     Test-Painted $pic $win "a $($size[0]) window with a long folder name" $parts
                     Test-Layout $win "a $($size[0]) window with a long folder name"
                     Test-TabOrder $win "a $($size[0]) window with a long folder name"
+                    $comboBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.Every)) -split ',')
+                    $switchBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.Enabled)) -split ',')
+                    $nextBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SectionWhat)) -split ',')
+                    # The centred 32-DIP control starts 12 DIPs into the card; the following section has a 12-DIP gap.
+                    $cardHeight = ($nextBox[1] - $comboBox[1]) * 96 / $dpi
+                    if ($size[0] -eq 'wide') {
+                        Check 'the wide schedule is a single 56-DIP row' (
+                            $comboBox[1] -eq $switchBox[1] -and $comboBox[2] -le $switchBox[0] -and [math]::Abs($cardHeight - 56) -le 1
+                        ) "$cardHeight DIPs"
+                    } else {
+                        Check 'the narrow schedule stacks two 56-DIP rows with a divider' (
+                            [math]::Abs(($switchBox[1] - $comboBox[1]) * 96 / $dpi - 57) -le 1 -and [math]::Abs($cardHeight - 113) -le 1
+                        ) "$cardHeight DIPs"
+                    }
                     if ($size[0] -eq 'narrow') {
                         # The skill is below the fold of a narrow window; scroll it into view and look again.
                         Show-PageControl $win $UiId.Skill
@@ -2731,8 +2792,21 @@ function Test-Ui {
                         Test-Layout $win 'a narrow window scrolled to the long skill'
                     }
                 }
-            } elseif ($null -ne $ask) {
-                Send-Key (Get-Ui $ask $AskPanel $AskId.Cancel) $VK_ESCAPE
+                $other = @($two | Where-Object { $_.Folder -eq 'skills' })[0]
+                $c.Proxy.SetMode('api', 'close')
+                try {
+                    Show-PageControl $win $UiId.CheckNow
+                    $button = Get-Ui $win $UiPanel.Page $UiId.CheckNow
+                    Click-RowAt $button ([int]((Get-Width $button) / 2))
+                    $failed = Wait-Maybe { @(Read-Nav $win | Where-Object { $_.Folder -eq $longFolder -and $_.Sub -eq 'No connection' }).Count -eq 1 } 30
+                    $after = @(Read-Nav $win)
+                    Check 'clicking Check now fails only the selected source while offline' (
+                        $null -ne $failed -and $after.Count -eq 2 -and $other.Sub -ne 'No connection' -and
+                        @($after | Where-Object { $_.Text -ceq $other.Text }).Count -eq 1
+                    ) (Show-Nav $win)
+                } finally { $c.Proxy.SetMode('api', 'pass') }
+            } else {
+                Check 'Add source asks for the second source' $false 'the question did not open'
             }
         }
 

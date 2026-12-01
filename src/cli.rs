@@ -1156,8 +1156,8 @@ fn messages(out: &mut String, board: &Board) {
 fn schedule_text(cfg: &Config, enabled: bool, interval: Option<Interval>, sends_token: bool) -> String {
     let mut text = match (enabled, interval) {
         (false, _) => "Disabled: checked only when asked".to_string(),
-        (true, Some(every)) => format!("Checked every {}", every.describe()),
-        (true, None) => format!("Checked every {} (the default)", cfg.default_interval.describe()),
+        (true, Some(every)) => format!("Sync every {}", every.describe()),
+        (true, None) => format!("Sync every {} (the default)", cfg.default_interval.describe()),
     };
     if sends_token {
         text.push_str("; sends the GitHub token");

@@ -38,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenuEx, UIS_INITIALIZE, UISF_HIDEACCEL, UISF_HIDEFOCUS,
     WM_APP, WM_CAPTURECHANGED, WM_CHANGEUISTATE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ENABLE, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_QUERYUISTATE, WM_SETCURSOR, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_SYSKEYDOWN, WM_UPDATEUISTATE, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DISABLED, WS_EX_CONTROLPARENT, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETCURSOR, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_SYSKEYDOWN, WM_UPDATEUISTATE, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_CONTROLPARENT, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::page::{self, Hit, SplitKey};
@@ -121,9 +121,10 @@ const NEAR: i32 = 1200;
 pub enum Kind {
     Standard,
     Accent,
-    /// The accent button on the header band: it has the band's own fill and lettering, and its focus ring is drawn in that
-    /// lettering, which reads on its fill.
+    /// The neutral primary choice in Show changes.
     BandAccent,
+    /// The Windows accent on the main header, with an edge against the mountains.
+    BandSync,
     /// No fill until hovered, and only an icon.
     Icon,
     /// No fill until hovered, in the accent text colour: a quiet action inside content.
@@ -131,10 +132,18 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Fill, border and lettering. The band has its own neutral hover and pressed fills.
+    /// Fill, border and lettering. Band buttons have opaque faces even on hover and press.
     pub(super) fn colors(self, enabled: bool, tint: Role) -> (Role, Role, Role) {
         match self {
             Self::Accent if enabled => (Role::Accent, Role::None, Role::OnAccent),
+            Self::BandSync if enabled => {
+                let fill = match tint {
+                    Role::Hover => Role::SyncHover,
+                    Role::Sel => Role::SyncDown,
+                    _ => Role::Accent,
+                };
+                (fill, Role::OnAccent, Role::OnAccent)
+            }
             Self::BandAccent if enabled => {
                 let fill = match tint {
                     Role::Hover => Role::BandButtonHover,
@@ -143,7 +152,7 @@ impl Kind {
                 };
                 (fill, Role::BandButtonEdge, Role::BandButtonText)
             }
-            Self::Standard | Self::Accent | Self::BandAccent => (Role::Ctl, Role::CtlBorder, if enabled { Role::Text } else { Role::Text3 }),
+            Self::Standard | Self::Accent | Self::BandAccent | Self::BandSync => (Role::Ctl, Role::CtlBorder, if enabled { Role::Text } else { Role::Text3 }),
             Self::Icon => (Role::None, Role::None, if enabled { Role::Text } else { Role::Text3 }),
             Self::Link => (Role::None, Role::None, if enabled { Role::AccentText } else { Role::Text3 }),
         }
@@ -236,7 +245,7 @@ pub struct Item {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Deco {
     Fill { at: Rect, radius: i32, fill: Role, border: Role },
-    BandPrint { at: Rect },
+    BandPrint { at: Rect, art: paint::BandArt },
     Logo { at: Rect, look: crate::logo::Look },
     Glyph { at: Rect, ch: char, size: u8, ink: Role },
     Text { at: Rect, text: String, font: Font, ink: Role, flags: u32 },
@@ -244,8 +253,12 @@ pub enum Deco {
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Surface {
+    /// Saved source that owns the page's actions; its button HWND can outlive that source.
+    pub source_id: Option<String>,
     pub items: Vec<Item>,
     pub decos: Vec<Deco>,
+    /// Full item rows in page order, including any details and buttons below the heading.
+    pub row_bands: Vec<Rect>,
     /// The height of everything, in DIPs; more than the panel shows makes it scroll.
     pub height: i32,
 }
@@ -266,6 +279,8 @@ struct Ctl {
 
 struct Panel {
     surface: Surface,
+    /// The window last under the pointer and the row painted behind it.
+    hot_band: Option<(HWND, Rect)>,
     /// One per item of the surface; null for an item not made yet (see [`NEAR`]).
     children: Vec<HWND>,
     bg: Role,
@@ -641,24 +656,36 @@ pub fn two_lines(first: &str, second: &str) -> String {
 /// The ink of a focus ring: the lettering of the band's accent button, which reads on its fill, and the text colour
 /// everywhere else.
 fn focus_ink(look: &Look, enabled: bool) -> Role {
-    if enabled && matches!(look, Look::Button { kind: Kind::BandAccent, .. }) { Role::BandButtonText } else { Role::Text }
+    match (enabled, look) {
+        (true, Look::Button { kind: Kind::BandSync, .. }) => Role::OnAccent,
+        (true, Look::Button { kind: Kind::BandAccent, .. }) => Role::BandButtonText,
+        _ => Role::Text,
+    }
 }
 
 /// What a list entry stands on: a light tint under the pointer, and when it is the page shown the selection's tint with
 /// an accent bar at its edge. The sources and the rows under them share it.
-fn draw_entry_back([x, y, w, h]: Rect, selected: bool, tint: Role) {
-    paint::fill([x, y, w, h], 4, if selected { Role::Sel } else { tint }, Role::None);
+fn draw_entry_back(at @ [x, y, _, h]: Rect, selected: bool, tint: Role) {
+    if tint != Role::None {
+        draw_row_tint(at, tint);
+    } else if selected {
+        paint::fill(at, 0, Role::Sel, Role::None);
+    }
     if selected {
         let bar = (h * 2 / 5).max(16);
         paint::fill([x, y + (h - bar) / 2, 3, bar], 2, Role::Accent, Role::None);
     }
 }
 
+fn draw_row_tint(at: Rect, tint: Role) {
+    paint::fill(at, 0, tint, if theme::contrast() { Role::Text } else { Role::None });
+}
+
 /// The status mark at the left of a list entry, centred on its height.
 fn draw_mark([x, y, _, h]: Rect, mark: &Mark) {
     match mark {
-        Mark::Dot(tone) => paint::dot([x + 12, y + (h - 16) / 2, 16, 16], *tone),
-        Mark::Glyph(ch, role) => paint::glyph([x + 12, y, 16, h], *ch, 16, *role),
+        Mark::Dot(tone) => paint::dot([x + 20, y + (h - 16) / 2, 16, 16], *tone),
+        Mark::Glyph(ch, role) => paint::glyph([x + 20, y, 16, h], *ch, 16, *role),
     }
 }
 
@@ -672,7 +699,7 @@ fn draw_source(at: Rect, mark: &Mark, selected: bool, tint: Role, parts: &[Deco]
     for part in parts {
         match part {
             Deco::Fill { at, radius, fill, border } => paint::fill(shift(*at), *radius, *fill, *border),
-            Deco::BandPrint { at } => paint::band_print(shift(*at)),
+            Deco::BandPrint { at, art } => paint::band_print(shift(*at), *art),
             Deco::Logo { at, look } => paint::logo(shift(*at), *look),
             Deco::Glyph { at, ch, size, ink } => paint::glyph(shift(*at), *ch, *size, *ink),
             Deco::Text { at, text, font, ink, flags } => paint::text(shift(*at), text, *font, *ink, *flags),
@@ -686,13 +713,28 @@ fn draw_nav(at: Rect, mark: &Mark, ink: Role, selected: bool, tint: Role, text: 
     let (text, sub) = lines(text);
     draw_entry_back(at, selected, tint);
     draw_mark(at, mark);
-    let left = x + 40;
+    let left = x + 48;
     if sub.is_empty() {
         paint::line([left, y, w - left + x - 8, h], text, Font::Body, ink);
     } else {
         let top = y + (h - 36) / 2;
         paint::line([left, top, w - left + x - 8, 20], text, Font::Body, ink);
         paint::line([left, top + 20, w - left + x - 8, 16], sub, Font::Caption, Role::Text2);
+    }
+}
+
+pub(super) fn draw_splitter([x, y, w, h]: Rect, active: bool, focused: bool) {
+    let stripe = |width: i32| {
+        let width = width.min(w);
+        [x + (w - width) / 2, y, width, h]
+    };
+    if active && !theme::contrast() {
+        let glow = (theme::color(Role::Accent) & 0x00ff_ffff) | 0x3000_0000;
+        paint::fill_argb(stripe(7), 0, glow, 0);
+    }
+    paint::fill(stripe(if active { 3 } else { 1 }), 0, if active { Role::Accent } else { Role::Splitter }, Role::None);
+    if focused {
+        paint::fill(stripe(9), 0, Role::None, Role::Text);
     }
 }
 
@@ -716,10 +758,10 @@ fn draw_ctl(hwnd: HWND) {
     match &c.look {
         Look::Text { font, ink, flags } => paint::text(c.at, &text, *font, *ink, *flags),
         Look::Button { kind, glyph } => {
-            let primary = matches!(kind, Kind::Accent | Kind::BandAccent);
+            let primary = matches!(kind, Kind::Accent | Kind::BandAccent | Kind::BandSync);
             let (fill, border, ink) = kind.colors(enabled, tint);
             paint::fill(c.at, 4, fill, border);
-            let band_face = *kind == Kind::BandAccent && enabled;
+            let band_face = matches!(kind, Kind::BandAccent | Kind::BandSync) && enabled;
             if (*kind == Kind::Standard || primary) && !band_face && !theme::contrast() {
                 // The darker bottom edge Windows 11 buttons have.
                 let bottom = if primary && enabled { 0x40000000 } else { theme::color(Role::CtlBottom) };
@@ -730,6 +772,9 @@ fn draw_ctl(hwnd: HWND) {
                     paint::fill(c.at, 4, tint, Role::None);
                 } else if theme::contrast() {
                     paint::fill([x + 1, y + 1, w - 2, h - 2], 3, Role::None, ink);
+                    if *kind == Kind::BandSync && tint == Role::Sel {
+                        paint::fill([x + 2, y + 2, w - 4, h - 4], 2, Role::None, ink);
+                    }
                 }
             }
             let ink = if c.down && c.hover && !primary && *kind != Kind::Link { Role::Text2 } else { ink };
@@ -772,7 +817,9 @@ fn draw_ctl(hwnd: HWND) {
         }
         Look::Row { tone, glyph, disclosure, commands } => {
             let RowText { name: text, tag, .. } = RowText::parse(&text);
-            paint::fill([x + 4, y + 3, w - 8, h - 6], 4, tint, Role::None);
+            if tint == Role::Sel {
+                draw_row_tint(c.at, tint);
+            }
             let mark = match disclosure {
                 Some(true) => glyph::CHEVRON_DOWN,
                 Some(false) => glyph::CHEVRON_RIGHT,
@@ -789,7 +836,12 @@ fn draw_ctl(hwnd: HWND) {
                 RowStatus::Pill => {}
             }
             let focus = unsafe { GetFocus() } == hwnd;
-            if c.hover || focus {
+            let over_details = || {
+                panel_of(unsafe { GetParent(hwnd) })
+                    .and_then(|p| p.try_borrow().ok()?.hot_band)
+                    .is_some_and(|(_, [_, top, _, height])| (top..top + height).contains(&(y + h / 2)))
+            };
+            if c.hover || focus || over_details() {
                 for &(target, zone) in &parts.icons {
                     if c.hot == Some(target) {
                         paint::fill(zone, 4, if c.pressed == Some(target) { Role::Sel } else { Role::Hover }, Role::None);
@@ -850,23 +902,13 @@ fn draw_ctl(hwnd: HWND) {
             paint::line([x + 12, y, w - 12 - 32, h], combo_value(&text), Font::Body, if enabled { Role::Text } else { Role::Text3 });
             paint::glyph([x + w - 32, y, 22, h], glyph::CHEVRON_DOWN, 12, Role::Text2);
         }
-        Look::Splitter => {
-            let focused = unsafe { GetFocus() } == hwnd;
-            let frame = 36.min(h);
-            let top = y + (h - frame) / 2;
-            let ink = if focused || c.hover || c.drag_offset.is_some() { Role::Text } else { Role::Text2 };
-            let grip = 4.min(w);
-            paint::fill([x + (w - grip) / 2, top + 4, grip, frame - 8], 2, ink, Role::None);
-            if focused {
-                paint::fill([x + 1, top, w - 2, frame], 4, Role::None, Role::Text);
-            }
-        }
+        Look::Splitter => draw_splitter(c.at, c.hover || c.drag_offset.is_some(), focus_shown(hwnd)),
     }
     if !matches!(c.look, Look::Splitter) && focus_shown(hwnd) {
         let radius = if matches!(c.look, Look::Toggle { .. } | Look::Row { .. }) { 4 } else { 5 };
         let ink = focus_ink(&c.look, enabled);
         // Separate keyboard focus from the band button's permanent contrast edge.
-        let inset = if matches!(c.look, Look::Button { kind: Kind::BandAccent, .. }) && enabled { 3 } else { 0 };
+        let inset = if matches!(c.look, Look::Button { kind: Kind::BandAccent | Kind::BandSync, .. }) && enabled { 3 } else { 0 };
         for n in [inset, inset + 1] {
             paint::fill([x + n, y + n, w - 2 * n, h - 2 * n], radius - n, Role::None, ink);
         }
@@ -892,6 +934,14 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         WM_ERASEBKGND => return 1,
+        WM_PRINTCLIENT => {
+            let mut r: RECT = unsafe { zeroed() };
+            if wp != 0 && unsafe { GetClientRect(hwnd, &mut r) } != 0 && paint::begin(dpi_of(hwnd), r.right, r.bottom, 0, 0) {
+                draw_ctl(hwnd);
+                paint::end(wp as _, 0, 0);
+            }
+            return 0;
+        }
         WM_PAINT => {
             paint_with(hwnd, &|| draw_ctl(hwnd));
             return 0;
@@ -901,6 +951,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 1;
         }
         WM_MOUSEMOVE => {
+            row_pointer(unsafe { GetParent(hwnd) }, hwnd, Some(lp));
             if let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) {
                 if let Some(offset) = c.drag_offset {
                     drop(c);
@@ -929,6 +980,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 0;
         }
         WM_MOUSELEAVE => {
+            row_pointer(unsafe { GetParent(hwnd) }, hwnd, None);
             if let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) {
                 c.hover = false;
                 c.hot = None;
@@ -1108,6 +1160,7 @@ fn reset_row(hwnd: HWND) {
 pub fn panel(parent: HWND, id: i32, bg: Role) -> HWND {
     let state = Box::into_raw(Box::new(RefCell::new(Panel {
         surface: Surface::default(),
+        hot_band: None,
         children: Vec::new(),
         bg,
         scroll: 0,
@@ -1173,6 +1226,9 @@ pub fn set(panel: HWND, surface: Surface) {
     let moved_dpi = dpi != p.dpi;
     p.dpi = dpi;
     let mut changed = moved_dpi || p.surface.decos != surface.decos || p.surface.height != surface.height;
+    if (moved_dpi || p.surface.row_bands != surface.row_bands || p.surface.source_id != surface.source_id) && p.hot_band.take().is_some() {
+        changed = true;
+    }
     let old_items = std::mem::take(&mut p.surface.items);
     let index: HashMap<i32, usize> = old_items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
     let captured = unsafe { GetCapture() };
@@ -1191,10 +1247,11 @@ pub fn set(panel: HWND, surface: Surface) {
                 // repositories, so don't carry a captured press across a new surface.
                 if matches!(before.look, Look::Row { .. }) && (hwnd == captured || moved_dpi || before != *item) {
                     reset_row(hwnd);
-                } else if hwnd == captured && matches!(before.look, Look::Button { .. }) && matches!(page::hit(before.id), Hit::Skill(..) | Hit::DiffAction(_))
+                } else if hwnd == captured
+                    && matches!(before.look, Look::Button { .. })
+                    && (matches!(page::hit(before.id), Hit::Skill(..) | Hit::DiffAction(_)) || p.surface.source_id != surface.source_id || !item.enabled)
                 {
-                    // Repair and comparison buttons also use positional ids. Even an unchanged label
-                    // cannot prove the target survived a refresh. WM_CAPTURECHANGED cancels the press.
+                    // A reused button must not dispatch the previous target's press.
                     unsafe { ReleaseCapture() };
                 }
                 if before.at != item.at || moved_dpi {
@@ -1374,13 +1431,14 @@ fn update_scrollbar(panel: HWND) {
 fn scroll_to(panel: HWND, to: i32) {
     let Some(cell) = panel_of(panel) else { return };
     let page = client_height(panel);
-    let (delta, now, see_through) = {
+    let (delta, now, redraw) = {
         let Ok(mut p) = cell.try_borrow_mut() else { return };
         let max = (scale(p.surface.height, p.dpi) - page).max(0);
         let to = to.clamp(0, max);
         let delta = p.scroll - to;
         p.scroll = to;
-        (delta, to, p.bg == Role::None)
+        let had_hover = delta != 0 && p.hot_band.take().is_some();
+        (delta, to, p.bg == Role::None || had_hover)
     };
     if delta == 0 {
         return;
@@ -1389,8 +1447,8 @@ fn scroll_to(panel: HWND, to: i32) {
     unsafe {
         ScrollWindowEx(panel, 0, delta, null(), null(), null_mut(), null_mut(), SW_SCROLLCHILDREN | SW_INVALIDATE);
         SetScrollInfo(panel, SB_VERT, &si, 1);
-        if see_through {
-            // What the parent draws behind it stays where it is, so copying the pixels would move it too.
+        if redraw {
+            // Neither the parent's background nor the pointer moves with the scrolled pixels.
             RedrawWindow(panel, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
@@ -1464,19 +1522,53 @@ fn draw_panel(hwnd: HWND) {
     }
     paint::set_origin(bx, by + p.scroll);
     draw(&p.surface.decos);
+    if let Some((_, at)) = p.hot_band {
+        draw_row_tint(at, Role::Hover);
+    }
     paint::set_origin(bx, by);
+}
+
+/// Child controls paint the panel behind them, so a row can share one highlight without changing any click targets.
+fn row_pointer(panel: HWND, from: HWND, pos: Option<LPARAM>) {
+    let Some(Ok(mut p)) = panel_of(panel).map(RefCell::try_borrow_mut) else { return };
+    if p.surface.row_bands.is_empty() || (pos.is_none() && p.hot_band.is_none_or(|(owner, _)| owner != from)) {
+        return;
+    }
+    let next = pos.and_then(|lp| {
+        let mut pt = POINT { x: i32::from(lp as i16), y: i32::from((lp >> 16) as i16) };
+        if panel != from {
+            unsafe { MapWindowPoints(from, panel, &mut pt, 1) };
+        }
+        let y = pt.y + p.scroll;
+        let bands = &p.surface.row_bands;
+        let i = bands.partition_point(|r| scale(r[1] + r[3], p.dpi) <= y);
+        bands.get(i).copied().filter(|&[x, top, w, _]| y >= scale(top, p.dpi) && pt.x >= scale(x, p.dpi) && pt.x < scale(x + w, p.dpi))
+    });
+    let old = p.hot_band;
+    p.hot_band = next.map(|at| (from, at));
+    if from == panel && next.is_some() && old.is_none_or(|(owner, _)| owner != panel) {
+        track_hover(panel);
+    }
+    let old = old.map(|(_, at)| at);
+    if next != old {
+        for at in old.into_iter().chain(next) {
+            let (x, y, w, h) = pixels(at, p.scroll, p.dpi);
+            let rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            unsafe { RedrawWindow(panel, &rect, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
+        }
+    }
 }
 
 /// Draws decorations into the canvas at its current origin, skipping those outside what is being painted.
 pub fn draw(decos: &[Deco]) {
     for deco in decos {
-        let (Deco::Fill { at, .. } | Deco::BandPrint { at } | Deco::Logo { at, .. } | Deco::Glyph { at, .. } | Deco::Text { at, .. }) = deco;
+        let (Deco::Fill { at, .. } | Deco::BandPrint { at, .. } | Deco::Logo { at, .. } | Deco::Glyph { at, .. } | Deco::Text { at, .. }) = deco;
         if !paint::visible(*at) {
             continue;
         }
         match deco {
             Deco::Fill { at, radius, fill, border } => paint::fill(*at, *radius, *fill, *border),
-            Deco::BandPrint { at } => paint::band_print(*at),
+            Deco::BandPrint { at, art } => paint::band_print(*at, *art),
             Deco::Logo { at, look } => paint::logo(*at, *look),
             Deco::Glyph { at, ch, size, ink } => paint::glyph(*at, *ch, *size, *ink),
             Deco::Text { at, text, font, ink, flags } => paint::text(*at, text, *font, *ink, *flags),
@@ -1506,6 +1598,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_PAINTBG => {
             draw_panel(hwnd);
+            return 0;
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            row_pointer(hwnd, hwnd, (msg == WM_MOUSEMOVE).then_some(lp));
             return 0;
         }
         // A native edit box inside a panel is coloured by the window that owns the panel.
@@ -1715,7 +1811,7 @@ mod tests {
             look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: None },
             enabled: true,
         };
-        Surface { items: (0..ROWS).map(row).collect(), decos: Vec::new(), height: ROWS * 48 }
+        Surface { items: (0..ROWS).map(row).collect(), height: ROWS * 48, ..Surface::default() }
     }
 
     /// The ids of the controls a panel has, in tab order.
@@ -1792,7 +1888,7 @@ mod tests {
                 },
             ],
             height: 48,
-            decos: vec![],
+            ..Surface::default()
         };
         let loading = source_controls(false, false);
 
@@ -1856,6 +1952,9 @@ mod tests {
 
     #[test]
     fn the_band_button_has_the_bands_own_colours_and_focus_ring() {
+        let sync = Look::Button { kind: Kind::BandSync, glyph: Some(glyph::SYNC) };
+        assert_eq!(focus_ink(&sync, true), Role::OnAccent, "the ring contrasts with the accent, not just with the page");
+        assert_eq!(Kind::BandSync.colors(false, Role::Hover), Kind::Standard.colors(false, Role::Hover));
         let band = Look::Button { kind: Kind::BandAccent, glyph: None };
         assert_eq!(Kind::BandAccent.colors(true, Role::None), (Role::BandButton, Role::BandButtonEdge, Role::BandButtonText));
         assert_eq!(focus_ink(&band, true), Role::BandButtonText);
@@ -1871,7 +1970,7 @@ mod tests {
         for dpi in [96, 144, 192] {
             let s = |v| scale(v, dpi);
             for h in [36, 56] {
-                let (w, mark_x) = (200, 12);
+                let (w, mark_x) = (200, 20);
                 assert!(paint::begin(dpi, s(w), s(h), 0, 0));
                 paint::fill_argb([0, 0, w, h], 0, 0xFF00_0000 | paper, 0);
                 draw_source([0, 0, w, h], &Mark::Dot(Tone::Err), false, Role::None, &[]);
@@ -2006,6 +2105,73 @@ mod tests {
     }
 
     #[test]
+    fn a_splitter_prints_its_full_line_even_offscreen() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject};
+        let (top, panel) = test_panel();
+        set(panel, page::splitter(12, 64));
+        let splitter = child(panel, page::id::SPLITTER);
+        let dpi = dpi_of(splitter);
+        let (w, h) = (scale(12, dpi), scale(64, dpi));
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let bitmap = CreateBitmap(w, h, 1, 32, null());
+            let old = SelectObject(dc, bitmap);
+            SendMessageW(splitter, WM_PRINTCLIENT, dc as _, 0);
+            let drawn = (0..h).all(|y| GetPixel(dc, scale(5, dpi), y) != GetPixel(dc, 0, y));
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            DestroyWindow(top);
+            assert!(drawn, "all rows of the offscreen fixture control must show the centre line");
+        }
+    }
+
+    #[test]
+    fn whole_row_hover_covers_the_edges_and_expanded_actions_but_not_the_next_row() {
+        let (top, panel) = test_panel();
+        set(panel, page::tests::hover_fixture());
+        scroll_to(panel, i32::MAX);
+        let row = child(panel, page::skill_id(0, 0));
+        let action = child(panel, page::skill_id(0, 4));
+        let next = child(panel, page::skill_id(1, 0));
+        let dpi = dpi_of(panel);
+        let bounds = |hwnd| pixels(ctl_of(hwnd).unwrap().borrow().at, scroll_offset(panel), dpi);
+        let (x, _, w, h) = bounds(row);
+        let row_top = ctl_of(row).unwrap().borrow().at[1];
+        let top_edge = scale(row_top + 1, dpi) - scale(row_top, dpi);
+        let (_, ny, _, _) = bounds(next);
+        let pixel = |hwnd, px, py| {
+            assert!(paint::begin(dpi, 1, 1, px, py));
+            if hwnd == panel {
+                draw_panel(panel)
+            } else {
+                draw_ctl(hwnd)
+            }
+            paint::pixels()[0]
+        };
+        let sample = || [pixel(row, 0, h / 2), pixel(row, w - 1, h / 2), pixel(row, w / 2, top_edge), pixel(panel, x + w / 2, ny - 1), pixel(next, 0, h / 2)];
+        let rest = sample();
+        let move_to = |hwnd, px, py| unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, ((py << 16) | px) as LPARAM) };
+        let leave = |hwnd| unsafe { SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0) };
+        move_to(row, 1, h / 2);
+        let over = sample();
+        for i in 0..4 {
+            assert_ne!(over[i], rest[i], "unlit row edge or expanded area at sample {i}");
+        }
+        assert_eq!(over[4], rest[4], "neighbour stays at rest");
+        move_to(action, 2, 2);
+        leave(row);
+        assert_eq!(sample(), over, "the action belongs to the same highlighted row");
+        move_to(panel, x + w / 2, ny - 2);
+        leave(action);
+        assert_eq!(sample(), over, "the bottom padding belongs to the row too");
+        leave(panel);
+        assert_eq!(sample(), rest);
+        unsafe { DestroyWindow(top) };
+        paint::release();
+    }
+
+    #[test]
     fn splitter_ignores_hover_and_commits_on_release_or_capture_loss() {
         use windows_sys::Win32::UI::WindowsAndMessaging::GWL_STYLE;
 
@@ -2045,6 +2211,21 @@ mod tests {
     }
 
     #[test]
+    fn check_now_does_not_transfer_a_mouse_press_to_a_replacement_source() {
+        let (top, panel) = test_panel();
+        for (replacement, expected) in [("A", 1), ("B", 0)] {
+            set(panel, page::tests::check_button_page("A"));
+            let check = child(panel, page::id::CHECK_NOW);
+            unsafe { SendMessageW(check, WM_LBUTTONDOWN, 1, 0) };
+            set(panel, page::tests::check_button_page(replacement));
+            assert_eq!(child(panel, page::id::CHECK_NOW), check);
+            unsafe { SendMessageW(check, WM_LBUTTONUP, 0, 0) };
+            assert_eq!(COMMANDS.with(|c| c.take()).len(), expected, "press on A, release on {replacement}");
+        }
+        unsafe { DestroyWindow(top) };
+    }
+
+    #[test]
     fn a_skill_card_button_press_does_not_transfer_to_an_identically_labelled_replacement() {
         let (top, panel) = test_panel();
         let card = |skill: &str, part, label: &str| Surface {
@@ -2065,7 +2246,7 @@ mod tests {
                 },
             ],
             height: 80,
-            decos: vec![],
+            ..Surface::default()
         };
         for (part, label) in [(2, "Show changes"), (4, "Keep my version")] {
             set(panel, card("alpha", part, label));
@@ -2093,8 +2274,8 @@ mod tests {
         let at = [8, 5, 510, 48];
         let page = |text: &str, commands| Surface {
             items: vec![Item { id: FIRST, at, text: text.into(), look: Look::Row { tone: Tone::Ok, glyph: None, commands, disclosure: None }, enabled: true }],
-            decos: vec![],
             height: 60,
+            ..Surface::default()
         };
         let details = "alpha\nReady\nYesterday\nFirst line\nSecond line";
         set(panel, page(details, vec![]));
@@ -2148,8 +2329,8 @@ mod tests {
                 look: Look::Source { mark: Mark::Dot(Tone::Ok), selected: false, parts: vec![] },
                 enabled: true,
             }],
-            decos: vec![],
             height: 100,
+            ..Surface::default()
         };
         let first = "o/a-repository-with-a-long-name, main, a/long/folder. Skills 3, Instructions: Sync off. Up to date";
         set(panel, page(first));
@@ -2193,8 +2374,8 @@ mod tests {
                 look: Look::Row { tone: Tone::Ok, glyph: Some(glyph::OK), commands: vec![RowCmd::Open, RowCmd::Preview], disclosure },
                 enabled: true,
             }],
-            decos: Vec::new(),
             height: 42,
+            ..Surface::default()
         };
         set(panel, page(None));
         let row = child(panel, FIRST);

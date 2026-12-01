@@ -1,5 +1,5 @@
 //! Source and preview contracts. Discovery supplies the complete set of installable names;
-//! destination resolution asks only about those names at the two supported locations.
+//! destination resolution asks only about those names at the locations supported for their type.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -135,6 +135,18 @@ impl DestinationBinding {
         self.child.as_ref().map_or_else(|| self.root.clone(), |name| self.root.join(name))
     }
 
+    /// Old bindings remain valid ownership records, but cannot authorize work at a new path.
+    pub(crate) fn check_layout(&self) -> Result<(), String> {
+        if self.kind == SourceKind::Agents && self.child.is_some() {
+            return Err(format!(
+                "the recorded agent subfolder {} is no longer synced; set up this source again to sync directly into {}",
+                self.directory().display(),
+                self.root.display()
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         check_loose_kind(self.kind)?;
         check_root(&self.root)?;
@@ -177,9 +189,9 @@ pub fn resolve_destination(
     flat.validate()?;
     let (_, repo_name) = source.owner_and_name().ok_or("expected an owner/name repository")?;
     pathsafe::check_component(repo_name).map_err(|e| format!("unsafe repository folder name: {e}"))?;
-    let nested = DestinationBinding { child: Some(repo_name.to_owned()), ..flat.clone() };
     if let Some(bound) = bound {
         bound.check_source(source)?;
+        bound.check_layout()?;
         if folded_path(root) != folded_path(&bound.root) {
             return Err(format!("source '{}' is bound to another destination root", source.id));
         }
@@ -195,8 +207,8 @@ pub fn resolve_destination(
         _ => Err(format!("{} is not a plain folder", dir.display())),
     };
     let at_root = plain(probe(root)?, root)?;
-    let child = nested.directory();
-    let at_child = at_root && plain(probe(&child)?, &child)?;
+    let child = root.join(repo_name);
+    let at_child = source.kind == SourceKind::Instructions && at_root && plain(probe(&child)?, &child)?;
     let mut occupied = |dir: &Path| -> Result<bool, String> {
         let mut found = false;
         for name in names {
@@ -220,7 +232,7 @@ pub fn resolve_destination(
         }
         return Ok(bound.clone());
     }
-    Ok(if there { nested } else { flat })
+    Ok(if there { DestinationBinding { child: Some(repo_name.to_owned()), ..flat } } else { flat })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,15 +336,15 @@ mod tests {
     }
 
     fn source() -> RepoConfig {
-        RepoConfig { id: "source-id".into(), repo: "owner/repo".into(), kind: SourceKind::Agents, ..Default::default() }
+        RepoConfig { id: "source-id".into(), repo: "owner/repo".into(), kind: SourceKind::Instructions, ..Default::default() }
     }
 
     fn resolve(facts: &[(&str, Entry)], bound: Option<&DestinationBinding>) -> Result<DestinationBinding, String> {
-        let root = Path::new(r"D:\isolated\agents");
-        resolve_destination(&source(), root, &["one.agent.md".into(), "two.agent.md".into()], bound, |path| {
+        let root = Path::new(r"D:\isolated\instructions");
+        resolve_destination(&source(), root, &["one.instructions.md".into(), "two.instructions.md".into()], bound, |path| {
             let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
             // Asking about *anything* other than the root, safe repo child and listed leaves is a bug.
-            assert!(["", "repo", "one.agent.md", "two.agent.md", r"repo\one.agent.md", r"repo\two.agent.md"].contains(&rel));
+            assert!(["", "repo", "one.instructions.md", "two.instructions.md", r"repo\one.instructions.md", r"repo\two.instructions.md"].contains(&rel));
             Ok(facts.iter().find(|(name, _)| *name == rel).map_or(Entry::Missing, |(_, entry)| *entry))
         })
     }
@@ -347,19 +359,19 @@ mod tests {
     }
 
     #[test]
-    fn reuse_only_one_compatible_layout_and_do_not_relocate_a_bound_source() {
+    fn instructions_reuse_only_one_compatible_layout_and_do_not_relocate_a_bound_source() {
         use Entry::{CompatibleFile as File, Directory as Dir};
-        let root = Path::new(r"D:\isolated\agents");
+        let root = Path::new(r"D:\isolated\instructions");
         let flat = resolve(&[("", Dir), ("repo", Dir)], None).unwrap(); // an empty repo child is not evidence
         assert_eq!(flat.directory(), root);
         assert_eq!(resolve(&[], None).unwrap(), flat);
-        assert_eq!(resolve(&[("", Dir), ("two.agent.md", File)], None).unwrap(), flat);
-        let facts = [("", Dir), ("repo", Dir), (r"repo\one.agent.md", File)];
+        assert_eq!(resolve(&[("", Dir), ("two.instructions.md", File)], None).unwrap(), flat);
+        let facts = [("", Dir), ("repo", Dir), (r"repo\one.instructions.md", File)];
         let nested = resolve(&facts, None).unwrap();
         assert_eq!(nested.directory(), root.join("repo"));
         assert_eq!(resolve(&[], Some(&nested)).unwrap(), nested, "missing files do not release an existing binding");
         assert!(resolve(&facts, Some(&flat)).is_err());
-        assert!(resolve(&[("", Dir), ("two.agent.md", File)], Some(&nested)).is_err());
+        assert!(resolve(&[("", Dir), ("two.instructions.md", File)], Some(&nested)).is_err());
         assert!(resolve_destination(&source(), Path::new(r"E:\moved"), &[], Some(&nested), |_| panic!("no probe after root change")).is_err());
     }
 
@@ -367,17 +379,17 @@ mod tests {
     fn ambiguous_conflicting_and_unreadable_candidates_hold() {
         use Entry::{CompatibleFile as File, Conflict, Directory as Dir, Link};
         for facts in [
-            vec![("", Dir), ("repo", Dir), ("one.agent.md", File), (r"repo\one.agent.md", File)],
-            vec![("", Dir), ("repo", Dir), ("one.agent.md", File), (r"repo\two.agent.md", File)],
-            vec![("", Dir), ("repo", Dir), ("one.agent.md", File), (r"repo\two.agent.md", Conflict)],
+            vec![("", Dir), ("repo", Dir), ("one.instructions.md", File), (r"repo\one.instructions.md", File)],
+            vec![("", Dir), ("repo", Dir), ("one.instructions.md", File), (r"repo\two.instructions.md", File)],
+            vec![("", Dir), ("repo", Dir), ("one.instructions.md", File), (r"repo\two.instructions.md", Conflict)],
             vec![("", Dir), ("repo", Link)],
             vec![("", Link)],
-            vec![("", Dir), ("one.agent.md", Link)],
-            vec![("", Dir), ("two.agent.md", Dir)],
+            vec![("", Dir), ("one.instructions.md", Link)],
+            vec![("", Dir), ("two.instructions.md", Dir)],
         ] {
             assert!(resolve(&facts, None).is_err(), "{facts:?}");
         }
-        let root = Path::new(r"D:\isolated\agents");
+        let root = Path::new(r"D:\isolated\instructions");
         assert!(resolve_destination(&source(), root, &["leaf".into()], None, |p| if p == root { Ok(Dir) } else { Err("cannot read".into()) }).is_err());
         for (repo, name) in [("o/CON", "leaf"), ("o/../../x", "leaf"), ("o/r", "../leaf"), ("o/r", "con.txt")] {
             let source = RepoConfig { repo: repo.into(), ..source() };

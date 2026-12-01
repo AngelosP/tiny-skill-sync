@@ -528,10 +528,11 @@ impl Shell {
         if settled.diff.is_some() {
             self.diff = settled.diff;
         }
-        // The job's own changes signalled the watch; a new one starts clean. Edits made while it ran show at the next look.
+        // A scoped check cannot account for changes to neighbors while the watch was signalled.
         if !matches!(
             job,
-            Job::Look
+            Job::Check(Some(_))
+                | Job::Look
                 | Job::Plan
                 | Job::Flush
                 | Job::PreviewSource(_)

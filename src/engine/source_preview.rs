@@ -35,8 +35,8 @@ enum At {
     Link,
 }
 
-/// Pin directory chains through the verifier's primitives; only the chosen root and repo child
-/// are candidate directories. Reuse the pins across names, never enumerate or read leaf content.
+/// Pin directory chains through the verifier's primitives. Only Instructions also consider a repo
+/// child. Reuse the pins across names, never enumerate or read leaf content.
 #[derive(Default)]
 struct PlainPaths {
     dirs: HashMap<PathBuf, LeafDirectory>,
@@ -80,7 +80,7 @@ impl PlainPaths {
         Ok(match self.at(path)? {
             At::Missing => Entry::Missing,
             At::Directory => Entry::Directory,
-            // Only queried for this source's exact listed names in the two allowed layouts. A regular
+            // Only queried for this source's exact listed names in the allowed layouts. A regular
             // file is evidence *for placement*, even if edited or unowned. Never use it to adopt.
             At::File(_) => Entry::CompatibleFile,
             At::Link => Entry::Link,

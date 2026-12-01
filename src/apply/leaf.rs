@@ -107,13 +107,15 @@ impl LeafTarget<'_> {
             return Err(local("shared destinations, skills, settings and work directories must be separate"));
         }
         // Check the configured root against the immutable binding BEFORE probing even a directory.
-        // Check the alternate layout by exact name, but don't treat a dirty *bound* leaf as
+        // Check an instruction's alternate layout by exact name, but don't treat a dirty *bound* leaf as
         // evidence for relocation. Its content goes to reconcile below.
         resolve_destination(self.source, self.root, &[], Some(self.binding), |p| entry(p, &[], &mut a.hasher)).map_err(local)?;
-        let flat = fold(&dir.to_string_lossy()) == fold(&self.root.to_string_lossy());
-        let alternate = if flat { self.root.join(self.source.owner_and_name().unwrap().1) } else { self.root.to_owned() };
-        if entry(&alternate.join(name), &[], &mut a.hasher).map_err(local)? != Entry::Missing {
-            return Err(local("a file also occupies the alternate destination"));
+        if self.source.kind == crate::source::SourceKind::Instructions {
+            let flat = fold(&dir.to_string_lossy()) == fold(&self.root.to_string_lossy());
+            let alternate = if flat { self.root.join(self.source.owner_and_name().unwrap().1) } else { self.root.to_owned() };
+            if entry(&alternate.join(name), &[], &mut a.hasher).map_err(local)? != Entry::Missing {
+                return Err(local("a file also occupies the alternate destination"));
+            }
         }
         let live = dir.join(name);
         crate::tree::check_leaf_length(dir.to_string_lossy().encode_utf16().count(), name).map_err(local)?;

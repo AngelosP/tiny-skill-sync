@@ -103,12 +103,12 @@ allows the same current-or-historical adoption checks.
 
 4. Review the source page. Its type sections show detected counts, including zero and types set to **Sync off**;
    plugin rows include their declared details. Preview rows have no local status or repair actions, and links use the
-   discovered GitHub paths. The **Check every**, **Keep in sync**, **What to sync** and folder-rule settings remain
+   discovered GitHub paths. The **Sync every**, **Keep in sync**, **What to sync** and folder-rule settings remain
    editable. **Keep in sync** starts off while you review. **What to sync** is open by default; content sections
    start collapsed. **What to sync** can also collapse; its type icons are solid when on and dimmed when off, with
    adjacent text spelling out each type's state. A collapsed type with something that needs you shows a warning after
    its name. Type-section text says the detected count, whether syncing is off, and whether
-   the section is open. Changing type choices or **Check every** reuses the preview; changing repository-specific
+   the section is open. Changing type choices or **Sync every** reuses the preview; changing repository-specific
    inclusion or folder rules refreshes it.
    **Cancel** saves nothing and installs nothing. **Add and keep in sync** saves the source and starts its first check. When
    approvable plugins are present, **Add and approve plugins** is a separate explicit choice; using the regular Add
@@ -210,11 +210,9 @@ A source finds `*.agent.md` files (agents) and `*.instructions.md` files (instru
 only directly in it; see [What a source finds](#what-a-source-finds). Each file is installed by its own name, flat.
 `AGENTS.md`, `copilot-instructions.md` and Cursor rules are never imported.
 
-The default destinations are `%USERPROFILE%\.copilot\agents` and `%USERPROFILE%\.copilot\instructions`. The app
-can reuse a single existing layout, either flat in that folder or in a child named after the GitHub repository.
-When both layouts contain matching names, the app holds the source rather than making more copies. Once bound,
-the source stays in that layout; a blocked file does not move it or stop safe sibling changes. A file is adopted
-only when its contents match upstream under the normal text rules. It is not adopted just because its name matches.
+Agents go directly in `%USERPROFILE%\.copilot\agents`. For example, `tools/review.agent.md` becomes `%USERPROFILE%\.copilot\agents\review.agent.md` regardless of the repository name. Copies in subfolders are left alone. If this PC previously recorded a repository subfolder as the agent destination, remove and re-add the source to sync agents to the root. No files are moved or deleted for you.
+
+Instructions still use `%USERPROFILE%\.copilot\instructions` or an existing child named after the GitHub repository. If both contain matching names, the app holds the instructions rather than choosing between them. Once recorded, that destination stays fixed. For both types, the app adopts a file only when its contents match upstream under the normal text rules, not just because its name matches.
 
 Loose files are tracked individually. The app never removes their containing folder or an unrelated file. It
 needs a complete, safe listing confirmed at a GitHub commit to remove an unedited managed file. A listing with no
@@ -409,13 +407,14 @@ update, the tray starts its new version with `--restarted` (or `--restarted-open
 The main window, **Show changes** and **Preview** share the band just below the title bar. It is 90 pixels high
 at 100% display scale, up from 72; the controls stay the same size. Five mountain ridges overlap against a flat
 sky: white in light mode, black in dark mode. If you change your Windows accent while the window is open, the
-mountains change colour with it, but the header text and buttons stay neutral. Blue and other accents use brighter,
-more vivid shades in dark mode.
+mountains and **Sync now** change colour with it. The heading and the choices in **Show changes** stay neutral.
+Blue and other accents use brighter, more vivid shades in dark mode.
 
 The logo beside the main heading matches the [tray icon](#the-tray-icon) in both colour and fill, and changes with
-it. The four type icons (skills, agents, instructions and plugins) are decoration: they sit along a ridge when
-there is room and disappear together when the text or buttons need the space. In Windows high contrast, the band
-uses the system window colour with a line in the system text colour. The mountains and decorative icons are hidden.
+it. Faint, tilted icons for skills, agents, instructions and plugins fill the open sky in staggered rows. They start
+past the longer line of the heading and stay clear of every ridge and button. Longer text leaves room for fewer icons.
+In Windows high contrast, the band uses the system window colour with a line
+in the system text colour. The artwork is hidden, and **Sync now** uses the system highlight and text colours.
 
 The band says how everything is in one sentence ("All skills are up to date", "1 skill needs your
 attention", "1 source can't be read"); when your sources hold more than one type, it says "items" ("All items are up
@@ -426,17 +425,20 @@ came of it ("Checked: skills were updated", "Checked: nothing new on GitHub"), n
 source that also syncs agents still says "skills were updated" when only its skills changed. **Sync now** checks every
 enabled source at once. Items you edited or deleted are never replaced without asking. Hover over it to read the same.
 
-Down the left are your sources, and **Add source**, **Activity** and **Settings**. Each source takes two lines: the repository name with its owner dimmed in front of it, beside its status mark, then a small chip for each type (icon and count, or muted when it is off). A chip is amber with a warning sign when that type needs you. A status word appears only when something is not simply up to date; a source that is up to date shows just a calm green check. The branch and folder stay in the source's details and hover text. When the list is too narrow for every type, a "+2" chip, for example, means two more types; it is amber when one of those needs you. A screen reader hears every type spelled out, for example "Skills 3, Instructions: Sync off", and resting the mouse on a source shows the full repository, branch, folder, type summary and status, even when the list cuts text short. Drag the splitter
-between the list and the page to see more of a long name. Or Tab to **Resize list** and use Left or Right to move it
+Down the left are your sources, then **Add source**, **Activity** and **Settings**. Each source uses one line: its status mark, repository name and type counts. A type that is off is dimmed; a type that needs you has an amber warning. If not every count fits, a chip such as "+2" stands for the remaining types and warns if any of them need you. A narrow list shortens the owner, then the repository name. An extra status word appears only when needed and there is room. Hover over the row or use a screen reader for the full repository, branch, folder, type counts and status.
+
+Hovering highlights the whole row in the sidebar, in a source's item list and in the file lists in **Show changes** and **Preview**. The highlight stays on an item as you move across its name, status, buttons or expanded details. Hovering alone does not select it or run an action.
+
+Drag the thin divider between the list and the page to see more of a long name. The line lights up and widens when you hover or drag. Or Tab to **Resize list** and use Left or Right to move it
 8 pixels at 100% display scale (hold Shift for 32); Home and End go to the narrowest and widest list. The list keeps at least 160 pixels and
 the page at least 360 when the window is wide enough. The window remembers the width you choose on this PC (the third
-number in `window.txt`). Nothing widens or narrows when you move the mouse over it.
+number in `window.txt`). Hovering alone does not resize either pane.
 
 - **A source:** its location (with a **Private** label when it is read with your token), the folder and branch, and
   when it was last checked.
   - When it can't be read, a box says why, with **Try again** and **Open Settings** (where the GitHub sign-in is).
-  - **Check every** sets how often it is checked: **Default** (the interval in Settings), a common interval, or
-    **Custom…**.
+  - **Check now** checks only this saved source and only the types turned on for it. If the source is paused or all its types are off, the button is disabled and **More** does not offer it. If a skill change was interrupted, the app cannot tell for certain which source started it, so even that source's check must wait. A check also stops if recovery would change another source's agent or instruction file. Choose **Sync now** in the header to finish recovery and check all enabled sources.
+  - **Sync every** sets how often this source syncs: **Default** (the interval in Settings), a common interval, or **Custom…**.
   - **Keep in sync** off pauses it: it is not checked, and nothing it installed is changed.
   - On a saved source, **What to sync** starts collapsed and the content sections (including **Never synced**, when
     present) start expanded. The app remembers sections you open or close for that source until you quit.
@@ -498,7 +500,7 @@ number in `window.txt`). Nothing widens or narrows when you move the mouse over 
     4 MiB from either side, and links (never followed) are named but not shown.
 - **Activity:** what the app did recently, newest first, and what went wrong.
 - **Settings:**
-  - **Check for updates every**: the default interval, for every source set to **Default** (1 day at first).
+  - **Sync every**: the default interval, for every source set to **Default** (1 day at first).
   - **Sources**: **Sync skills by default**, **Sync agents by default**, **Sync instructions by default** and **Sync
     plugins by default** (all on at first), **Include repo-specific skills and agents** (off at first), and
     **Ignored folders** with **Edit…**. A source can override each of them.

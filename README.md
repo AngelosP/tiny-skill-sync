@@ -62,8 +62,7 @@ One source can hold four types of content, found at any depth below the location
 A plugin or skill owns everything inside it, so its bundled parts are never synced on their own. Each type can be
 turned off in Settings or for one source. Folders such as `tests` and `examples`, and the skills and agents in a
 repository's own `.github` or `.claude` folders, are skipped by default; the preview says what was skipped.
-See [What a source finds](docs/GUIDE.md#what-a-source-finds). The app can reuse an existing repo-named folder
-without duplicating its files; it adopts only copies that match.
+See [What a source finds](docs/GUIDE.md#what-a-source-finds). Agent files go directly in the agents folder, never in a repository subfolder. Instructions can still use an existing repo-named folder. The app adopts only copies that match.
 
 On each scheduled check, it installs new skills and updates copies you have not edited. When GitHub removes a skill,
 only its proven upstream files are removed; your added files stay. A network failure never counts as a deletion.

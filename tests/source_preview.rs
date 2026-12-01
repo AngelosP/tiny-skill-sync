@@ -41,7 +41,7 @@ impl Drop for Override {
 }
 
 #[test]
-fn loose_preview_uses_only_the_drafts_names_in_the_two_layouts_without_writing() {
+fn loose_preview_checks_only_the_drafts_names_in_each_types_supported_layouts_without_writing() {
     let w = World::new("source-placement");
     let agents = w.root.join("agents");
     let instructions = w.root.join("instructions");
@@ -105,9 +105,9 @@ fn loose_preview_uses_only_the_drafts_names_in_the_two_layouts_without_writing()
     fs::write(child.join("unrelated.agent.md"), "mine").unwrap();
     assert_eq!(preview(&source).destination, first.destination, "a repo folder is not a matching filename");
     fs::write(child.join("Mixed #1.agent.md"), "local edits, not proof of ownership").unwrap();
-    let nested = preview(&source);
+    assert_eq!(preview(&source).destination, first.destination, "a same-named copy in the repo folder is not an agent destination");
     fs::write(agents.join("Two.agent.md"), "mine too").unwrap();
-    assert!(matches!(preview(&source).destination, PreviewDestination::Held(why) if why.contains("both")));
+    assert_eq!(preview(&source).destination, first.destination);
 
     let bound = resolve_destination(&rules, &instructions, &rule.names, None, |p| {
         Ok(if p == instructions || p == instructions.join("Kit") {
@@ -130,7 +130,6 @@ fn loose_preview_uses_only_the_drafts_names_in_the_two_layouts_without_writing()
     remote.put(REPO, "selected/CON.instructions.md", "unsafe");
     let rejected = preview(&rules);
     drop(w);
-    assert_eq!(nested.destination, PreviewDestination::Resolved(child));
     assert_eq!(rejected.names, rule.names);
     assert!(rejected.errors.iter().any(|e| e.contains("CON.instructions.md") && e.contains("reserved")));
     assert_eq!(rejected.destination, PreviewDestination::NotChecked);

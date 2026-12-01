@@ -69,7 +69,6 @@ const FILES: i32 = 105;
 const CODE: i32 = 106;
 const SPLITTER: i32 = 107;
 /// The entries of a repository's More menu.
-const SYNC_ONE: &str = "Check now";
 const ON_GITHUB: &str = "Open on GitHub";
 const SKILLS_FOLDER: &str = "Open skills folder";
 const REMOVE: &str = "Remove source…";
@@ -728,7 +727,7 @@ fn add_question(default: Interval, form: &AddForm) -> Ask {
             check: Some(Box::new(|text, _| page::location_hint(text))),
             empty_ok: false,
         }),
-        combo: Some(("Check every".to_string(), items, shown)),
+        combo: Some((page::SYNC_EVERY.to_string(), items, shown)),
         note: Some((
             glyph::LOCK,
             "Private repositories work automatically when you are signed in with the GitHub CLI or have saved a token in Settings.".to_string(),
@@ -770,7 +769,7 @@ fn ask_add_form(hwnd: HWND, initial: &AddForm) -> Option<AddForm> {
     match page::parse_every(&reply.combo) {
         Ok(every) => Some(AddForm { address: reply.text, every }),
         Err(error) => {
-            shell::tell(format!("Check every: {error}"));
+            shell::tell(format!("{}: {error}", page::SYNC_EVERY));
             update(hwnd);
             None
         }
@@ -859,21 +858,20 @@ fn offer_startup(hwnd: HWND) {
     }
 }
 
-/// Check every, of the repository shown or (`default`) in Settings: an entry was chosen.
+fn interval_input(combo: &str, custom: impl FnOnce() -> Option<String>) -> Option<String> {
+    let value = control::combo_value(combo);
+    if value == CUSTOM { custom() } else { Some(value.to_owned()) }
+}
+
+/// Sync every, of the repository shown or (`default`) in Settings: an entry was chosen.
 fn every(hwnd: HWND, combo: HWND, default: bool) {
     let source = shown_source(|s, _| s.clone());
     let draft = (!default).then(current_draft).flatten();
-    let mut text = text_of(combo);
-    if text == CUSTOM {
-        match custom_interval(hwnd, default) {
-            Some(typed) => text = typed,
-            None => {
-                // Shows what is set again, instead of "Custom…".
-                render(hwnd);
-                return;
-            }
-        }
-    }
+    let Some(text) = interval_input(&text_of(combo), || custom_interval(hwnd, default)) else {
+        // Shows what is set again, instead of "Custom…".
+        render(hwnd);
+        return;
+    };
     if default {
         match Interval::parse(&text).and_then(Interval::validate_poll) {
             Ok(every) => {
@@ -883,7 +881,7 @@ fn every(hwnd: HWND, combo: HWND, default: bool) {
                     Ok(changed)
                 });
             }
-            Err(e) => shell::tell(format!("Default check interval: {e}")),
+            Err(e) => shell::tell(format!("{}: {e}", page::SYNC_EVERY)),
         }
     } else if let Some(draft) = draft {
         match page::parse_every(&text) {
@@ -891,7 +889,7 @@ fn every(hwnd: HWND, combo: HWND, default: bool) {
                 let _ = shell::edit_draft(draft.input.ticket, |settings| settings.interval = every);
             }
             Ok(_) => shell::tell("This preview is no longer current.".to_string()),
-            Err(error) => shell::tell(format!("Check every: {error}")),
+            Err(error) => shell::tell(format!("{}: {error}", page::SYNC_EVERY)),
         }
     } else if let Some(source) = source.filter(|s| shown_source(|now, _| now == s) == Some(true)) {
         match page::parse_every(&text) {
@@ -902,7 +900,7 @@ fn every(hwnd: HWND, combo: HWND, default: bool) {
                     Ok(changed)
                 });
             }
-            Err(e) => shell::tell(format!("Check every: {e}")),
+            Err(e) => shell::tell(format!("{}: {e}", page::SYNC_EVERY)),
         }
     }
     update(hwnd);
@@ -919,7 +917,7 @@ fn custom_interval(hwnd: HWND, default: bool) -> Option<String> {
         })
     };
     let question = Ask {
-        heading: "Check for updates every".to_string(),
+        heading: page::SYNC_EVERY.to_string(),
         text: "Type how often, such as 45 minutes, 2 hours, 3 days or 2 weeks.".to_string(),
         field: Some(Field::Text {
             label: "Interval".to_string(),
@@ -1083,8 +1081,8 @@ fn switch_startup(on: bool) -> Result<Startup, String> {
 fn more(hwnd: HWND, button: HWND) {
     let Some(source) = shown_source(|s, _| s.clone()) else { return };
     let mut items = Vec::new();
-    if source.enabled {
-        items.push(SYNC_ONE);
+    if shown_check_id().is_some() {
+        items.push(page::CHECK_NOW);
     }
     items.push(ON_GITHUB);
     if source.lanes.id(SourceKind::Skills).is_some() {
@@ -1096,14 +1094,23 @@ fn more(hwnd: HWND, button: HWND) {
         return;
     }
     match items[chosen] {
-        SYNC_ONE => {
-            shell::want(Job::Check(Some(source.id)));
+        page::CHECK_NOW if shown_check_id().as_ref() == Some(&source.id) => {
+            shell::want(Job::check_source(source.id));
         }
         ON_GITHUB => open_on_github(&page::lane_config(&source, SourceKind::Skills, &source.id)),
         SKILLS_FOLDER => open_skills_folder(),
         REMOVE => remove(hwnd, &source),
         _ => {}
     }
+}
+
+fn shown_check_id() -> Option<String> {
+    with_state(|st| {
+        let Some(Page::Repo(id)) = &st.page else { return None };
+        let cfg = &st.snap.as_ref()?.cfg;
+        page::can_check(cfg.find_source(id)?, cfg.global()).then(|| id.clone())
+    })
+    .flatten()
 }
 
 fn open_on_github(repo: &RepoConfig) {
@@ -1600,6 +1607,11 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             id::NAV_ACTIVITY => go(hwnd, Some(Page::Activity)),
             id::NAV_SETTINGS | id::OPEN_SETTINGS => go(hwnd, Some(Page::Settings)),
             id::MORE => more(hwnd, ctl),
+            id::CHECK_NOW => {
+                if let Some(id) = shown_check_id() {
+                    shell::want(Job::check_source(id));
+                }
+            }
             id::ENABLED => set_enabled(ctl),
             id::APP_AUTO => {
                 let on = unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } != 0;
@@ -1611,7 +1623,7 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             n if n == id::GLOBAL_REPO_ITEMS || (id::GLOBAL_TYPE..id::GLOBAL_TYPE + 4).contains(&n) => global_switch(hwnd, n, ctl),
             id::RETRY => {
                 if let Some(source) = shown_source(|s, _| s.id.clone()) {
-                    shell::want(Job::Check(Some(source)));
+                    shell::want(Job::check_source(source));
                 }
             }
             id::OPEN_SKILLS => open_skills_folder(),
@@ -1809,6 +1821,13 @@ mod tests {
         assert!(check("o/r", 0).is_ok());
         assert!(check("https://github.com/o/r/blob/main/SKILL.md", 0).is_err(), "a file address is not a location");
         assert!(check("https://gitlab.com/o/r", 0).is_err());
+    }
+
+    #[test]
+    fn a_named_schedule_choice_dispatches_its_value_or_opens_the_custom_question() {
+        assert_eq!(interval_input("Sync every\n6 hours", || panic!("not custom")).as_deref(), Some("6 hours"));
+        assert_eq!(interval_input("Sync every\nCustom…", || Some("2 weeks".into())).as_deref(), Some("2 weeks"));
+        assert_eq!(interval_input("Sync every\nCustom…", || None), None);
     }
 
     #[test]

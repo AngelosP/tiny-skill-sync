@@ -184,6 +184,39 @@ public static class TssLive {
         }
     }
 
+    // Measure a single continuous, centred stripe of constant width, not just three isolated samples.
+    // PrintWindow can report success with an empty bitmap; ask the control to paint its client in that case.
+    public static int DividerWidth(IntPtr hwnd) {
+        RECT r;
+        if (!GetClientRect(hwnd, out r) || r.Right < 3 || r.Bottom < 8) return -1;
+        int w = r.Right, h = r.Bottom, tolerance = (int)Math.Ceiling(GetDpiForWindow(hwnd) / 96.0) + 1;
+        using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb)) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                using (Graphics g = Graphics.FromImage(bmp)) {
+                    IntPtr dc = g.GetHdc();
+                    try {
+                        if (attempt == 0) PrintWindow(hwnd, dc, 3);
+                        else SendMessageW(hwnd, 0x318, dc, IntPtr.Zero); // WM_PRINTCLIENT
+                    } finally { g.ReleaseHdc(dc); }
+                }
+                int left = -1, right = -1;
+                for (int y = 0; y < h; y++) {
+                    int bg = bmp.GetPixel(0, y).ToArgb(), first = -1, last = -1;
+                    for (int x = 1; x < w; x++) {
+                        if (bmp.GetPixel(x, y).ToArgb() == bg) continue;
+                        if (first < 0) first = x;
+                        else if (x != last + 1) return -1;
+                        last = x;
+                    }
+                    if (y == 0) { left = first; right = last; }
+                    if (first != left || last != right) return -1;
+                }
+                if (left >= 0) return Math.Abs(left + right + 1 - w) <= tolerance ? right - left + 1 : -1;
+            }
+            return -1;
+        }
+    }
+
     // The average colour of a part of a picture, as { R, G, B }: what a dithered fill looks like from a step back.
     // { -1, -1, -1 } when the part is outside the picture.
     public static int[] Mean(string path, int x, int y, int w, int h) {
@@ -493,8 +526,8 @@ $UiPanel = @{ Hero = 101; Nav = 102; Page = 103; Head = 104; Files = 105; Code =
 # Save token and Delete token are left out on purpose: the saved token is shared by every copy of the app.
 $UiId = @{
     Sync = 200; HeroTitle = 201; HeroSub = 202
-    NavAdd = 300; NavActivity = 301; NavSettings = 302; NavHead = 303; NavRepo = 1000
-    WelcomeAdd = 305; More = 310; Every = 311; Enabled = 312; Retry = 313; OpenSettings = 314
+    NavAdd = 300; NavActivity = 301; NavSettings = 302; NavRepo = 1000
+    WelcomeAdd = 305; CheckNow = 306; More = 310; Every = 311; Enabled = 312; Retry = 313; OpenSettings = 314
     ConfirmSource = 315; CancelSource = 316; RetrySource = 317; EditSource = 318; ApproveSource = 319
     # Plus the index of the type (Skills, Agents, Instructions, Plugins).
     SourceType = 326; GlobalType = 414
@@ -956,7 +989,9 @@ function Set-UiText([IntPtr]$Control, [string]$Text) {
 # the choice is made.
 function Choose-Ui([IntPtr]$Window, [int]$Panel, [int]$Id, [string]$Entry) {
     $list = Get-Ui $Window $Panel $Id
-    Set-UiText $list $Entry
+    $current = [TssLive]::Text($list) -split '\r?\n', 2
+    $text = if ($current.Count -eq 2) { "$($current[0])`n$Entry" } else { $Entry }
+    Set-UiText $list $text
     [void][TssLive]::PostMessageW([TssLive]::GetDlgItem($Window, $Panel), $WM_COMMAND, [IntPtr](($CBN_SELENDOK -shl 16) -bor $Id), $list)
 }
 

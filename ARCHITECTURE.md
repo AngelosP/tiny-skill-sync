@@ -41,7 +41,7 @@ case by case. Code that talks to Windows is kept in `src\win\`.
 | `portable` | Versioned settings and repository companion files beside the executables; portable skills-path expansion. | file I/O |
 | `tree` | Reads a GitHub tree listing; turns the inventory into one lane's installable items (`lane_discovery`) and checks each skill's files against the path rules. | yes |
 | `seen` | `seen.json`: what each source's last complete listing held (branch and per-type summary), for display only. | file I/O |
-| `source` | Source kinds, preview data and per-machine selection of flat or repo-named file destinations. | yes, except root lookup |
+| `source` | Source kinds, preview data and per-machine file destinations: root for Agents, flat or repo-named for Instructions. | yes, except root lookup |
 | `pathsafe` | Rules for names and paths that come from GitHub (no `..`, no `CON`, no case clashes, length). | yes |
 | `plugins::catalog`, `plugins::plan` | Match plugin manifests at a branch root; decide native actions from the catalog, local consent and Copilot's listings. | yes |
 | `apply::plugins`, `win::copilot` | Run planned actions through `PluginManager` and verify the result with Copilot CLI. | Windows and file I/O |
@@ -245,7 +245,9 @@ the engine runs each lane through the same typed pipeline as before, using a `Re
   and an unchanged source still costs one conditional request. These entries are scheduling data only: they own
   nothing and never decide an adoption, an update or a deletion. One goes when the lane gets a real record, and it is
   ignored and dropped at the next save when the lane's location changed or the lane is no longer configured.
-- Scheduling and **Check now** are per source: a due lane, or `Which::One` with the source ID or a file lane's ID,
+- **Check now** verifies and syncs only the saved source's active lanes. It is disabled for a paused source or one with no active lanes, and absent on a draft. The queue and worker both check the selected source's identity, active lanes and effective folder rules against reloaded settings. Turning on a single type queues only its lane, even when the lane ID is also the source ID. A scoped report leaves neighboring rows and the watcher's global look alone.
+- Both writable stages (local verification and sync) check for interrupted work under `engine.lock` before recovery runs. A scoped check refuses any pending Skills change: its marker does not record the repository, branch and folder where the change began. It also refuses loose-file recovery outside the selected source or lane. **Sync now** can finish global recovery before checking all enabled sources. Only a completed global look at the disk acknowledges the home watcher's state stamp; a scoped check followed by a settings reload or scheduling decision does not.
+- Scheduling is per source: a due lane, or `Which::One` with the source ID or a file lane's ID,
   checks every lane of that source, plugins included. `Which::One` with a plugin lane's ID (as `tss resolve` and the
   plugin rows use) checks only that lane. Reports stay per lane.
 - After every complete listing `sync_source` hands the engine the source's branch (the one the plugin lane resolved,
@@ -420,8 +422,7 @@ stateDiagram-v2
 Before accepting any absence it checks a complete, safe listing at the recorded source and pinned commit.
 A refusal or failed lookup is not absence. The empty-listing confirmation is separate from the full local check.
 Remote planning and downloads finish before changing files. After a local binding is recorded, a blocked leaf is
-held without moving the binding or holding unrelated leaves. The alternate layout is still checked for that exact
-name; an ambiguous unbound layout is never selected.
+held without moving the binding or holding unrelated leaves. Agents use only their root. An old agent subfolder binding remains readable but is never used to sync or recover a file, or reinterpreted as ownership in the root. Instructions still check the alternate layout for that exact name; an ambiguous unbound layout is never selected.
 
 `apply::leaf` stages verified bytes in `.tss-leaf-work` on the destination volume, outside the installed files.
 New work requires the directory's owner marker to match its physical identity and the settings home. The journal
@@ -710,12 +711,15 @@ everything they show.
   After the popup returns, the window looks up the repository and skill again before acting: a refresh can reorder
   the rows or remove a command while the menu is open. Keyboard focus returns by skill identity rather than by the
   old row index.
+  Navigation entries paint their full width. For source items, the page also supplies the bounds between row dividers, including expanded details. The panel paints one hover background behind every control in the row; crossing from the heading to an action changes the action under the pointer, not the row highlight or click targets. Only the old and new row bounds need repainting.
 - **`paint.rs`** draws each paint into one off-screen bitmap and copies it to the screen at once, so nothing flickers.
   Rounded boxes are anti-aliased by hand (GDI cannot); text is drawn by GDI with ClearType. Positions are in DIPs and
   become pixels at the window's DPI. A control has no background of its own: it asks its parent to draw what is under
   it into the same bitmap (`WM_PAINTBG`), so its corners blend with the card beneath. In the header, `Deco::BandPrint`
   draws five overlapping mountain layers against a flat sky. Each ridge has its own peaks and slopes. The picture
-  is positioned relative to the band, not to the control being repainted, so the ridges line up behind the controls.
+  is positioned relative to the band, not to the control being repainted, so the ridges and scattered glyphs line up
+  behind the controls. The glyphs blend into the sky through small grayscale masks from the same icon font
+  as the lists. Each glyph and tilt is rasterized once per DPI; closing the window releases the masks.
   Text in a clear ink is not drawn.
 - **`theme.rs`** holds the Windows 11 light and dark colours and the high contrast colours. It follows the app mode the
   user chose in Windows (`AppsUseLightTheme`) and the accent colour, as the seven shades Windows derives from it
@@ -725,7 +729,8 @@ everything they show.
   uxtheme, both loaded only when a window opens. The title bar keeps the window background (`Bg`).
   In the band, the sky is solid white in light mode and solid black in dark mode. The mountains take their shades
   from the Windows accent. In dark mode, blue and other accents use brighter, more vivid shades.
-  The header text and controls use neutral colours. The status logo keeps the tray's colour and fill, not the accent.
+  **Sync now** uses the Windows accent, with distinct hover and pressed shades and a focus ring in its lettering colour.
+  The header text and the choices in Show changes stay neutral. The status logo keeps the tray's colour and fill, not the accent.
   In Windows high contrast the band uses Window with a WindowText line, without mountains or decorative type icons;
   its primary buttons use Highlight and HighlightText.
   On the pages, buttons, switches and links still use the accent colours (`Accent`, `AccentText`, `OnAccent`).
@@ -744,7 +749,7 @@ everything they show.
   shows a chevron, an icon, then its title. Type sections show detected counts, including zero and Sync off, and
   their section text spells out the count, type state and expanded/collapsed state. A collapsed type that is on and
   has something needing the user (an item needing attention or a plugin awaiting approval, as on its chip in the
-  sources list) shows a warning after its title, and its section text adds "Needs your attention."
+  sources list) shows a warning after its title, and its section text adds "Needs your attention." A collapsed disclosure has the same 56-DIP hit area as a single schedule card; opening it leaves a compact heading above the contents.
 - **`window.rs`** is the main window: the header band at the top, the repositories down the left, the page on the
   right. The main view, **Show changes** and **Preview** share a 90-DIP band (`HERO_H` in `page.rs`), up from
   72 DIPs without enlarging the controls. Both `page::backdrop` and `page::diff_backdrop` draw `page::band` in the
@@ -765,7 +770,7 @@ everything they show.
   to the narrowest and widest list (`page::width_after_key`). A drag or resize key saves the preferred list width as the
   third number in `window.txt`; a smaller window limits what is shown without changing that preference. The cards,
   headers and contents use the same `DiffLayout`. Selection, opened unchanged lines and scroll positions survive
-  the resize. Hovering never changes the width and the splitter adds no timer.
+  the resize. The divider is a thin full-height line, without a grip. Hover or drag highlights the full line, and keyboard focus outlines it. Hovering never changes the pane widths and the splitter adds no timer.
 - **`dialogs.rs`** asks questions in a small modal window drawn the same way, with a native edit box for typing.
   The client fits the monitor's work area after allowing for the frame. The panel scrolls to show the rest of the
   question and brings the focused control into view. It is not `TaskDialogIndirect`, which lives only in comctl32
@@ -792,9 +797,11 @@ it). So the UI state lives in thread-local `RefCell`s borrowed only with `try_bo
 call that runs a message loop (a question, the tray menu, `DestroyWindow`).
 
 The main header (`page::hero`) holds the tray status logo, a title, the line under it and **Sync now**. The logo
-shows the app's health; the check-dots in the list show the status of individual entries. The icons of the four
-types sit along a ridge in list order (`page::stations`). They are decorations, not controls, and appear only when
-all four fit clear of the measured text and buttons.
+shows the app's health; the check-dots in the list show the status of individual entries. The four type glyphs form
+a faint pattern in four staggered rows of sky (`page::monogram`). All three headers leave the full height clear from
+the left edge to 16 DIPs past the wider visible line of text. A mark too close to a button or ridge is left out whole,
+without moving its neighbours. The ridge check uses the same five hill profiles as the painter, at their maximum wave
+height across the stamp, with room for pixel rounding and the soft ridge edges. The marks are decorations, not controls.
 
 The band's title says how everything is in one line, the worst first: a problem of the app, sources that can't be read,
 items that need you, sources that need you, the first check still to come, or all up to date. The line under it says
@@ -811,14 +818,10 @@ check-dot and no word; other statuses keep their word in a pill. Plugin rows reu
 same rule. The tooltip of a check-dot row starts with its tag, since the dot has no word, and the row's window text
 still says the tag. Its window text also carries the explanation (`Row.text`, `board.rs`) and known facts for the row
 tooltip, whether open or closed; hovering an action shows that action's tooltip instead. A source entry in the list on
-the left uses the same tooltip for its whole window text (`page::nav_name`), which its painted lines may cut short.
-`page::source_entry` keeps every entry at two lines, 56 DIPs high
-(`ENTRY_H`). Line 1 is the repository in strong type with its owner dimmed in front ("owner/"); the owner shortens,
-then goes, and the repository is cut last. Line 2 is small rounded count chips, one per type (icon and count): a chip
+the left uses the same tooltip for its whole window text (`page::nav_name`), which its painted line may cut short.
+`page::source_entry` keeps every source on one 36-DIP navigation row (`ENTRY_H`). The list starts directly with the first source, or Add source if empty. The repository is in strong type with its owner dimmed in front ("owner/"); the owner shortens, then goes, and the repository is cut last. Alongside are small rounded count chips, one per type (icon and count): a chip
 whose type needs the user is amber with a warning sign, and a type that does not sync has no fill and is muted. Chips
-that cannot fit become a "+N" chip, amber when a hidden type needs the user. The status text at the right of line 2
-shows only when the source is not simply up to date (the check-dot says that); it keeps its whole width and the chips
-give way to it. The status mark is centred vertically, and the selected entry keeps its accent bar. Hover and
+that cannot fit become a "+N" chip, amber when a hidden type needs the user. The status word at the right appears only when needed and when it fits alongside the name and counts or overflow chip. The status mark is centred vertically, and the selected entry keeps its accent bar. Hover and
 selection are drawn by one routine shared with the Add source, Activity and Settings rows. The full location, types
 and status remain in the window text and tooltip.
 Only attention/error rows with resolution choices expand. Routine commands remain beside the name even while

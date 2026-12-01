@@ -129,6 +129,184 @@ fn started(s: &mut Setup) -> App {
     app
 }
 
+#[test]
+fn check_now_reloads_and_checks_only_the_selected_non_skills_source() {
+    let mut s = Setup::installed("app-check-selected");
+    let mut cfg = config(vec![repo("fx", REPO, "skills"), repo("tools", "o/tools", "")]);
+    cfg.edit(|sources, _| {
+        sources[1].set_type(SourceKind::Skills, Some(false));
+        sources[1].set_type(SourceKind::Agents, Some(true));
+        sources[1].set_type(SourceKind::Instructions, Some(true));
+    });
+    cfg.skills_dir = Some(s.w.skills.to_string_lossy().into_owned());
+    let file = s.w.paths().config_file();
+    cfg.save(&file).unwrap();
+    let lanes: Vec<_> = cfg.lanes_of("tools").iter().map(|r| r.id.clone()).collect();
+    assert_eq!(lanes.len(), 2);
+    assert!(cfg.find("tools").is_none());
+    let dir = s.w.root.join("exe");
+    std::fs::create_dir(&dir).unwrap();
+    let mut app = App::new(cfg, s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file, dir));
+    run(&mut app, &mut s.engine, T0);
+    s.remote.put("o/tools", "review.agent.md", "review");
+    s.remote.put("o/tools", "style.instructions.md", "style");
+    s.remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V2);
+    let displayed = row(&app, "alpha");
+    let mut state = s.w.state();
+    state.repo_mut("fx").skill_mut("alpha").unwrap().updated = Some(T0 + 300);
+    state.save(&s.w.state_file()).unwrap();
+    let neighbor = state.repos["fx"].clone();
+    s.remote.reset();
+
+    app.want(Job::check_source("tools".into()));
+    app.request_settings_reload();
+    app.queue_initial_settings_load();
+    run_next(&mut app, &mut s.engine, T0);
+    let done = app::perform(&mut s.engine, &app.next_order().unwrap(), &cancel_flag());
+    let Ok(Answer::Checked { verified: Some(verified), sync }) = &done.result else { panic!("expected a completed check") };
+    assert_eq!(verified.lanes, lanes, "the local check must not walk neighboring sources");
+    assert!(verified.skills.iter().all(|r| lanes.contains(&r.repo_id)));
+    assert_eq!(sync.repos.iter().map(|r| &r.repo_id).collect::<Vec<_>>(), lanes.iter().collect::<Vec<_>>());
+    assert!(!s.remote.log().iter().any(|call| call.contains(REPO)), "the neighbor was not queried");
+    assert_eq!(std::fs::read_to_string(s.w.root.join("agents").join("review.agent.md")).unwrap(), "review");
+    assert_eq!(std::fs::read_to_string(s.w.root.join("instructions").join("style.instructions.md")).unwrap(), "style");
+    assert_eq!(s.w.read("alpha/SKILL.md"), ALPHA_V1);
+    assert_eq!(s.w.state().repos["fx"], neighbor);
+    assert!(app.want(Job::Plan));
+    app.finish(done, T0);
+    assert_eq!(row(&app, "alpha"), displayed, "the scoped report must not change the neighbor's row");
+    assert_eq!(run_next(&mut app, &mut s.engine, T0).0, Job::Plan);
+    let on_disk = engine::stamp_of(&s.w.state_file());
+    assert!(on_disk.is_some());
+    if on_disk != app.state_stamp() {
+        app.want(Job::Look);
+    }
+    assert_eq!(app.queued(), &[Job::Look], "a home notification after the plan must still refresh the other source");
+    run(&mut app, &mut s.engine, T0);
+    assert_eq!(app.state_stamp(), on_disk, "the global look acknowledges this change once");
+    assert_eq!(row(&app, "alpha").facts.unwrap().updated, Some(T0 + 300));
+}
+
+#[test]
+fn check_now_leaves_the_watchers_global_look_queued() {
+    let mut app = bare();
+    app.next_order();
+    assert!(app.want(Job::check_source(fx())));
+    assert!(app.want(Job::Look), "a check of one source cannot report an edit to another");
+}
+
+#[test]
+fn check_now_cancels_stale_clicks_before_or_after_dispatch() {
+    let mut s = Setup::fresh("app-check-stale");
+    s.cfg.skills_dir = Some(s.w.skills.to_string_lossy().into_owned());
+    for edit in ["remove", "pause", "lanes", "folders"] {
+        let mut changed = s.cfg.clone();
+        changed.edit(|sources, global| match edit {
+            "remove" => sources.clear(),
+            "pause" => sources[0].enabled = false,
+            "lanes" => sources[0].set_type(SourceKind::Agents, Some(true)),
+            _ => global.ignore_folders.push("alpha".into()),
+        });
+        for queued in [true, false] {
+            let file = s.w.paths().config_file();
+            s.cfg.save(&file).unwrap();
+            let mut app = app_for(&s);
+            app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+            run(&mut app, &mut s.engine, T0);
+            assert!(app.want(Job::check_source(fx())));
+            changed.save(&file).unwrap();
+            if queued {
+                app.request_settings_reload();
+                app.queue_initial_settings_load();
+                run_next(&mut app, &mut s.engine, T0);
+                assert!(app.queued().is_empty(), "{edit}: the reload must cancel the queued check");
+            } else {
+                let done = app::perform(&mut s.engine, &app.next_order().unwrap(), &cancel_flag());
+                assert!(matches!(done.result, Err(EngineError::Failed(_))), "{edit}: the worker must refuse the stale click");
+            }
+            assert!(s.remote.log().is_empty());
+        }
+    }
+}
+
+#[test]
+fn check_now_and_enabling_the_plugin_lane_do_not_confuse_the_same_id() {
+    let w = World::new("app-check-plugin-id");
+    let remote = FakeRemote::new();
+    remote.put(REPO, "alpha/SKILL.md", "one");
+    let manager = FakePluginManager::new(w.root.join("native"));
+    let (mut engine, _) = w.plugin_engine(&remote, &manager);
+    let mut cfg = config(vec![tiny_skill_sync::config::RepoConfig { kind: SourceKind::Plugins, ..repo("fx", REPO, "") }, repo("other", REPO, "")]);
+    cfg.skills_dir = Some(w.skills.to_string_lossy().into_owned());
+    cfg.edit(|sources, _| sources[0].set_type(SourceKind::Plugins, Some(false)));
+    let file = w.paths().config_file();
+    cfg.save(&file).unwrap();
+    let mut app = App::new(cfg, w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file, w.root.join("exe")));
+    run(&mut app, &mut engine, T0);
+    app.edit_source("fx", |s| s.set_type(SourceKind::Plugins, Some(true))).unwrap();
+    run_next(&mut app, &mut engine, T0);
+    let lanes = |app: &mut App, engine: &mut Engine| {
+        let order = app.next_order().unwrap();
+        assert!(!order.background);
+        let done = app::perform(engine, &order, &cancel_flag());
+        let Ok(Answer::Checked { verified: Some(verified), sync }) = &done.result else { panic!("expected a check") };
+        let checked = sync.repos.iter().map(|r| r.repo_id.clone()).collect::<Vec<_>>();
+        assert_eq!(verified.lanes, checked);
+        app.finish(done, T0);
+        checked
+    };
+    assert_eq!(lanes(&mut app, &mut engine), ["fx"], "turning on Plugins must not install a skill");
+    assert!(w.skill_names().is_empty());
+    assert!(app.want(Job::check_source(fx())));
+    assert_eq!(lanes(&mut app, &mut engine), ["other", "fx"], "the saved source button checks both lanes");
+    assert_eq!(w.read("alpha/SKILL.md"), "one");
+}
+
+#[test]
+fn check_now_requires_global_recovery_before_either_writable_stage() {
+    use tiny_skill_sync::apply::Step;
+    use tiny_skill_sync::engine::{CheckTarget, SyncOptions, Which};
+    use tiny_skill_sync::github::{FailureKind, RemoteError};
+
+    for loose in [false, true] {
+        let mut s = Setup::fresh("app-check-interrupted");
+        let neighbor = tiny_skill_sync::config::RepoConfig { kind: if loose { SourceKind::Agents } else { SourceKind::Skills }, ..repo("neighbor", "o/n", "") };
+        s.cfg = config(vec![repo("fx", REPO, "skills"), neighbor]);
+        let path = if loose { "one.agent.md" } else { "one/SKILL.md" };
+        s.remote.put("o/n", path, "before");
+        s.sync();
+        let mut app = started(&mut s);
+        s.remote.put("o/n", path, "after");
+        s.engine.set_step_hook(|step| if step == Step::OldMoved { Err(RemoteError::new(FailureKind::Local, "fixture interruption")) } else { Ok(()) });
+        sync_which(&mut s.engine, &s.cfg, &Which::One("neighbor".into()));
+        let pending = || {
+            let state = s.w.state();
+            if loose { state.loose_sources()["neighbor"].leaf(path).unwrap().interrupted() } else { state.repos["neighbor"].has_pending() }
+        };
+        assert!(pending(), "the fixture must have interrupted a transaction");
+        s.remote.reset();
+        let before = s.w.snapshot();
+        app.want(Job::check_source(fx()));
+        let done = app::perform(&mut s.engine, &app.next_order().unwrap(), &cancel_flag());
+        assert!(matches!(&done.result, Err(e) if e.to_string().contains("Sync now")), "the verify stage must direct the user to global recovery");
+        assert_eq!(s.w.snapshot(), before);
+        let sync = s.engine.sync(&s.cfg, &Which::Selected(CheckTarget::Source(fx())), &SyncOptions::default(), &cancel_flag());
+        assert!(matches!(sync, Err(e) if e.to_string().contains("Sync now")), "the sync stage must independently guard recovery");
+        assert_eq!(s.w.snapshot(), before);
+        if !loose {
+            let sync = s.engine.sync(&s.cfg, &Which::Selected(CheckTarget::Source("neighbor".into())), &SyncOptions::default(), &cancel_flag());
+            assert!(matches!(sync, Err(e) if e.to_string().contains("Sync now")), "even matching source settings cannot prove where a Skills change started");
+            assert_eq!(s.w.snapshot(), before);
+        }
+        assert!(s.remote.log().is_empty());
+        s.engine = s.restarted();
+        sync_all(&mut s.engine, &s.cfg);
+        assert!(!pending(), "global recovery still works");
+    }
+}
+
 fn row(app: &App, name: &str) -> Row {
     let view = app.board.views(app.cfg(), T0).remove(0);
     view.skills.into_iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no row for {name}"))
@@ -396,7 +574,6 @@ fn plugin_app_approves_the_reviewed_plugins_only_after_saving() {
     let preview = preview.clone();
     let id = preview.location().source.id.clone();
     let plugins = preview.location().source.lanes.id(SourceKind::Plugins).unwrap().to_owned();
-    let skills = preview.location().source.lanes.id(SourceKind::Skills).unwrap().to_owned();
     app.confirm_source(ticket, true).unwrap();
     assert!(matches!(
         app.queued().front(),
@@ -411,7 +588,7 @@ fn plugin_app_approves_the_reviewed_plugins_only_after_saving() {
     assert!(Config::load_sources(&file).unwrap().find_source(&id).is_some());
     assert_eq!(w.state().plugin_sources()[&plugins].approved, [("alpha".into(), Some("Review Team".into()))].into());
     assert_eq!(manager.calls(), [PluginCall::Home]);
-    assert_eq!(app.queued().front(), Some(&Job::Check(Some(skills))));
+    assert_eq!(app.queued().front(), Some(&Job::check_source(id)));
 }
 
 #[test]
@@ -561,7 +738,7 @@ fn source_preview_portable_save_must_finish_before_a_check_is_queued() {
         run_next(&mut app, &mut s.engine, T0);
         assert_eq!(s.w.snapshot(), before, "the preview changed a file");
         let DraftStage::Reviewed(preview) = &app.draft().unwrap().stage else { panic!("expected a finished preview") };
-        let skills = preview.location().source.lanes.id(SourceKind::Skills).unwrap().to_owned();
+        let id = preview.location().source.id.clone();
         app.confirm_source(ticket, false).unwrap();
         assert!(matches!(app.queued().as_slices(), ([Job::SaveSource(..)], [])));
         assert_eq!(app.cfg(), &shared);
@@ -577,7 +754,7 @@ fn source_preview_portable_save_must_finish_before_a_check_is_queued() {
             assert!(tiny_skill_sync::portable::load_sources(&dir).unwrap().unwrap().repos().is_empty());
             write_portable(&dir, &shared);
         } else {
-            assert_eq!(app.queued(), &[Job::Check(Some(skills))]);
+            assert_eq!(app.queued(), &[Job::check_source(id)]);
             assert_eq!(app.cfg().sources().len(), 2);
             assert_eq!(tiny_skill_sync::portable::load_sources(&dir).unwrap().as_ref(), Some(app.cfg()));
         }
@@ -599,7 +776,7 @@ fn dismissing_a_source_during_portable_save_keeps_the_save_and_following_check()
     let ticket = app.preview_location("o/new", Some(Interval::parse("6h").unwrap())).unwrap();
     run_next(&mut app, &mut s.engine, T0);
     let DraftStage::Reviewed(preview) = &app.draft().unwrap().stage else { panic!("expected a finished preview") };
-    let (id, skills) = (preview.location().source.id.clone(), preview.location().source.lanes.id(SourceKind::Skills).unwrap().to_owned());
+    let id = preview.location().source.id.clone();
     app.confirm_source(ticket, false).unwrap();
     let order = app.next_order().unwrap();
     assert!(matches!(order.job, Job::SaveSource(..)));
@@ -613,9 +790,9 @@ fn dismissing_a_source_during_portable_save_keeps_the_save_and_following_check()
     assert_eq!(app.cfg().sources().len(), shared.sources().len() + 1);
     assert_eq!(app.cfg().find_source(&id).unwrap().interval, Some(Interval::parse("6h").unwrap()));
     assert_eq!(tiny_skill_sync::portable::load_sources(&dir).unwrap().as_ref(), Some(app.cfg()));
-    assert_eq!(app.queued(), &[Job::Check(Some(skills.clone()))]);
+    assert_eq!(app.queued(), &[Job::check_source(id.clone())]);
 
-    assert_eq!(run_next(&mut app, &mut s.engine, T0).0, Job::Check(Some(skills)));
+    assert_eq!(run_next(&mut app, &mut s.engine, T0).0, Job::check_source(id));
     assert_eq!(s.w.read("one/SKILL.md"), "one");
 }
 
@@ -702,7 +879,7 @@ fn enabling_a_source_waits_for_the_local_settings_save() {
         } else {
             assert_eq!(Config::load_sources(&file).unwrap(), after);
             assert_eq!(app.cfg(), &after);
-            assert!(app.queued().contains(&Job::Check(Some(fx()))));
+            assert!(app.queued().contains(&Job::check_lane(fx())));
         }
     }
 }
@@ -913,12 +1090,12 @@ fn a_job_that_is_already_waiting_covers_a_smaller_one() {
     assert!(!app.want(Job::Look), "starting up looks at the disk anyway");
     assert!(app.want(Job::Poll));
     assert!(!app.want(Job::Poll), "the same job twice is one job");
-    assert!(app.want(Job::Check(Some(fx()))));
+    assert!(app.want(Job::check_source(fx())));
     assert!(app.want(Job::Check(None)));
     assert_eq!(app.queued(), &[Job::Startup, Job::Check(None)], "checking everything covers the rest");
 
     assert!(!app.want(Job::Poll));
-    assert!(!app.want(Job::Check(Some(fx()))));
+    assert!(!app.want(Job::check_source(fx())));
     assert!(!app.want(Job::Look));
     assert!(!app.want(Job::Plan), "every job works out when to wake up");
     let keep = Job::Resolve { repo: fx(), skill: "alpha".to_string(), how: Resolution::KeepMine };
@@ -929,10 +1106,10 @@ fn a_job_that_is_already_waiting_covers_a_smaller_one() {
     app.next_order();
     assert!(app.want(Job::Look), "the look of the startup job is already under way");
     assert!(!app.want(Job::Look));
-    assert!(app.want(Job::Check(Some(fx()))));
-    assert!(!app.want(Job::Look), "a check looks at the disk first");
+    assert!(app.want(Job::check_source(fx())));
+    assert!(!app.want(Job::Look), "a global look is already waiting");
     assert!(app.want(Job::Startup), "a start that has to be tried again");
-    assert_eq!(app.queued(), &[Job::Startup, Job::Look, Job::Check(Some(fx()))], "goes first");
+    assert_eq!(app.queued(), &[Job::Startup, Job::Look, Job::check_source(fx())], "goes first");
 }
 
 #[test]
@@ -1294,7 +1471,7 @@ fn skills_gone_upstream_all_at_once_are_deleted_only_when_the_user_says_so() {
         s.remote.remove(REPO, &format!("skills/{name}"));
     }
 
-    app.want(Job::Check(Some(fx())));
+    app.want(Job::check_source(fx()));
     run(&mut app, &mut s.engine, T0);
     assert_eq!(row(&app, "alpha").actions, [Action::RemoveThem, Action::KeepMine]);
     assert_eq!(s.w.skill_names(), ["alpha", "beta", "gamma"]);
@@ -1308,7 +1485,7 @@ fn skills_gone_upstream_all_at_once_are_deleted_only_when_the_user_says_so() {
     assert_eq!(app.board.views(app.cfg(), T0)[0].status, "No skills found");
 
     // GitHub now answers "not modified": the listing it stands for is still empty, and the user is told so again.
-    app.want(Job::Check(Some(fx())));
+    app.want(Job::check_source(fx()));
     let told = last(run(&mut app, &mut s.engine, T0));
     let label = app.cfg().repos()[0].label();
     assert_eq!(told.feedback, Some(format!("Checked: no skills found ({label})")));

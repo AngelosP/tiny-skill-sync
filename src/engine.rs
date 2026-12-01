@@ -85,6 +85,30 @@ pub enum Which {
     All,
     /// One repository, whether it is due or not, enabled or not.
     One(String),
+    /// An explicit tray check, bound to the saved source or the individual lane requested.
+    Selected(CheckTarget),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckTarget {
+    Source(String),
+    Lane(String),
+}
+
+impl CheckTarget {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Source(id) | Self::Lane(id) => id,
+        }
+    }
+
+    pub(crate) fn includes(&self, lane: &RepoConfig) -> bool {
+        lane.enabled
+            && match self {
+                Self::Source(id) => lane.source == *id,
+                Self::Lane(id) => lane.id == *id,
+            }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -301,7 +325,7 @@ pub struct Tracking {
 #[derive(Debug)]
 pub struct VerifyReport {
     pub skills: Vec<LocalReport>,
-    /// The lanes this look walked: every lane whose type is on. It says nothing about any other lane.
+    /// Only the lanes this look walked. It says nothing about local rows in any other lane.
     pub lanes: Vec<String>,
     /// Repositories that have installed skills on record but are no longer in the settings. Their skills stay protected.
     pub orphans: Vec<String>,
@@ -475,6 +499,15 @@ impl Session {
         }
         self.writer = Some(lock);
         Ok(())
+    }
+
+    fn needs_global_recovery(&self, cfg: &Config, target: &CheckTarget) -> bool {
+        // A Skills marker does not record where the interrupted change came from; the lane's last listing is not proof.
+        self.state.has_pending()
+            || self.state.loose_sources().iter().any(|(id, record)| {
+                let Some(lane) = cfg.find(id).filter(|lane| !target.includes(lane)) else { return false };
+                record.leaves().iter().any(|l| l.interrupted()) && record.recorded_source(id).is_some_and(|old| tree::same_source_scope(lane, &old))
+            })
     }
 
     /// Finishes or undoes the changes a crash interrupted. Only a call that may write does it.
@@ -1135,7 +1168,21 @@ impl Engine {
 
     /// Starts a call that reports warnings, so it may also take in a change of skills folder.
     fn begin(&mut self, cfg: &Config, access: Access) -> Result<Session, EngineError> {
+        self.begin_scoped(cfg, access, None)
+    }
+
+    fn begin_scoped(&mut self, cfg: &Config, access: Access, target: Option<&CheckTarget>) -> Result<Session, EngineError> {
+        if target.is_some_and(|t| !cfg.repos().iter().any(|r| t.includes(r))) {
+            return Err(failed("The source changed. Choose an enabled source to check."));
+        }
         let (mut s, _) = self.open(cfg, access)?;
+        // Recovery is global. Decide under engine.lock, before it can touch even the first interrupted item.
+        if access == Access::Write && target.is_some_and(|t| s.needs_global_recovery(cfg, t)) {
+            s.must_save = false;
+            s.suspect = true;
+            self.finish(s);
+            return Err(failed("An interrupted change needs a full check. Choose Sync now to finish recovery, then check this source again."));
+        }
         s.recover(cfg)?;
         Ok(s)
     }
@@ -1199,23 +1246,29 @@ impl Engine {
         if cfg.repos().iter().all(|r| r.kind.is_skills()) {
             s.applier.sweep(&s.state);
         }
-        let mut verify = self.verify_in(&mut s, cfg);
+        let mut verify = self.verify_in(&mut s, cfg, None);
         verify.warnings.extend(self.finish(s));
         Ok(StartupReport { verify, problem })
     }
 
     /// Compares every installed skill with what was recorded. Needs no network.
     pub fn verify(&mut self, cfg: &Config, access: Access) -> Result<VerifyReport, EngineError> {
-        let mut s = self.begin(cfg, access)?;
-        let mut report = self.verify_in(&mut s, cfg);
+        self.verify_scoped(cfg, access, None)
+    }
+
+    pub(crate) fn verify_scoped(&mut self, cfg: &Config, access: Access, target: Option<&CheckTarget>) -> Result<VerifyReport, EngineError> {
+        let mut s = self.begin_scoped(cfg, access, target)?;
+        let mut report = self.verify_in(&mut s, cfg, target);
         report.warnings.extend(self.finish(s));
         Ok(report)
     }
 
-    fn verify_in(&self, s: &mut Session, cfg: &Config) -> VerifyReport {
+    fn verify_in(&self, s: &mut Session, cfg: &Config, target: Option<&CheckTarget>) -> VerifyReport {
         let before = s.stats;
         let mut skills = Vec::new();
-        for repo in cfg.repos() {
+        let mut lanes = Vec::new();
+        for repo in cfg.repos().iter().filter(|r| target.is_none_or(|t| t.includes(r))) {
+            lanes.push(repo.id.clone());
             let local = match repo.kind {
                 SourceKind::Skills => verify_repo(s, &repo.id),
                 SourceKind::Agents | SourceKind::Instructions => s.verify_files(repo),
@@ -1239,7 +1292,7 @@ impl Engine {
         let tracking = s.tracking();
         VerifyReport {
             skills,
-            lanes: cfg.repos().iter().map(|repo| repo.id.clone()).collect(),
+            lanes,
             orphans,
             stats: since(s.stats, before),
             tracking,
@@ -1250,8 +1303,9 @@ impl Engine {
 
     /// Checks repositories against GitHub and applies what is safe to apply.
     pub fn sync(&mut self, cfg: &Config, which: &Which, opts: &SyncOptions, cancel: &AtomicBool) -> Result<SyncReport, EngineError> {
-        let mut s = self.begin(cfg, if opts.dry_run { Access::ReadOnly } else { Access::Write })?;
-        if !opts.dry_run {
+        let target = if let Which::Selected(target) = which { Some(target) } else { None };
+        let mut s = self.begin_scoped(cfg, if opts.dry_run { Access::ReadOnly } else { Access::Write }, target)?;
+        if !opts.dry_run && target.is_none() {
             s.prune_lane_polls(cfg);
         }
         let result = self.sync_in(&mut s, cfg, which, opts, cancel);
@@ -1308,6 +1362,7 @@ impl Engine {
                     .collect()
             }
             Which::All => cfg.repos().iter().filter(|r| r.enabled).map(|r| r.id.clone()).collect(),
+            Which::Selected(target) => cfg.repos().iter().filter(|r| target.includes(r)).map(|r| r.id.clone()).collect(),
             Which::One(id) => match (cfg.find(id), cfg.find_source(id)) {
                 (Some(r), _) if r.kind == SourceKind::Plugins => vec![r.id.clone()],
                 (_, Some(source)) => cfg.repos().iter().filter(|r| r.source == source.id).map(|r| r.id.clone()).collect(),

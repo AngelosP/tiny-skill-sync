@@ -58,9 +58,11 @@ fn a_full_check_confirms_the_shared_listing_once_for_both_file_lanes() {
 #[test]
 fn mixed_sources_adopt_install_hold_and_poll_independently() {
     let (w, remote, cfg) = mixed();
-    let agents = w.root.join("agents").join("fixtures");
+    let agents = w.root.join("agents");
     let rules = w.root.join("instructions");
-    fs::create_dir_all(&agents).unwrap();
+    let nested = agents.join("fixtures").join(AGENT);
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, "old subfolder copy").unwrap();
     fs::write(agents.join(AGENT), "one\r\n").unwrap();
     let neighbor = agents.join("personal.agent.md");
     fs::write(&neighbor, "private").unwrap();
@@ -97,8 +99,41 @@ fn mixed_sources_adopt_install_hold_and_poll_independently() {
     assert_eq!(chosen.backups.len(), 1);
     assert_eq!(fs::read_to_string(&chosen.backups[0]).unwrap(), "mine");
     assert_eq!(fs::read_to_string(agents.join(AGENT)).unwrap(), "two");
+    assert_eq!(fs::read_to_string(nested).unwrap(), "old subfolder copy");
     drop(lock);
     assert_eq!(fs::read_to_string(neighbor).unwrap(), "private");
+}
+
+#[test]
+fn a_recorded_agent_subfolder_is_not_reused_or_silently_rebound() {
+    let (w, remote, cfg) = mixed();
+    let which = Which::One(cfg.repos()[1].id.clone());
+    let root = w.root.join("agents");
+    let mut engine = w.engine(&remote);
+    assert_eq!(skill(only(&sync_which(&mut engine, &cfg, &which)), AGENT).verdict, Verdict::Install);
+    drop(engine);
+
+    // Recreate an older installation, including the identity of the directory it owns.
+    let old = w.root.join("old-layout");
+    fs::rename(&root, &old).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::rename(old, root.join("fixtures")).unwrap();
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(w.state_file()).unwrap()).unwrap();
+    state["loose_sources"][&cfg.repos()[1].id]["binding"]["child"] = "fixtures".into();
+    fs::write(w.state_file(), serde_json::to_vec(&state).unwrap()).unwrap();
+    fs::write(root.join(AGENT), "handwritten").unwrap();
+
+    let before = snapshot_of(&root);
+    let mut restarted = w.engine(&remote);
+    for changed in [false, true] {
+        if changed {
+            remote.put(REPO, "pack/review.agent.md", "updated");
+        }
+        let report = sync_which(&mut restarted, &cfg, &which);
+        assert!(matches!(&only(&report).outcome, Outcome::Failed(f) if f.message.contains("recorded agent subfolder")), "{report:?}");
+        assert_eq!(snapshot_of(&root), before);
+        assert_eq!(w.state().loose_sources()[&cfg.repos()[1].id].binding().directory(), root.join("fixtures"));
+    }
 }
 
 #[test]
@@ -331,28 +366,28 @@ fn continuation_a_blocked_bound_file_does_not_hold_or_relocate_its_sibling() {
     let mut failures = Vec::new();
     for alternate in [false, true] {
         let (w, remote, cfg) = mixed();
-        let root = w.root.join("agents");
+        let root = w.root.join("instructions");
         let bound = root.join("fixtures");
-        let alpha = bound.join(AGENT);
-        let beta = "beta.agent.md";
+        let alpha = bound.join(RULE);
+        let beta = "beta.instructions.md";
         fs::create_dir_all(&bound).unwrap();
-        fs::write(&alpha, "one\r\n").unwrap();
-        remote.put(REPO, "pack/beta.agent.md", "beta before");
+        fs::write(&alpha, "rule").unwrap();
+        remote.put(REPO, "pack/beta.instructions.md", "beta before");
         let mut engine = w.engine(&remote);
-        let which = Which::One(cfg.repos()[1].id.clone());
+        let which = Which::One(cfg.repos()[2].id.clone());
         let installed = sync_which(&mut engine, &cfg, &which);
         assert!(matches!(only(&installed).outcome, Outcome::Synced), "{installed:?}");
-        assert_eq!(skill(only(&installed), AGENT).result, ApplyResult::Done);
+        assert_eq!(skill(only(&installed), RULE).result, ApplyResult::Done);
         fs::write(&alpha, "my edit\r\n").unwrap();
-        let flat_alpha = root.join(AGENT);
+        let flat_alpha = root.join(RULE);
         let held = if alternate {
             fs::write(&flat_alpha, "another local file").unwrap();
             None
         } else {
             Some(fs::OpenOptions::new().read(true).share_mode(0).open(&alpha).unwrap())
         };
-        remote.put(REPO, "pack/review.agent.md", "new alpha");
-        remote.put(REPO, "pack/beta.agent.md", "new beta");
+        remote.put(REPO, "pack/rust.instructions.md", "new alpha");
+        remote.put(REPO, "pack/beta.instructions.md", "new beta");
         let report = sync_which(&mut engine, &cfg, &which);
         drop(held);
         if !matches!(only(&report).outcome, Outcome::NeedsAttention) || fs::read(bound.join(beta)).unwrap() != b"new beta" {

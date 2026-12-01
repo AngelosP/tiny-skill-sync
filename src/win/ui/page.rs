@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
 use super::control::{Deco, Item, Kind, Look, Mark, RowCmd, Surface, two_lines};
-use super::paint::{Font, Rect, Tone, glyph, hill};
+use super::paint::{BandArt, Font, Rect, Tone, glyph};
 use super::sentence;
 use super::theme::Role;
 use crate::app::{DraftStage, SourceDraft, duplicate_source_message, preview_syncs_for_settings};
@@ -37,10 +37,13 @@ pub const HERO_H: i32 = 90;
 pub const SYNC_NOW: &str = "Sync now";
 pub const SYNC_TIP: &str = "Checks every enabled source now. Items you edited or deleted are never replaced without asking.";
 pub const CUSTOM: &str = "Custom…";
+pub const SYNC_EVERY: &str = "Sync every";
+pub const CHECK_NOW: &str = "Check now";
 pub const PRESETS: &[&str] = &["30 minutes", "1 hour", "6 hours", "12 hours", "1 day", "1 week", "1 month"];
 const PAD_X: i32 = 24;
 const PAD_TOP: i32 = 18;
 const GAP: i32 = 12;
+const CARD_ROW_H: i32 = 56;
 const ONE_LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
 const COMBO_W: i32 = 180;
@@ -60,9 +63,9 @@ pub mod id {
     pub const NAV_ADD: i32 = 300;
     pub const NAV_ACTIVITY: i32 = 301;
     pub const NAV_SETTINGS: i32 = 302;
-    pub const NAV_HEAD: i32 = 303;
     pub const SPLITTER: i32 = 304;
     pub const WELCOME_ADD: i32 = 305;
+    pub const CHECK_NOW: i32 = 306;
     pub const MORE: i32 = 310;
     pub const EVERY: i32 = 311;
     pub const ENABLED: i32 = 312;
@@ -431,10 +434,10 @@ pub fn hero(h: &Hero, health: board::Health, can_sync: bool, w: i32, fit: Fit) -
     o.s.decos.push(Deco::Logo { at: mark, look: super::tray::look(health) });
     let bw = o.button_width(SYNC_NOW, Some(glyph::SYNC));
     let bx = w - PAD_X - bw;
-    o.button(Btn { enabled: can_sync, ..btn(id::SYNC, SYNC_NOW, Kind::BandAccent, Some(glyph::SYNC)) }, bx, in_band(32), 32);
+    o.button(Btn { enabled: can_sync, ..btn(id::SYNC, SYNC_NOW, Kind::BandSync, Some(glyph::SYNC)) }, bx, in_band(32), 32);
     let (tw, top) = ((bx - 16 - 78).max(0), in_band(28 + 16));
-    let taken = [[78, top, o.width(&h.title, Font::Title).min(tw), 28], [78, top + 28, o.width(&h.sub, Font::Caption).min(tw), 16], [bx, in_band(32), bw, 32]];
-    o.s.decos.extend(stations(w, &taken));
+    let text_end = 78 + o.width(&h.title, Font::Title).max(o.width(&h.sub, Font::Caption)).min(tw);
+    o.s.decos.extend(monogram(w, text_end, &o.s.items));
     o.label(id::HERO_TITLE, [78, top, tw, 28], &h.title, Font::Title, Role::BandText);
     o.label(id::HERO_SUB, [78, top + 28, tw, 16], &h.sub, Font::Caption, Role::BandCaption);
     o.done(HERO_H)
@@ -495,14 +498,11 @@ pub fn nav_name(v: &SourceView) -> String {
 }
 
 /// Where the text of a source's entry starts, from its left edge, and how far from the right edge it stops.
-const ENTRY_LEFT: i32 = 40;
-const ENTRY_RIGHT: i32 = 8;
-/// The one height of every source's entry: the repository, and under it the types and the status.
-const ENTRY_H: i32 = 56;
-const TITLE_TOP: i32 = 5;
-const TITLE_H: i32 = 20;
-const CHIP_TOP: i32 = 27;
-const CHIP_H: i32 = 20;
+const ENTRY_LEFT: i32 = 48;
+const ENTRY_RIGHT: i32 = 16;
+const ENTRY_H: i32 = 36;
+const ENTRY_LINE_H: i32 = 20;
+const ENTRY_TOP: i32 = (ENTRY_H - ENTRY_LINE_H) / 2;
 const CHIP_GAP: i32 = 4;
 const CHIP_PAD: i32 = 6;
 const CHIP_ICON: i32 = 12;
@@ -510,7 +510,7 @@ const CHIP_ICON: i32 = 12;
 /// gets the room.
 const MIN_OWNER: i32 = 48;
 
-/// How a type's chip looks on the second line of an entry.
+/// How a type's chip looks beside the repository name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChipLook {
     On,
@@ -520,7 +520,7 @@ enum ChipLook {
     Off,
 }
 
-/// One type on the second line: its icon and count, or the "+2" that stands for the ones with no room.
+/// One type: its icon and count, or the "+2" that stands for the ones with no room.
 struct Chip {
     icon: Option<char>,
     label: String,
@@ -543,31 +543,36 @@ impl Chip {
             ChipLook::Off => (Role::None, Role::None, Role::Text3, Role::Text3),
         };
         if fill != Role::None {
-            parts.push(Deco::Fill { at: [x, CHIP_TOP, self.width, CHIP_H], radius: CHIP_H / 2, fill, border });
+            parts.push(Deco::Fill { at: [x, ENTRY_TOP, self.width, ENTRY_LINE_H], radius: ENTRY_LINE_H / 2, fill, border });
         }
         let mut left = x + CHIP_PAD;
         if let Some(ch) = self.icon {
-            parts.push(Deco::Glyph { at: [left, CHIP_TOP, CHIP_ICON, CHIP_H], ch, size: 12, ink: icon_ink });
+            parts.push(Deco::Glyph { at: [left, ENTRY_TOP, CHIP_ICON, ENTRY_LINE_H], ch, size: 12, ink: icon_ink });
             left += CHIP_ICON + 3;
         }
-        parts.push(Deco::Text { at: [left, CHIP_TOP, self.label_w, CHIP_H], text: self.label, font: Font::Caption, ink, flags: ONE_LINE });
+        parts.push(Deco::Text { at: [left, ENTRY_TOP, self.label_w, ENTRY_LINE_H], text: self.label, font: Font::Caption, ink, flags: ONE_LINE });
         if self.look == ChipLook::Warn {
-            parts.push(Deco::Glyph { at: [left + self.label_w + 3, CHIP_TOP, CHIP_ICON, CHIP_H], ch: glyph::WARN, size: 12, ink });
+            parts.push(Deco::Glyph { at: [left + self.label_w + 3, ENTRY_TOP, CHIP_ICON, ENTRY_LINE_H], ch: glyph::WARN, size: 12, ink });
         }
     }
 }
 
-/// The first line of an entry: the repository in strong type, and in front of it its owner, dimmed. The owner gives way
+/// The repository in strong type, and in front of it its owner, dimmed. The owner gives way
 /// first: it is cut to the start of it that leaves the repository its room and one space, and ends in an ellipsis, then
 /// it goes; the repository is cut last. The owner is cut here, not by the painter, so the space after the letters that
 /// are drawn is the only gap there is.
-fn entry_title(parts: &mut Vec<Deco>, repo: &str, top: i32, room: i32, fit: Fit) {
-    let line = |x, width, text: &str, font, ink| Deco::Text { at: [ENTRY_LEFT + x, top, width, TITLE_H], text: text.to_string(), font, ink, flags: ONE_LINE };
-    let Some((owner, name)) = repo.split_once('/').filter(|(owner, name)| !owner.is_empty() && !name.is_empty()) else {
-        parts.push(line(0, room, repo, Font::Strong, Role::Text));
+fn entry_title(parts: &mut Vec<Deco>, owner: Option<&str>, name: &str, name_w: i32, room: i32, fit: Fit) {
+    let line = |x, width, text: &str, font, ink| Deco::Text {
+        at: [ENTRY_LEFT + x, ENTRY_TOP, width, ENTRY_LINE_H],
+        text: text.to_string(),
+        font,
+        ink,
+        flags: ONE_LINE,
+    };
+    let Some(owner) = owner.filter(|_| room > name_w) else {
+        parts.push(line(0, room, name, Font::Strong, Role::Text));
         return;
     };
-    let name_w = fit(name, Font::Strong, 0).0 + 1;
     let slashed = format!("{owner}/");
     let slashed_w = fit(&slashed, Font::Body, 0).0 + 1;
     if slashed_w + name_w <= room {
@@ -598,10 +603,11 @@ fn shortened(owner: &str, width: i32, fit: Fit) -> Option<(String, i32)> {
     Some((cut, cut_w))
 }
 
-/// The second line of an entry: a chip for each type, as many as fit, and the status at the right. The status keeps its
-/// whole width and the chips give way to it: first those that are off, then those as they should be, last those that
-/// need the user. A "+2" chip stands for the types with no room (it warns when one of them does).
-fn entry_detail(parts: &mut Vec<Deco>, v: &SourceView, status: Option<(String, Role)>, room: i32, fit: Fit) {
+/// The name and type counts share one line. Keep room for a readable name and a warning-bearing overflow chip
+/// before showing a status word; the status mark and the full window text remain at every width.
+pub fn source_entry(v: &SourceView, w: i32, fit: Fit) -> (i32, Vec<Deco>) {
+    let room = (w - ENTRY_LEFT - ENTRY_RIGHT).max(0);
+    let repo = printable(&v.repo);
     let chips: Vec<Chip> = v
         .kinds
         .iter()
@@ -621,8 +627,6 @@ fn entry_detail(parts: &mut Vec<Deco>, v: &SourceView, status: Option<(String, R
         ChipLook::On => 1,
         ChipLook::Off => 2,
     });
-    let status_w = status.as_ref().map_or(0, |(text, _)| (fit(text, Font::Caption, 0).0 + 2).min(room));
-    let limit = if status_w > 0 { room - status_w - CHIP_GAP } else { room };
     let more = |kept: usize| {
         let look = if order[kept..].iter().any(|&i| chips[i].look == ChipLook::Warn) { ChipLook::Warn } else { ChipLook::On };
         Chip::new(None, format!("+{}", order.len() - kept), look, fit)
@@ -635,65 +639,60 @@ fn entry_detail(parts: &mut Vec<Deco>, v: &SourceView, status: Option<(String, R
             _ => shown + CHIP_GAP + more(kept).width,
         }
     };
-    let kept = if chips.is_empty() { None } else { (0..=chips.len()).rev().find(|&kept| width(kept) <= limit) };
-    if let Some(kept) = kept {
+    let spaced = |w: i32| if w > 0 { w + CHIP_GAP } else { 0 };
+    let min_chip = if chips.is_empty() { 0 } else { width(0).min(width(chips.len())) };
+    let (owner, name) = repo.split_once('/').filter(|(o, n)| !o.is_empty() && !n.is_empty()).map_or((None, repo.as_ref()), |(o, n)| (Some(o), n));
+    let name_w = fit(name, Font::Strong, 0).0 + 1;
+    let min_name = name_w.min(80).min(room / 2);
+    // At the narrow limit (especially with a scrollbar), trade more of the name for the overflow count.
+    let available = (room - CHIP_GAP - min_name).max(min_chip.min((room - ENTRY_LINE_H - CHIP_GAP).max(0)));
+    let kept = if chips.is_empty() { None } else { (0..=chips.len()).rev().map(|k| (k, width(k))).find(|&(_, w)| w <= available) };
+    let chips_w = kept.map_or(0, |(_, w)| w);
+    let status = (v.status != board::UP_TO_DATE_TAG).then(|| printable(&v.status));
+    let status_w = status.as_ref().map_or(0, |s| fit(s, Font::Caption, 0).0 + 2);
+    let status_w = if status_w + spaced(chips_w) <= available { status_w } else { 0 };
+    let name_room = room - spaced(chips_w) - spaced(status_w);
+    let mut parts = Vec::new();
+    entry_title(&mut parts, owner, name, name_w, name_room, fit);
+    if let Some((kept, _)) = kept {
         let rest = (kept < chips.len()).then(|| more(kept));
         let shown = &order[..kept];
-        let mut x = ENTRY_LEFT;
+        let mut x = ENTRY_LEFT + name_room + CHIP_GAP;
         for chip in chips.into_iter().enumerate().filter(|(i, _)| shown.contains(i)).map(|(_, chip)| chip).chain(rest) {
             let next = x + chip.width + CHIP_GAP;
-            chip.draw(x, parts);
+            chip.draw(x, &mut parts);
             x = next;
         }
     }
-    if let Some((text, ink)) = status {
-        let (at, flags) = if kept.is_some() {
-            ([ENTRY_LEFT + room - status_w, CHIP_TOP, status_w, CHIP_H], ONE_LINE | DT_RIGHT)
-        } else {
-            ([ENTRY_LEFT, CHIP_TOP, room, CHIP_H], ONE_LINE)
-        };
-        parts.push(Deco::Text { at, text, font: Font::Caption, ink, flags });
-    }
-}
-
-/// Two lines: the repository, then a chip for each type and, unless the source is simply up to date, its status (that
-/// is what the dot is for). Overflow and the location stay in `nav_name`.
-pub fn source_entry(v: &SourceView, w: i32, fit: Fit) -> (i32, Vec<Deco>) {
-    let room = (w - ENTRY_LEFT - ENTRY_RIGHT).max(0);
-    let status = (v.status != board::UP_TO_DATE_TAG).then(|| {
+    if let Some(text) = status.filter(|_| status_w > 0) {
         let ink = match v.level {
             Level::Ok => Role::Text2,
             Level::Attention => Role::Warn,
             Level::Error => Role::Err,
         };
-        (printable(&v.status).into_owned(), ink)
-    });
-    let mut parts = Vec::new();
-    let top = if status.is_some() || !v.kinds.is_empty() { TITLE_TOP } else { (ENTRY_H - TITLE_H) / 2 };
-    entry_title(&mut parts, &printable(&v.repo), top, room, fit);
-    entry_detail(&mut parts, v, status, room, fit);
+        let at = [ENTRY_LEFT + room - status_w, ENTRY_TOP, status_w, ENTRY_LINE_H];
+        parts.push(Deco::Text { at, text: text.into_owned(), font: Font::Caption, ink, flags: ONE_LINE });
+    }
     (ENTRY_H, parts)
 }
 
 /// The list on the left: the sources, Add source, and at the bottom Activity and Settings.
 pub fn nav(sources: &[SourceView], page: &Page, w: i32, h: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
-    let iw = w - 16;
-    o.label(id::NAV_HEAD, [16, 4, w - 32, 20], "Sources", Font::Strong, Role::Text);
-    let mut y = 30;
+    let mut y = 5;
     for (i, v) in sources.iter().enumerate() {
         let selected = *page == Page::Repo(v.id.clone());
-        let (eh, parts) = source_entry(v, iw, fit);
+        let (eh, parts) = source_entry(v, w, fit);
         let look = Look::Source { mark: source_mark(v), selected, parts };
-        o.item(id::NAV_REPO + i as i32, [8, y + 1, iw, eh], nav_name(v), look, true);
-        y += eh + 2;
+        o.item(id::NAV_REPO + i as i32, [0, y, w, eh], nav_name(v), look, true);
+        y += eh;
     }
     let plain = |ch, ink, selected| Look::Nav { mark: Mark::Glyph(ch, ink), ink, selected };
-    o.item(id::NAV_ADD, [8, y + 1, iw, 36], "Add source", plain(glyph::ADD, Role::AccentText, *page == Page::Add), true);
-    let bottom = (y + 38 + 12).max(h - 82);
-    o.item(id::NAV_ACTIVITY, [8, bottom + 1, iw, 36], "Activity", plain(glyph::HISTORY, Role::Text, *page == Page::Activity), true);
-    o.item(id::NAV_SETTINGS, [8, bottom + 39, iw, 36], "Settings", plain(glyph::SETTINGS, Role::Text, *page == Page::Settings), true);
-    o.done(bottom + 82)
+    o.item(id::NAV_ADD, [0, y, w, ENTRY_H], "Add source", plain(glyph::ADD, Role::AccentText, *page == Page::Add), true);
+    let bottom = (y + ENTRY_H + 12).max(h - 2 * ENTRY_H - 8);
+    o.item(id::NAV_ACTIVITY, [0, bottom, w, ENTRY_H], "Activity", plain(glyph::HISTORY, Role::Text, *page == Page::Activity), true);
+    o.item(id::NAV_SETTINGS, [0, bottom + ENTRY_H, w, ENTRY_H], "Settings", plain(glyph::SETTINGS, Role::Text, *page == Page::Settings), true);
+    o.done(bottom + 2 * ENTRY_H + 8)
 }
 
 /// The page when no source is set up yet.
@@ -799,7 +798,7 @@ pub fn source_preview(p: &PreviewPage, w: i32, fit: Fit) -> Surface {
 
 const KINDS: [SourceKind; 4] = [SourceKind::Skills, SourceKind::Agents, SourceKind::Instructions, SourceKind::Plugins];
 
-/// The entries of a Check every list, and the one shown. With a `default`, the first entry is "Default (…)" and stands
+/// The entries of a Sync every list, and the one shown. With a `default`, the first entry is "Default (…)" and stands
 /// for no interval of its own.
 pub fn every_choices(current: Option<Interval>, default: Option<Interval>) -> (Vec<String>, String) {
     let mut items: Vec<String> = default.map(|d| format!("Default ({})", d.describe())).into_iter().collect();
@@ -812,7 +811,7 @@ pub fn every_choices(current: Option<Interval>, default: Option<Interval>) -> (V
     (items, shown)
 }
 
-/// What a Check every entry means: `None` is the default.
+/// What a Sync every entry means: `None` is the default.
 pub fn parse_every(text: &str) -> Result<Option<Interval>, String> {
     let text = text.trim();
     if text.is_empty() || text.to_ascii_lowercase().starts_with("default") {
@@ -1056,16 +1055,20 @@ pub struct SourcePage<'a> {
     pub sections: &'a HashMap<SectionKey, bool>,
 }
 
+pub(super) fn can_check(source: &SourceConfig, global: &GlobalSettings) -> bool {
+    let types = source.effective_types(global);
+    source.enabled && KINDS.iter().any(|&kind| source.lanes.id(kind).is_some() && types.enabled(kind))
+}
+
 pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
     let (x, cw) = (PAD_X, w - 2 * PAD_X);
     let right = x + cw;
     let mut y = PAD_TOP;
     let preview = p.draft.is_some();
-    if !preview {
-        o.item(id::MORE, [right - 32, y, 32, 32], "More", Look::Button { kind: Kind::Icon, glyph: Some(glyph::MORE) }, true);
-    }
-    let room = right - if preview { 0 } else { 32 + 8 } - x;
+    let check_w = o.button_width(CHECK_NOW, None);
+    let inline = !preview && cw - 40 - check_w - 8 >= 220;
+    let room = cw - if preview { 0 } else { 40 } - if inline { check_w + 8 } else { 0 };
     let title =
         p.draft.map_or_else(|| p.view.repo.clone(), |draft| if p.source.repo.is_empty() { draft_repo(&draft.input.text) } else { p.source.repo.clone() });
     let private = p.draft.map_or(p.view.private, |_| p.source.use_token);
@@ -1078,7 +1081,24 @@ pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
     }
     let subtitle = p.draft.map_or_else(|| source_sub(p.view, p.now), |_| preview_sub(p.view, p.source));
     let h = o.para(id::SUB, [x, y + 28, room], subtitle, Font::Caption, Role::Text2);
-    y = (y + 28 + h).max(y + 32) + GAP + 4;
+    let heading_bottom = (y + 28 + h).max(y + 32);
+    if !preview {
+        o.s.source_id = Some(p.source.id.clone());
+        let more = |o: &mut Out| o.item(id::MORE, [right - 32, y, 32, 32], "More", Look::Button { kind: Kind::Icon, glyph: Some(glyph::MORE) }, true);
+        if !inline {
+            more(&mut o);
+        }
+        let cy = if inline { y } else { heading_bottom + 8 };
+        let cx = if inline { right - 40 - check_w } else { x };
+        o.item(id::CHECK_NOW, [cx, cy, check_w, 32], CHECK_NOW, Look::Button { kind: Kind::Standard, glyph: None }, can_check(p.source, p.global));
+        if inline {
+            more(&mut o);
+        }
+        y = heading_bottom.max(cy + 32);
+    } else {
+        y = heading_bottom;
+    }
+    y += GAP + 4;
     if let Some(draft) = p.draft {
         y = preview_banner(&mut o, draft, p.global, x, y, cw) + GAP;
         if matches!(draft.stage, DraftStage::AlreadySetUp(_)) {
@@ -1138,11 +1158,11 @@ fn preview_detail(o: &mut Out, detail: &str, x: i32, y: i32, cw: i32) -> i32 {
     bottom
 }
 
-/// Check every and Keep in sync, for the whole source, on one row when they fit, else on two.
+/// Sync every and Keep in sync, for the whole source, on one row when they fit, else on two.
 fn interval_card(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
     let editable = p.draft.is_none_or(|draft| !matches!(draft.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_)));
     let (items, shown) = every_choices(p.source.interval, Some(p.default));
-    let every = "Check every";
+    let every = SYNC_EVERY;
     let keep_label = "Keep in sync";
     let keep_text = if p.source.enabled { "Keep in sync: On" } else { "Keep in sync: Off" };
     let shown_text = format!("{every}\n{shown}");
@@ -1150,27 +1170,28 @@ fn interval_card(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
     let fixed = 16 + 20 + 16 + 16 + COMBO_W + 16 + 1 + 16 + 16 + TOGGLE_W + 16;
     let mark = o.s.decos.len();
     let toggle = Look::Toggle { on: p.source.enabled };
+    let cy = y + (CARD_ROW_H - 32) / 2;
     let h = if (cw - fixed) / 2 >= labels {
         let flex = (cw - fixed) / 2;
-        o.glyph([x + 16, y, 20, 56], glyph::TIMER, 16, Role::Text);
-        o.text([x + 52, y, flex, 56], every, Font::Body, Role::Text, ONE_LINE);
+        o.glyph([x + 16, y, 20, CARD_ROW_H], glyph::TIMER, 16, Role::Text);
+        o.text([x + 52, y, flex, CARD_ROW_H], every, Font::Body, Role::Text, ONE_LINE);
         let cx = x + 52 + flex + 16;
-        o.item(id::EVERY, [cx, y + 12, COMBO_W, 32], shown_text.clone(), Look::Combo { items }, editable);
+        o.item(id::EVERY, [cx, cy, COMBO_W, 32], shown_text, Look::Combo { items }, editable);
         let sx = cx + COMBO_W + 16;
-        o.fill([sx, y + 12, 1, 32], 0, Role::Divider, Role::None);
-        o.text([sx + 17, y, flex, 56], keep_label, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, y + 12, TOGGLE_W, 32], keep_text, toggle, editable);
-        56
+        o.fill([sx, cy, 1, 32], 0, Role::Divider, Role::None);
+        o.text([sx + 17, y, flex, CARD_ROW_H], keep_label, Font::Body, Role::Text, ONE_LINE);
+        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, cy, TOGGLE_W, 32], keep_text, toggle, editable);
+        CARD_ROW_H
     } else {
         let combo = COMBO_W.min(cw - 52 - 16 - 8 - labels).max(120);
         let lw = cw - 52 - 16 - combo - 8;
-        o.glyph([x + 16, y, 20, 52], glyph::TIMER, 16, Role::Text);
-        o.text([x + 52, y, lw, 52], every, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::EVERY, [x + cw - 16 - combo, y + 10, combo, 32], shown_text, Look::Combo { items }, editable);
-        o.fill([x + 1, y + 52, cw - 2, 1], 0, Role::Divider, Role::None);
-        o.text([x + 52, y + 53, cw - 52 - 16 - TOGGLE_W - 8, 52], keep_label, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, y + 63, TOGGLE_W, 32], keep_text, toggle, editable);
-        105
+        o.glyph([x + 16, y, 20, CARD_ROW_H], glyph::TIMER, 16, Role::Text);
+        o.text([x + 52, y, lw, CARD_ROW_H], every, Font::Body, Role::Text, ONE_LINE);
+        o.item(id::EVERY, [x + cw - 16 - combo, cy, combo, 32], shown_text, Look::Combo { items }, editable);
+        o.fill([x + 1, y + CARD_ROW_H, cw - 2, 1], 0, Role::Divider, Role::None);
+        o.text([x + 52, y + CARD_ROW_H + 1, cw - 52 - 16 - TOGGLE_W - 8, CARD_ROW_H], keep_label, Font::Body, Role::Text, ONE_LINE);
+        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, cy + CARD_ROW_H + 1, TOGGLE_W, 32], keep_text, toggle, editable);
+        CARD_ROW_H * 2 + 1
     };
     o.card(mark, [x, y, cw, h]);
     y + h
@@ -1259,11 +1280,12 @@ fn what_to_sync(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
     let states =
         KINDS.into_iter().map(|kind| format!("{} {}", kind.heading(), if type_enabled(p, kind) { "on" } else { "off" })).collect::<Vec<_>>().join("; ");
     let look = Look::Section { title: "What to sync".to_string(), icon: glyph::SYNC, open, marks, warn: false };
-    o.item(id::SECTION_WHAT, [x, y, cw, 28], format!("What to sync, {}. {states}", expanded_text(open)), look, true);
+    let hh = section_height(open);
+    o.item(id::SECTION_WHAT, [x, y, cw, hh], format!("What to sync, {}. {states}", expanded_text(open)), look, true);
     if !open {
-        return y + 32;
+        return y + hh;
     }
-    let (mark, top) = (o.s.decos.len(), y + 32);
+    let (mark, top) = (o.s.decos.len(), y + hh + 4);
     let mut ly = top + 8;
     let mut rows = KINDS
         .into_iter()
@@ -1360,14 +1382,16 @@ fn sections(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32 {
         let warn = !open && on && kind_badge(k).1;
         let text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
         let look = Look::Section { title: heading, icon: kind_glyph(k.kind), open, marks: Vec::new(), warn };
-        o.item(id::SECTION_KIND + kind_index(k.kind) as i32, [x, y, cw, 28], text, look, true);
-        y += 32;
+        let hh = section_height(open);
+        o.item(id::SECTION_KIND + kind_index(k.kind) as i32, [x, y, cw, hh], text, look, true);
+        y += hh;
         let first = index;
         index += k.rows.len();
         if !open {
             y += GAP;
             continue;
         }
+        y += 4;
         if !k.rows.is_empty() {
             y = rows_card(o, p, k, first, x, y, cw) + 8;
         } else if on && k.notes.is_empty() && k.filtered == 0 {
@@ -1397,11 +1421,13 @@ fn never_synced(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32
     let count = v.notes.len() + v.more_notes as usize;
     let heading = format!("Never synced ({count})");
     let text = format!("{heading}, {}.", expanded_text(open));
-    o.item(id::SECTION_NEVER, [x, y, cw, 28], text, Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false }, true);
-    y += 32;
+    let hh = section_height(open);
+    o.item(id::SECTION_NEVER, [x, y, cw, hh], text, Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false }, true);
+    y += hh;
     if !open {
         return y;
     }
+    y += 4;
     for note in &v.notes {
         let text = format!("Never synced: {}: {}", printable(&note.path), printable(&note.reason));
         y += o.para(0, [x, y, cw], wrap_report(text, cw, Font::Caption, o.fit), Font::Caption, Role::Text2) + 4;
@@ -1414,6 +1440,10 @@ fn never_synced(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32
 
 fn expanded_text(open: bool) -> &'static str {
     if open { "expanded" } else { "collapsed" }
+}
+
+fn section_height(open: bool) -> i32 {
+    if open { 28 } else { CARD_ROW_H }
 }
 
 fn type_enabled(p: &SourcePage, kind: SourceKind) -> bool {
@@ -1437,6 +1467,7 @@ fn kind_index(kind: SourceKind) -> usize {
 fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mut y: i32, cw: i32) -> i32 {
     let (mark, top) = (o.s.decos.len(), y);
     for (j, row) in k.rows.iter().enumerate() {
+        let start = y + 1;
         if j > 0 {
             o.fill([x + 1, y, cw - 2, 1], 0, Role::Divider, Role::None);
         }
@@ -1465,6 +1496,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mu
             y = skill_card(o, row, base, [tx, y, tw]) + 6;
         }
         y += 4;
+        o.s.row_bands.push([x + 1, start, cw - 2, y - start - i32::from(j + 1 == k.rows.len())]);
     }
     o.card(mark, [x, top, cw, y - top]);
     y
@@ -1563,7 +1595,7 @@ fn setting(o: &mut Out, x: i32, y: i32, cw: i32, mark: char, title: &str, desc: 
         Desc::Path(..) => 18,
     };
     let text_h = 20 + desc_h;
-    let h = if stacked { 12 + text_h + 10 + 32 + 12 } else { (text_h + 24).max(56) };
+    let h = if stacked { 12 + text_h + 10 + 32 + 12 } else { (text_h + 24).max(CARD_ROW_H) };
     let ty = if stacked { y + 12 } else { y + (h - text_h) / 2 };
     let deco_at = o.s.decos.len();
     o.glyph([x + 16, ty, 20, 20], mark, 16, Role::Text);
@@ -1607,9 +1639,9 @@ pub fn settings_page(p: &SettingsPage, w: i32, fit: Fit) -> Surface {
     let (x, cw) = (PAD_X, w - 2 * PAD_X);
     let mut y = o.head(w, "Settings", "Changes are saved as soon as you make them.");
     let (items, shown) = every_choices(Some(p.default), None);
-    let every = Ctl::Combo { id: id::DEFAULT_EVERY, items, shown };
+    let every = Ctl::Combo { id: id::DEFAULT_EVERY, items, shown: two_lines(SYNC_EVERY, &shown) };
     let desc = Desc::Text(0, "Used by every source set to Default".to_string());
-    y = setting(&mut o, x, y, cw, glyph::TIMER, "Check for updates every", desc, vec![every]) + GAP;
+    y = setting(&mut o, x, y, cw, glyph::TIMER, SYNC_EVERY, desc, vec![every]) + GAP;
     y = sources_settings(&mut o, p.global, x, y, cw);
     let (on, enabled, note) = match p.startup {
         Ok(state) => (state.is_on(), state.can_change(), state.note(Via::Window)),
@@ -1847,36 +1879,39 @@ pub fn splitter(w: i32, h: i32) -> Surface {
 pub fn band(w: i32) -> [Deco; 3] {
     [
         Deco::Fill { at: [0, 0, w, HERO_H], radius: 0, fill: Role::Band, border: Role::None },
-        Deco::BandPrint { at: [0, 0, w, HERO_H] },
+        Deco::BandPrint { at: [0, 0, w, HERO_H], art: BandArt::Hills },
         Deco::Fill { at: [0, HERO_H - 1, w, 1], radius: 0, fill: Role::BandEdge, border: Role::None },
     ]
 }
-
-/// The four types, in the list's order, climbing the middle hill: each one's distance from the band's right edge.
-const STATIONS: [(f32, SourceKind); 4] =
-    [(304.0, SourceKind::Skills), (270.0, SourceKind::Agents), (236.0, SourceKind::Instructions), (202.0, SourceKind::Plugins)];
-const STATION_R: i32 = 10;
 
 fn overlaps([x, y, w, h]: Rect, [ox, oy, ow, oh]: Rect) -> bool {
     x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
 }
 
-/// Each type's icon in a disc of sky set into the middle hill, just under its top. All four or none: every disc keeps
-/// 12 DIPs to either side clear of what the header shows on the band (`taken`, text as wide as it is drawn, and
-/// buttons).
-pub fn stations(w: i32, taken: &[Rect]) -> Vec<Deco> {
-    let mut discs: Vec<Rect> = Vec::new();
-    for (v, _) in STATIONS {
-        let (x, y) = ((w as f32 - v).round() as i32, (HERO_H as f32 - hill(2, v) + 2.0).round() as i32);
-        let at = [x - STATION_R, y - STATION_R, 2 * STATION_R, 2 * STATION_R];
-        let air = [at[0] - 12, at[1] - 2, at[2] + 24, at[3] + 4];
-        if taken.iter().any(|t| overlaps(air, *t)) || discs.iter().any(|d| overlaps([at[0] - 2, at[1], at[2] + 4, at[3]], *d)) {
-            return Vec::new();
-        }
-        discs.push(at);
-    }
-    let disc = |at| Deco::Fill { at, radius: STATION_R, fill: Role::Band, border: Role::None };
-    discs.into_iter().zip(STATIONS).flat_map(|(at, (_, kind))| [disc(at), Deco::Glyph { at, ch: kind_glyph(kind), size: 12, ink: Role::BandMark }]).collect()
+/// Four staggered rows anchored to the band. Skip whole marks, never moving their neighbours as the words change.
+pub(super) fn monogram(w: i32, text_end: i32, buttons: &[Item]) -> impl Iterator<Item = Deco> + '_ {
+    const SIZE: i32 = 16;
+    const STEP: usize = 30;
+    const OFFSETS: [(i32, i32); 5] = [(0, 1), (3, -1), (-2, 0), (1, 2), (-3, -1)];
+    [3, 23, 43, 62].into_iter().enumerate().flat_map(move |(row, top)| {
+        let start = 16 + (row % 2 * STEP / 2) as i32;
+        (start..w).step_by(STEP).enumerate().filter_map(move |(col, column)| {
+            let (dx, dy) = OFFSETS[(col + row * 2) % OFFSETS.len()];
+            let (x, y) = (column + dx, top + dy);
+            let air = [x - 6, y - 6, SIZE + 12, SIZE + 12];
+            // Reserve a little extra at the right and bottom of the stamp for pixel rounding and the antialiased ridge.
+            let right = w - (x + SIZE);
+            if x < text_end + 16
+                || right < 8
+                || buttons.iter().any(|i| overlaps(air, i.at))
+                || (HERO_H - y - SIZE - 3) as f32 <= super::paint::hill_ceiling((right - 1) as f32)
+            {
+                return None;
+            }
+            let art = BandArt::Mark { ch: kind_glyph(KINDS[(col + row * 3) % KINDS.len()]), clockwise: (col / 4 + row) % 2 == 0 };
+            Some(Deco::BandPrint { at: [x, y, SIZE, SIZE], art })
+        })
+    })
 }
 
 const LAYER_RADIUS: i32 = 8;
@@ -2025,10 +2060,8 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
         (row, row + 2, [56, row + 32 + 4, (w - 80).max(0), 16])
     };
     o.item(id::BACK, [12, row, 32, 32], "Back", Look::Button { kind: Kind::Icon, glyph: Some(glyph::BACK) }, true);
-    let mut taken = vec![[12, row, 32, 32]];
     for (b, x) in choices {
-        let bw = o.button(b, x, row, 32);
-        taken.push([x, row, bw, 32]);
+        o.button(b, x, row, 32);
     }
     let repo = format!("{}: {} [{}]", v.source.kind.heading(), printable(&v.source.label()), printable(&v.source.id));
     let skill = printable(&v.skill).into_owned();
@@ -2037,9 +2070,8 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
     o.glyph([56 + repo_w + 8, top, 12, 28], glyph::CHEVRON_RIGHT, 12, Role::BandCaption);
     let sx = 56 + repo_w + 28;
     let title_w = (right - 8 - sx).max(0);
-    taken.push([56, top, sx + o.width(&skill, Font::Title).min(title_w) - 56, 28]);
-    taken.push([sub_at[0], sub_at[1], o.width(&sub, Font::Caption).min(sub_at[2]), sub_at[3]]);
-    o.s.decos.extend(stations(w, &taken));
+    let text_end = (sx + o.width(&skill, Font::Title).min(title_w)).max(sub_at[0] + o.width(&sub, Font::Caption).min(sub_at[2]));
+    o.s.decos.extend(monogram(w, text_end, &o.s.items));
     o.label(id::TITLE, [sx, top, title_w, 28], skill, Font::Title, Role::BandText);
     o.label(id::SUB, sub_at, sub, Font::Caption, Role::BandCaption);
     let files = v.files();
@@ -2088,11 +2120,11 @@ pub fn file_summary(change: &FileChange) -> (char, Role, String) {
 /// The files that are different, or a Preview's files, in the left card.
 pub fn diff_files(v: &DiffView, w: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
-    let mut y = 4;
+    let mut y = 0;
     for (i, change) in v.files().iter().enumerate() {
         let (mark, ink, sub) = v.summary(change);
         let look = Look::Nav { mark: Mark::Glyph(mark, ink), ink: Role::Text, selected: i == v.file };
-        o.item(id::FILE + i as i32, [4, y, w - 8, 46], two_lines(&printable(&change.path), &sub), look, true);
+        o.item(id::FILE + i as i32, [1, y, w - 2, 48], two_lines(&printable(&change.path), &sub), look, true);
         y += 48;
     }
     o.done(y + 4)
@@ -2288,7 +2320,7 @@ pub fn ask(q: &Question, fit: Fit) -> (Surface, Option<Rect>) {
     if let Some((label, items, shown)) = &q.combo {
         o.label(ask_id::COMBO_LABEL, [x, y + 16, cw, LINE_H], label.as_str(), Font::Body, Role::Text);
         y += 16 + LINE_H + 6;
-        o.item(ask_id::COMBO, [x, y, 200, 32], shown.as_str(), Look::Combo { items: items.clone() }, true);
+        o.item(ask_id::COMBO, [x, y, 200, 32], two_lines(label, shown), Look::Combo { items: items.clone() }, true);
         y += 32;
     }
     if !q.choices.is_empty() {
@@ -2418,6 +2450,16 @@ pub(super) mod tests {
     fn source_cfg(name: &str) -> SourceConfig {
         let lanes = crate::sources::Lanes::default().with(SourceKind::Skills, name.to_string());
         SourceConfig { id: name.to_string(), repo: name.to_string(), path: "skills".to_string(), branch: "main".to_string(), lanes, ..SourceConfig::default() }
+    }
+
+    pub(in crate::win::ui) fn check_button_page(source_id: &str) -> Surface {
+        let source = SourceConfig { id: source_id.into(), ..source_cfg("owner/repo") };
+        page_of(&skills_view("owner/repo", vec![]), &source, &HashSet::new(), 700)
+    }
+
+    pub(in crate::win::ui) fn hover_fixture() -> Surface {
+        let view = skills_view("o/a", vec![edited("alpha"), ok("beta")]);
+        page_of(&view, &source_cfg("o/a"), &HashSet::new(), 550)
     }
 
     fn page_of(v: &SourceView, s: &SourceConfig, toggled: &HashSet<String>, w: i32) -> Surface {
@@ -2650,7 +2692,7 @@ pub(super) mod tests {
             for (view, decos) in [("main", &main), ("diff", &diff)] {
                 let find = |wanted: &Deco| decos.iter().position(|d| d == wanted);
                 let paper = find(&Deco::Fill { at: [0, 0, w, HERO_H], radius: 0, fill: Role::Band, border: Role::None });
-                let print = find(&Deco::BandPrint { at: [0, 0, w, HERO_H] });
+                let print = find(&Deco::BandPrint { at: [0, 0, w, HERO_H], art: BandArt::Hills });
                 let line = find(&Deco::Fill { at: [0, HERO_H - 1, w, 1], radius: 0, fill: Role::BandEdge, border: Role::None });
                 let layer = decos.iter().position(|d| matches!(d, Deco::Fill { fill: Role::Layer, .. }));
                 let (Some(layer), Some(paper), Some(print), Some(line)) = (layer, paper, print, line) else { panic!("{view} at {w}: no band in {decos:?}") };
@@ -2694,7 +2736,7 @@ pub(super) mod tests {
             in_the_band(&s, w, "the hero");
             let (title, sub, sync) = (item(&s, id::HERO_TITLE), item(&s, id::HERO_SUB), item(&s, id::SYNC));
             check_labels(title, sub);
-            assert_eq!(sync.look, Look::Button { kind: Kind::BandAccent, glyph: Some(glyph::SYNC) });
+            assert_eq!(sync.look, Look::Button { kind: Kind::BandSync, glyph: Some(glyph::SYNC) });
             assert_eq!(sync.at[2], 102, "the measured Sync now button keeps its width");
             assert_eq!([title.at[1], sub.at[1], title.at[3], sub.at[3], sync.at[1], sync.at[3]], [23, 51, 28, 16, 29, 32], "at {w}");
             assert!(centred(title.at[1], sub.at[1] + sub.at[3]) && centred(sync.at[1], sync.at[1] + sync.at[3]), "at {w}");
@@ -2725,99 +2767,96 @@ pub(super) mod tests {
                 }
                 for d in &s.decos {
                     let [_, y, _, dh] = deco_at(d);
-                    let station = matches!(d, Deco::Fill { fill: Role::Band, .. } | Deco::Glyph { ink: Role::BandMark, .. });
-                    assert!(
-                        station || y == title.at[1] && dh == title.at[3] || y >= DIFF_TOP,
-                        "{what} at {w}: {d:?} is beside the title or in a card's header"
-                    );
+                    let mark = matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. });
+                    assert!(mark || y == title.at[1] && dh == title.at[3] || y >= DIFF_TOP, "{what} at {w}: {d:?} is beside the title or in a card's header");
                 }
             }
         }
     }
 
-    /// The type icons on the band, each with the disc under it, from left to right.
-    fn stations_of(s: &Surface) -> Vec<(Rect, char)> {
-        let mut out = Vec::new();
-        for (k, d) in s.decos.iter().enumerate() {
-            if let Deco::Glyph { at, ch, size: 12, ink: Role::BandMark } = d {
-                let disc = Deco::Fill { at: *at, radius: STATION_R, fill: Role::Band, border: Role::None };
-                assert_eq!(k.checked_sub(1).map(|p| &s.decos[p]), Some(&disc), "each icon sits on its disc");
-                out.push((*at, *ch));
+    #[test]
+    fn sky_pattern_has_staggered_whole_marks_above_every_ridge() {
+        for w in [640, 980, 1400] {
+            let marks: Vec<_> = monogram(w, 0, &[]).collect();
+            assert!(!marks.iter().any(|d| matches!(d, Deco::Fill { .. })), "no discs behind the glyphs");
+            let boxes: Vec<_> = marks.iter().map(deco_at).collect();
+            for kind in KINDS {
+                for clockwise in [true, false] {
+                    let want = BandArt::Mark { ch: kind_glyph(kind), clockwise };
+                    assert!(marks.iter().any(|d| matches!(d, Deco::BandPrint { art, .. } if *art == want)), "{kind:?}, tilted {clockwise}");
+                }
             }
-        }
-        assert_eq!(s.decos.iter().filter(|d| matches!(d, Deco::Fill { fill: Role::Band, .. })).count(), out.len(), "a disc without its icon");
-        out
-    }
-
-    /// Each disc keeps 12 DIPs to either side clear of these.
-    fn clear_of(got: &[(Rect, char)], taken: &[Rect], what: &str) {
-        for ([x, y, dw, dh], _) in got {
-            for t in taken {
-                assert!(!overlaps([x - 12, *y, dw + 24, *dh], *t), "{what}: the disc at {:?} is too close to {t:?}", [x, y, dw, dh]);
+            for (i, &at) in boxes.iter().enumerate() {
+                assert!(at[0] >= 0 && at[1] > 0 && at[0] + at[2] <= w && at[1] + at[3] < HERO_H);
+                assert!(!boxes[..i].iter().any(|b| overlaps(at, *b)));
+                for x in at[0]..=at[0] + at[2] {
+                    for k in 0..5 {
+                        assert!((at[1] + at[3]) as f32 + 1.0 < HERO_H as f32 - super::super::paint::hill(k, (w - x) as f32), "{at:?} crosses ridge {k} at {x}");
+                    }
+                }
+            }
+            for third in 0..3 {
+                assert!(boxes.iter().any(|at| at[0] * 3 / w == third), "empty horizontal third {third}");
+                assert!(boxes.iter().any(|at| at[1] * 3 / HERO_H == third), "empty vertical third {third}");
             }
         }
     }
 
     #[test]
-    fn the_type_icons_ride_the_middle_hill_clear_of_the_heading_and_the_button() {
-        let order = [SourceKind::Skills, SourceKind::Agents, SourceKind::Instructions, SourceKind::Plugins].map(kind_glyph);
-        let h = Hero {
-            tone: Tone::Ok,
-            glyph: glyph::OK,
-            title: "All skills are up to date".to_string(),
-            sub: "12 skills from 2 sources · checked 2 minutes ago · next check in 1 hour".to_string(),
-        };
-        for w in [860, 980, 1400] {
-            let s = hero(&h, board::Health::Ok, true, w, &caption_fit);
-            let got = stations_of(&s);
-            assert_eq!(got.iter().map(|(_, ch)| *ch).collect::<Vec<_>>(), order, "at {w}: the four types, in the list's order");
-            let mut left = 0;
-            for ([x, y, dw, dh], _) in &got {
-                let (cx, cy) = (x + dw / 2, y + dh / 2);
-                let top = HERO_H as f32 - hill(2, (w - cx) as f32);
-                assert!((cy as f32 - top - 2.0).abs() <= 1.0, "at {w}: the disc at {cx},{cy} is not just under the middle hill's top, {top}");
-                assert!(*x > left, "at {w}: the discs are apart, from left to right");
-                left = x + dw;
-            }
-            let (title, sub) = (item(&s, id::HERO_TITLE).at, item(&s, id::HERO_SUB).at);
-            let text =
-                [[title[0], title[1], caption_fit(&h.title, Font::Title, 0).0, title[3]], [sub[0], sub[1], caption_fit(&h.sub, Font::Caption, 0).0, sub[3]]];
-            clear_of(&got, &[text[0], text[1], item(&s, id::SYNC).at], &format!("at {w}"));
-        }
+    fn sky_pattern_is_dense_in_the_space_beside_a_typical_heading() {
+        let h = hero_of(&[], None, "", false, NOW);
+        let counts = [980, 1400].map(|w| {
+            let head = hero(&h, board::Health::Ok, true, w, &caption_fit);
+            head.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. })).count()
+        });
+        assert!(counts[0] >= 28 && counts[1] >= 60, "980- and 1400-DIP headers: {counts:?}");
     }
 
     #[test]
-    fn a_heading_that_needs_the_room_hides_every_type_icon_never_some() {
-        for w in [640, 860, 1400] {
-            let mut seen = [false; 2];
-            for n in 0..=180 {
-                let h = Hero { tone: Tone::Warn, glyph: glyph::WARN, title: "x".repeat(n), sub: String::new() };
-                let got = stations_of(&hero(&h, board::Health::Attention, true, w, &fit)).len();
-                assert!(got == 0 || got == 4, "at {w}, a title of {n}: {got} icons");
-                seen[usize::from(got == 4)] = true;
-            }
-            assert_eq!(seen, [true; 2], "at {w}: a short title shows the icons and a long one hides them");
-        }
-    }
-
-    #[test]
-    fn a_preview_shows_the_type_icons_and_the_choices_of_show_changes_hide_them() {
+    fn sky_pattern_starts_beyond_the_whole_text_block_and_avoids_the_buttons_on_all_three_headers() {
+        let short = hero_of(&[], None, "", false, NOW);
+        let long_title = Hero { title: "long title ".repeat(30), ..short.clone() };
+        let long_sub = Hero { sub: "long details ".repeat(30), ..short.clone() };
         let choices = diff_of("a\n", "b\n");
         let preview = DiffView { preview: true, ..choices.clone() };
-        // From the window's first width up; narrower, the preview's long sentence can need the hill's room.
-        for w in [980, 1200, 1400] {
+        let long_name = DiffView { skill: "long skill name ".repeat(16), ..preview.clone() };
+        for w in [640, 767, 980, 1400] {
             let l = diff_layout(w, 600, NAV_W);
-            let s = diff_head(&preview, &l, &caption_fit);
-            let got = stations_of(&s);
-            assert_eq!(got.len(), 4, "at {w}: a preview offers no choices, so the hill has room");
-            let (title, sub) = (item(&s, id::TITLE).at, item(&s, id::SUB).at);
-            let mut taken = vec![
-                [56, title[1], title[0] + fit(&choices.skill, Font::Title, 0).0 - 56, title[3]],
-                [sub[0], sub[1], caption_fit(&diff_sub(&preview), Font::Caption, 0).0, sub[3]],
-            ];
-            taken.extend(s.items.iter().filter(|i| matches!(i.look, Look::Button { .. })).map(|i| i.at));
-            clear_of(&got, &taken, &format!("the preview at {w}"));
-            assert!(stations_of(&diff_head(&choices, &l, &caption_fit)).is_empty(), "at {w}: the choices cross the hill");
+            let pattern: Vec<_> = monogram(w, 0, &[]).collect();
+            for s in [
+                hero(&short, board::Health::Ok, true, w, &caption_fit),
+                hero(&long_title, board::Health::Attention, false, w, &caption_fit),
+                hero(&long_sub, board::Health::Attention, false, w, &caption_fit),
+                diff_head(&choices, &l, &caption_fit),
+                diff_head(&preview, &l, &caption_fit),
+                diff_head(&long_name, &l, &caption_fit),
+            ] {
+                let text_end = s
+                    .items
+                    .iter()
+                    .filter_map(|i| match i.look {
+                        Look::Text { font, .. } => Some(i.at[0] + i.at[2].min(caption_fit(&i.text, font, 0).0)),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap();
+                let marks = s.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. }));
+                if w == 1400 && text_end < w / 2 {
+                    for kind in KINDS {
+                        assert!(marks.clone().any(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { ch, .. }, .. } if *ch == kind_glyph(kind))));
+                    }
+                }
+                for mark in marks {
+                    assert!(pattern.contains(mark), "foreground changes must not move any remaining mark");
+                    let [x, y, mw, mh] = deco_at(mark);
+                    assert!(x >= text_end + 12, "at {w}: {mark:?} inside the full-height quiet area ending after {text_end}");
+                    let air = [x - 4, y - 4, mw + 8, mh + 8];
+                    assert!(
+                        s.items.iter().filter(|i| matches!(i.look, Look::Button { .. })).all(|i| !overlaps(air, i.at)),
+                        "at {w}: {mark:?} touches a button"
+                    );
+                }
+            }
         }
     }
 
@@ -2917,11 +2956,13 @@ pub(super) mod tests {
         let v = four_types();
         assert_eq!(nav_name(&v), "o/a, main, skills. Skills 3, Agents 1, Instructions: Sync off, Plugins 1 (needs approval). Up to date");
         let page = Page::Repo("o/a".to_string());
-        for w in [NAV_W, 400] {
+        for w in [300, 400] {
             let s = nav(std::slice::from_ref(&v), &page, w, 600, &caption_fit);
             fits_in(&s, w);
             let entry = item(&s, id::NAV_REPO);
-            assert_eq!(entry.at[3], ENTRY_H, "a source uses only two text lines");
+            assert_eq!(entry.at[3], item(&s, id::NAV_ADD).at[3], "a source is one navigation row");
+            assert_eq!(entry.at[1], 5, "no heading or reserved heading space");
+            assert!(!s.items.iter().any(|i| i.text == "Sources"));
             assert_eq!(entry.text, nav_name(&v), "the window text spells out what the chips show");
             let Look::Source { selected: true, parts, .. } = &entry.look else { panic!("{:?}", entry.look) };
             let icons: Vec<(char, Rect)> = parts
@@ -2939,13 +2980,13 @@ pub(super) mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(labels, ["3", "1", "off", "1"], "a source that is up to date says nothing else on its second line");
+            assert_eq!(labels, ["3", "1", "off", "1"], "a source that is up to date needs no status word");
             assert_eq!(parts.iter().filter(|d| matches!(d, Deco::Glyph { ch: glyph::WARN, .. })).count(), 1, "the plugin to approve is marked");
             assert_entry_is_tidy(entry, parts, &w.to_string());
-            let lines: HashSet<i32> = icons.iter().map(|i| i.1[1]).collect();
-            assert_eq!(lines.len(), 1, "the chips never wrap ({w}): {icons:?}");
+            let lines: HashSet<i32> = parts.iter().map(|d| deco_at(d)[1]).collect();
+            assert_eq!(lines.len(), 1, "name and chips share a single line ({w})");
             assert!(!parts.iter().any(|d| matches!(d, Deco::Text { text, .. } if text.contains("main") || text.contains("skills"))));
-            assert!(item(&s, id::NAV_ADD).at[1] > entry.at[1] + entry.at[3], "rows never overlap");
+            assert_eq!(item(&s, id::NAV_ADD).at[1], entry.at[1] + entry.at[3], "rows meet without a dead strip");
         }
 
         let fresh = SourceView {
@@ -2964,7 +3005,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn narrow_source_entries_keep_two_lines_and_expose_overflow_in_the_full_label() {
+    fn narrow_source_entries_shorten_the_name_and_keep_counts_warnings_and_the_full_label() {
         for wide_counts in [false, true] {
             for status in ["Disabled", "Needs attention (2)"] {
                 let mut v = SourceView { status: status.into(), repo: "owner/a-very-long-repository-name".into(), ..four_types() };
@@ -2974,18 +3015,21 @@ pub(super) mod tests {
                     }
                 }
                 let needed = caption_fit(status, Font::Caption, 0).0;
-                for w in MIN_LIST_W..=400 {
+                for w in MIN_LIST_W - 17..=400 {
                     let (entry, parts) = entry_in_list(&v, w);
                     assert_eq!(entry.at[3], ENTRY_H);
                     assert_eq!(entry.text, nav_name(&v), "no information is lost from the tooltip or accessible name");
                     assert_entry_is_tidy(&entry, &parts, &format!("{w} wide with {status:?}"));
-                    let chips = parts.iter().any(|d| matches!(d, Deco::Fill { .. }));
-                    let said = parts.iter().find(|d| matches!(d, Deco::Text { text, .. } if text == status)).expect("the status is shown");
-                    if chips {
-                        assert!(deco_at(said)[2] >= needed, "the chips give way to the status at {w}: {said:?}");
-                        assert!(parts.iter().any(|d| matches!(d, Deco::Glyph { ch: glyph::WARN, .. })), "overflow never hides a warning at {w}");
+                    let (_, name) = title_of(&parts);
+                    assert!(parts.iter().all(|d| deco_at(d)[1] == deco_at(name)[1]));
+                    assert!(parts.iter().any(|d| matches!(d, Deco::Glyph { ch: glyph::WARN, .. })), "overflow never hides a warning at {w}");
+                    let said = parts.iter().find(|d| matches!(d, Deco::Text { text, .. } if text == status));
+                    if let Some(said) = said {
+                        assert!(deco_at(said)[2] >= needed, "the visible status fits at {w}: {said:?}");
                     }
-                    if w == MIN_LIST_W && status == "Disabled" {
+                    if w == MIN_LIST_W {
+                        assert!(deco_at(name)[2] < caption_fit("a-very-long-repository-name", Font::Strong, 0).0);
+                        assert!(matches!(name, Deco::Text { flags, .. } if flags & DT_END_ELLIPSIS != 0));
                         assert!(parts.iter().any(|d| matches!(d, Deco::Text { text, .. } if text.starts_with('+'))), "hidden types are signposted");
                     }
                 }
@@ -2994,8 +3038,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn optional_status_never_displaces_a_type_count() {
+        let plain = four_types();
+        let busy = SourceView { status: "Needs attention (2)".into(), ..plain.clone() };
+        for w in MIN_LIST_W..=400 {
+            let icons = |v| entry_in_list(v, w).1.into_iter().filter(|d| matches!(d, Deco::Glyph { .. })).count();
+            assert_eq!(icons(&plain), icons(&busy), "count chips at {w} DIPs");
+        }
+    }
+
+    #[test]
     fn an_entry_names_the_repository_in_strong_type_and_its_owner_gives_way_first() {
-        let named = |repo: &str| skills_view(repo, vec![ok("x")]);
+        let named = |repo: &str| source_view(repo, Vec::new());
         let (_, parts) = entry_in_list(&named("owner/repository"), 400);
         let (owner, name) = title_of(&parts);
         let owner = owner.expect("an owner");
@@ -3016,10 +3070,10 @@ pub(super) mod tests {
             let shown = owner.map_or(0, |o| deco_at(o)[2]);
             if owner.is_some() {
                 assert!(deco_at(name)[2] >= name_w, "at {w} the repository is cut while its owner is shown");
-                assert!(shown >= owner_w || w - 16 - ENTRY_LEFT - ENTRY_RIGHT - name_w >= MIN_OWNER, "at {w} the owner has too little room to be shown");
+                assert!(shown >= owner_w || w - ENTRY_LEFT - ENTRY_RIGHT - name_w >= MIN_OWNER, "at {w} the owner has too little room to be shown");
             } else {
                 assert_eq!(deco_text(name), "a-long-repository-name");
-                assert_eq!(deco_at(name), [ENTRY_LEFT, TITLE_TOP, w - 16 - ENTRY_LEFT - ENTRY_RIGHT, TITLE_H], "the repository has the whole line");
+                assert_eq!(deco_at(name), [ENTRY_LEFT, ENTRY_TOP, w - ENTRY_LEFT - ENTRY_RIGHT, ENTRY_LINE_H], "the repository has the whole line");
             }
             owners.push(shown);
         }
@@ -3042,7 +3096,7 @@ pub(super) mod tests {
     /// The owner's text is cut here, not by the painter, which would leave a gap of its own size after the letters.
     #[test]
     fn a_shortened_owner_is_cut_by_the_page_and_the_repository_follows_it_by_one_space() {
-        let repo = skills_view("organization/a-long-repository-name", vec![ok("x")]);
+        let repo = source_view("organization/a-long-repository-name", Vec::new());
         for per in [5, 7, 9] {
             // As in a real font, a space is narrower than a letter and a bold letter is wider, so measuring the wrong
             // one shows.
@@ -3055,7 +3109,7 @@ pub(super) mod tests {
             let (space, name_w) = (by(" ", Font::Body, 0).0, by("a-long-repository-name", Font::Strong, 0).0 + 1);
             let (mut whole, mut cut, mut dropped) = (0, 0, 0);
             for w in MIN_LIST_W..=520 {
-                let room = w - 16 - ENTRY_LEFT - ENTRY_RIGHT;
+                let room = w - ENTRY_LEFT - ENTRY_RIGHT;
                 let s = nav(std::slice::from_ref(&repo), &Page::Activity, w, 600, &by);
                 let Look::Source { parts, .. } = &item(&s, id::NAV_REPO).look else { panic!() };
                 let (owner, name) = title_of(parts);
@@ -3075,7 +3129,7 @@ pub(super) mod tests {
                 };
                 let Some(owner) = owner else {
                     assert_eq!(want, None, "an owner that fits is shown: {case}");
-                    assert_eq!(deco_at(name), [ENTRY_LEFT, TITLE_TOP, room, TITLE_H], "the repository has the whole line: {case}");
+                    assert_eq!(deco_at(name), [ENTRY_LEFT, ENTRY_TOP, room, ENTRY_LINE_H], "the repository has the whole line: {case}");
                     dropped += 1;
                     continue;
                 };
@@ -3112,7 +3166,7 @@ pub(super) mod tests {
             assert_eq!(entries.len(), sources.len());
             assert!(entries.iter().all(|e| e.at[3] == ENTRY_H), "at {w}: {:?}", entries.iter().map(|e| e.at[3]).collect::<Vec<_>>());
             for (pair, v) in entries.windows(2).zip(&sources) {
-                assert_eq!(pair[1].at[1], pair[0].at[1] + ENTRY_H + 2, "{} is followed by the next entry", v.repo);
+                assert_eq!(pair[1].at[1], pair[0].at[1] + ENTRY_H, "{} is followed by the next entry", v.repo);
             }
             let last = entries.last().expect("entries");
             assert!(item(&s, id::NAV_ADD).at[1] >= last.at[1] + last.at[3], "Add source is under the last entry");
@@ -3147,7 +3201,7 @@ pub(super) mod tests {
         assert!(parts.iter().any(|d| matches!(d, Deco::Glyph { ch, ink: Role::Text3, .. } if *ch == glyph::INSTRUCTION)));
 
         // With little room the types that need the user stay, and the others are counted in a chip of their own.
-        let v = SourceView { status: "Disabled".to_string(), ..four_types() };
+        let v = SourceView { repo: "owner/a-long-repository-name".into(), status: "Disabled".to_string(), ..four_types() };
         let mut hidden = 0;
         for w in MIN_LIST_W..=400 {
             let (entry, parts) = entry_in_list(&v, w);
@@ -3162,7 +3216,7 @@ pub(super) mod tests {
             assert!(parts.iter().any(|d| matches!(d, Deco::Text { text, .. } if text == "+4")));
             assert!(parts.iter().any(|d| matches!(d, Deco::Glyph { ch: glyph::WARN, .. })));
         }
-        assert!(hidden > 0, "the narrowest list has no room for the plugin's chip beside the status");
+        assert!(hidden > 0, "the narrowest list has no room for the plugin's chip beside the name");
     }
 
     #[test]
@@ -3328,8 +3382,8 @@ pub(super) mod tests {
                 fits_in(&s, w);
                 let (head, skills) = (item(&s, id::SECTION_WHAT), item(&s, id::SECTION_KIND));
                 let [x, y, hw, hh] = head.at;
-                assert_eq!([x, hw, hh], [PAD_X, w - 2 * PAD_X, 28], "at {w}: the header is not where a type header is");
-                assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw, hh));
+                assert_eq!([x, hw, hh], [PAD_X, w - 2 * PAD_X, if open { 28 } else { 56 }]);
+                assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw, 28));
                 let state = if open { "expanded" } else { "collapsed" };
                 assert_eq!(head.text, format!("What to sync, {state}. Skills on; Agents off; Instructions on; Plugins on"));
                 assert_eq!(head.look, Look::Section { title: "What to sync".into(), icon: glyph::SYNC, open, marks: marks.clone(), warn: false });
@@ -3349,7 +3403,7 @@ pub(super) mod tests {
                 let on_header = |[cx, cy, cw, ch]: Rect| cx < x + hw && x < cx + cw && cy < y + hh && y < cy + ch;
                 assert!(!cards.iter().any(|&c| on_header(c)), "at {w}: the header is drawn on a card: {cards:?}");
                 if !open {
-                    assert_eq!(skills.at[1], y + 32 + GAP, "at {w}: a closed What to sync is spaced like a type section");
+                    assert_eq!(skills.at[1], y + hh + GAP, "at {w}: a closed What to sync is spaced like a type section");
                     assert!(!s.items.iter().any(|i| [id::SOURCE_TYPE, id::REPO_ITEMS, id::FOLDER_RULES].contains(&i.id)));
                     continue;
                 }
@@ -3780,7 +3834,12 @@ pub(super) mod tests {
         for w in [344, 900] {
             let s = page_of(&v, &r, &none, w);
             fits_in(&s, w);
-            assert_eq!(item(&s, id::EVERY).text, "Check every\n2 hours");
+            assert_eq!(item(&s, id::EVERY).text, "Sync every\n2 hours");
+            assert_eq!(item(&s, id::CHECK_NOW).text, "Check now");
+            assert!(item(&s, id::CHECK_NOW).enabled);
+            let buttons: Vec<_> = s.items.iter().filter(|i| matches!(i.id, id::CHECK_NOW | id::MORE)).collect();
+            let reading_order = |i: &Item| (i.at[1], i.at[0]);
+            assert!(reading_order(buttons[0]) < reading_order(buttons[1]), "source actions must tab in reading order at {w}");
             assert!(item(&s, id::PRIVATE).at[0] > 24);
             let mut tops: Vec<i32> = s.items.iter().map(|i| i.at[1]).collect();
             tops.dedup();
@@ -3793,12 +3852,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn check_now_needs_an_enabled_source_and_an_active_lane() {
+        let v = skills_view("o/a", vec![]);
+        let mut source = source_cfg("o/a");
+        source.types.set(SourceKind::Skills, false);
+        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::CHECK_NOW).enabled);
+        source.types.set(SourceKind::Skills, true);
+        source.enabled = false;
+        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::CHECK_NOW).enabled);
+    }
+
+    #[test]
     fn the_settings_page_offers_to_replace_a_saved_token_and_to_save_one_otherwise() {
         let p = |token_saved| SettingsPage { token_saved, ..settings(Ok(&Startup::Off)) };
         let saved = settings_page(&p(true), 700, &fit);
         assert_eq!(item(&saved, id::SAVE_TOKEN).text, "Replace token…");
         assert_eq!(item(&saved, id::DELETE_TOKEN).text, "Delete token");
-        assert_eq!(item(&saved, id::DEFAULT_EVERY).text, "1 day");
+        assert_eq!(item(&saved, id::DEFAULT_EVERY).text, "Sync every\n1 day");
         let none = settings_page(&p(false), 700, &fit);
         assert_eq!(item(&none, id::SAVE_TOKEN).text, "Save a token…");
         assert!(!none.items.iter().any(|i| i.id == id::DELETE_TOKEN));
@@ -3820,7 +3890,7 @@ pub(super) mod tests {
             assert_eq!(item(&s, id::APP_AUTO).look, Look::Toggle { on: false });
             assert!(item(&s, id::APP_AUTO).enabled);
             assert_eq!(item(&s, id::APP_EVERY).text, "App update check interval\nEvery 30 days");
-            assert_eq!(item(&s, id::DEFAULT_EVERY).text, "1 day", "skill polling is a separate setting");
+            assert_eq!(item(&s, id::DEFAULT_EVERY).text, "Sync every\n1 day", "skill polling is a separate setting");
             assert_eq!(item(&s, id::APP_WHEN).text, "When to install app updates\nOn Quit");
             assert!(item(&s, id::APP_TIMING_TEXT).text.contains("Quit from the tray menu, not when you close this window. The tray stays closed"));
             for (id, label, action) in [(id::APP_CHECK, "Check only", AppAction::Check), (id::APP_INSTALL, "Install now", AppAction::Install)] {
@@ -3931,7 +4001,7 @@ pub(super) mod tests {
         assert_eq!(file_summary(&hidden).2, "Not shown");
     }
 
-    fn diff_of(old: &str, new: &str) -> DiffView {
+    pub(in crate::win::ui) fn diff_of(old: &str, new: &str) -> DiffView {
         let change = FileChange { path: "SKILL.md".to_string(), presence: Presence::Both, body: Body::Text(text_diff(old, new)) };
         DiffView {
             source: RepoConfig { repo: "o/a".into(), id: "o-a".into(), ..Default::default() },
@@ -4019,6 +4089,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn navigation_rows_span_the_list_up_to_its_edge_or_card_border() {
+        for w in [MIN_LIST_W, NAV_W, 420] {
+            let nav = nav(&[four_types()], &Page::Activity, w, 600, &fit);
+            for entry in &nav.items {
+                assert_eq!((entry.at[0], entry.at[2]), (0, w), "sidebar: {}", entry.text);
+            }
+            let files = diff_files(&diff_of("old", "new"), w, &fit);
+            assert_eq!((files.items[0].at[0], files.items[0].at[2]), (1, w - 2), "leave only the card border");
+        }
+    }
+
+    #[test]
     fn the_diff_cards_headers_and_contents_move_together_without_losing_the_selected_file_or_open_lines() {
         let old: String = (1..=30).map(|n| format!("line {n}\n")).collect();
         let mut v = diff_of(&old, &old.replace("line 15\n", "line fifteen\n"));
@@ -4092,7 +4174,7 @@ pub(super) mod tests {
 
     fn deco_at(d: &Deco) -> Rect {
         match d {
-            Deco::Fill { at, .. } | Deco::BandPrint { at } | Deco::Logo { at, .. } | Deco::Glyph { at, .. } | Deco::Text { at, .. } => *at,
+            Deco::Fill { at, .. } | Deco::BandPrint { at, .. } | Deco::Logo { at, .. } | Deco::Glyph { at, .. } | Deco::Text { at, .. } => *at,
         }
     }
 
@@ -4312,7 +4394,8 @@ pub(super) mod tests {
         };
 
         let off = render(&draft);
-        assert_eq!(item(&off, id::EVERY).text, "Check every\nDefault (1 day)");
+        assert_eq!(item(&off, id::EVERY).text, "Sync every\nDefault (1 day)");
+        assert!(!off.items.iter().any(|i| i.id == id::CHECK_NOW));
         assert_eq!(item(&off, id::ENABLED).text, "Keep in sync: Off");
         assert!(matches!(item(&off, id::ENABLED).look, Look::Toggle { on: false }));
 
@@ -4347,6 +4430,7 @@ pub(super) mod tests {
         assert!(matches!(item(&surface, id::SECTION_WHAT).look, Look::Section { open: true, .. }));
         assert!(item(&surface, id::SECTION_WHAT).text.contains("Skills on; Agents on; Instructions on; Plugins on"));
         assert_eq!(item(&surface, id::SECTION_KIND).text, "Skills (1), collapsed.");
+        assert_eq!(item(&surface, id::SECTION_KIND).at[3], 56);
         assert_eq!(item(&surface, id::SECTION_KIND + 1).text, "Agents (1), collapsed.");
         assert_eq!(item(&surface, id::SECTION_KIND + 2).text, "Instructions (1), collapsed.");
         assert_eq!(item(&surface, id::SECTION_KIND + 3).text, "Plugins (0), collapsed.");
@@ -4466,12 +4550,18 @@ pub(super) mod tests {
         assert!(s.height >= item(&s, ask_id::OK).at[1] + 32);
         fits_in(&s, ASK_W);
 
-        let typed = Question { field: Some(("Repository".to_string(), Hint::Err("Not a repository".to_string()))), choices: Vec::new(), ..q };
+        let typed = Question {
+            field: Some(("Repository".to_string(), Hint::Err("Not a repository".to_string()))),
+            combo: Some(("Sync every".into(), vec!["6 hours".into()], "6 hours".into())),
+            choices: Vec::new(),
+            ..q
+        };
         let (s, edit) = ask(&typed, &fit);
         let [ex, ey, ew, eh] = edit.expect("a text box");
         assert!(ex >= 0 && ex + ew <= ASK_W);
         assert!(item(&s, ask_id::LABEL).at[1] + LINE_H <= ey && ey + eh <= item(&s, ask_id::HINT).at[1]);
         assert_eq!(item(&s, ask_id::HINT).text, "Not a repository");
+        assert_eq!(item(&s, ask_id::COMBO).text, "Sync every\n6 hours");
         assert_eq!(item(&s, ask_id::HINT).look, Look::Text { font: Font::Caption, ink: Role::Err, flags: WRAP });
 
         let offer = Question { ok: "Turn on".to_string(), cancel: "Not now".to_string(), ..typed };

@@ -93,8 +93,8 @@ impl Engine {
         if !found.same_scope(&recorded) {
             return Err(RemoteError::new(FailureKind::Protocol, "the listing cannot confirm this source (it moved); nothing was changed"));
         }
-        // Only a new source needs a scan for placement. A bound source still checks the
-        // alternate destination for EACH name before touching that file.
+        // Only a new source needs a scan for placement. Bound Instructions also check the
+        // alternate destination per file. Agents use only the root.
         let names = if bound.is_none() { found.names() } else { Vec::new() };
         let binding = source_preview::locate_files(repo, &dest, &names, bound.as_ref(), cancel).map_err(local)?;
         let pin = match &root.pin {

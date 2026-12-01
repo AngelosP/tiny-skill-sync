@@ -61,18 +61,22 @@ pub enum Role {
     BandText,
     BandCaption,
     BandEdge,
-    /// The type icons on their discs of sky, riding the middle hill.
+    /// Translucent ink for the type glyphs printed directly over the landscape.
     BandMark,
     /// The check-dot for "in sync": its disc, the check on it and its thin edge.
     DotOk,
     DotOkInk,
     DotOkEdge,
-    /// The band's main button (Sync now, Overwrite, Restore).
+    /// The neutral choice on the diff band (Overwrite, Restore).
     BandButton,
     BandButtonEdge,
     BandButtonText,
     BandButtonHover,
     BandButtonDown,
+    /// Sync now at rest uses Accent; these are its opaque hover and pressed shades.
+    SyncHover,
+    SyncDown,
+    Splitter,
     None,
 }
 
@@ -85,8 +89,8 @@ const LIGHT: [u32; COUNT] = [
     0, 0, 0xFFFFFFFF, 0xFFFDFDFD, 0x14000000, 0x2E000000, 0x09000000, 0x0E000000,
     0xFF0F7B0F, 0xFFDFF6DD, 0xFF905500, 0xFFFFF4CE, 0xFFBD291B, 0xFFFDE7E9, 0xFF6B6B6B, 0x0F000000,
     0xFFE7F3E7, 0xFFD3EAD3, 0xFFFCEBEA, 0xFFF6D5D2, 0xFFF2F5F9, 0xFFF3F3F3, 0xFFB07300, 0xFFFFFFFF,
-    0xFFFFFFFF, 0xFF202020, 0xFF505050, 0xFFC0C0C0, 0xFF404040,
-    0xFF389457, 0xFFFFFFFF, 0xFF206F3A, 0xFF252525, 0xFFFFFFFF, 0xFFFFFFFF, 0xFF383838, 0xFF484848,
+    0xFFFFFFFF, 0xFF202020, 0xFF505050, 0xFFC0C0C0, 0x2A000000,
+    0xFF389457, 0xFFFFFFFF, 0xFF206F3A, 0xFF252525, 0xFFFFFFFF, 0xFFFFFFFF, 0xFF383838, 0xFF484848, 0, 0, 0xFF858585,
 ];
 
 #[rustfmt::skip]
@@ -95,8 +99,8 @@ const DARK: [u32; COUNT] = [
     0, 0, 0xFF000000, 0xFF353535, 0x12FFFFFF, 0x1AFFFFFF, 0x0DFFFFFF, 0x14FFFFFF,
     0xFF6CCB5F, 0xFF393D1B, 0xFFFCE100, 0xFF433519, 0xFFFF99A4, 0xFF442726, 0xFFA8A8A8, 0x14FFFFFF,
     0xFF213226, 0xFF2A4231, 0xFF3B2528, 0xFF4F2E33, 0xFF2A2F36, 0xFF202020, 0xFFFCE100, 0xFF000000,
-    0xFF000000, 0xFFF8F8F8, 0xFFD0D0D0, 0xFF505050, 0xFFE0E0E0,
-    0xFF5FB574, 0xFF000000, 0xFF5FB574, 0xFFF2F2F2, 0xFF101010, 0xFF101010, 0xFFE0E0E0, 0xFFCCCCCC,
+    0xFF000000, 0xFFF8F8F8, 0xFFD0D0D0, 0xFF505050, 0x35FFFFFF,
+    0xFF5FB574, 0xFF000000, 0xFF5FB574, 0xFFF2F2F2, 0xFF101010, 0xFF101010, 0xFFE0E0E0, 0xFFCCCCCC, 0, 0, 0xFF797979,
 ];
 
 // The system colour indexes high contrast uses.
@@ -117,7 +121,7 @@ const CONTRAST: [u8; COUNT] = [
     WINDOW_TEXT, WINDOW, WINDOW_TEXT, WINDOW, WINDOW_TEXT, WINDOW, WINDOW_TEXT, CLEAR,
     WINDOW, WINDOW, WINDOW, WINDOW, WINDOW, WINDOW, WINDOW_TEXT, WINDOW,
     WINDOW, WINDOW_TEXT, WINDOW_TEXT, WINDOW_TEXT, CLEAR,
-    WINDOW_TEXT, WINDOW, WINDOW_TEXT, HIGHLIGHT, HIGHLIGHT_TEXT, HIGHLIGHT_TEXT, HIGHLIGHT, HIGHLIGHT,
+    WINDOW_TEXT, WINDOW, WINDOW_TEXT, HIGHLIGHT, HIGHLIGHT_TEXT, HIGHLIGHT_TEXT, HIGHLIGHT, HIGHLIGHT, HIGHLIGHT, HIGHLIGHT, WINDOW_TEXT,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -394,6 +398,11 @@ fn palette(Look { mode, ramp }: Look) -> Palette {
     let mut roles = *table;
     roles[Role::Accent as usize] = 0xFF00_0000 | accent;
     roles[Role::AccentText as usize] = 0xFF00_0000 | accent_text;
+    // Normally deepen a light-mode accent or brighten a dark-mode accent. For an almost black or white custom
+    // accent there is no room in that direction; a slight move the other way still leaves the lettering readable.
+    let target = if ratio(accent, end) < 1.5 { on } else { end };
+    roles[Role::SyncHover as usize] = 0xFF00_0000 | mix(accent, target, 0.12);
+    roles[Role::SyncDown as usize] = 0xFF00_0000 | mix(accent, target, 0.23);
     Palette { roles, hills: hill_colors(light, ramp) }
 }
 
@@ -496,7 +505,7 @@ mod tests {
     /// The band with the type icons on it.
     fn marked_band(w: i32) -> Vec<control::Deco> {
         let mut decos = page::band(w).to_vec();
-        decos.extend(page::stations(w, &[]));
+        decos.extend(page::monogram(w, 0, &[]));
         decos
     }
 
@@ -547,6 +556,63 @@ mod tests {
             paint::fill([0, 0, 32, 32], 4, *role, Role::None);
         }
         paint::pixels()[0]
+    }
+
+    #[test]
+    fn resting_splitter_has_a_continuous_thin_line_with_three_to_one_contrast() {
+        each_look(|_| {
+            let at = [0, 0, 12, 16];
+            for bg in [Role::Layer, Role::Bg] {
+                assert!(paint::begin(96, 12, 16, 0, 0));
+                paint::fill(at, 0, bg, Role::None);
+                control::draw_splitter(at, false, false);
+                for row in paint::pixels().chunks_exact(12) {
+                    assert!(contrast_of(row[5], row[0]) >= 3.0);
+                    assert_eq!(row.iter().filter(|&&p| p != row[0]).count(), 1);
+                }
+            }
+        });
+        let saved = set(Some(Look { mode: Mode::Contrast, ramp: BLUE }));
+        for (active, width, ink) in [(false, 1, Role::Text), (true, 3, Role::Accent)] {
+            let at = [0, 0, 12, 1];
+            assert!(paint::begin(96, 12, 1, 0, 0));
+            paint::fill(at, 0, Role::Bg, Role::None);
+            control::draw_splitter(at, active, false);
+            for (x, pixel) in paint::pixels().into_iter().enumerate() {
+                let left = (12 - width) / 2;
+                let role = if (left..left + width).contains(&x) { ink } else { Role::Bg };
+                assert_eq!(pixel, color(role) & WHITE, "high contrast uses system colours without a glow");
+            }
+        }
+        set(saved);
+        paint::release();
+    }
+
+    #[test]
+    fn sync_now_follows_the_windows_accent_and_keeps_legible_interaction_states() {
+        let hero = page::hero_of(&[], None, "", false, 0);
+        let head = page::hero(&hero, crate::board::Health::Ok, true, 980, &|_, _, _| (40, 16));
+        let sync = head.items.iter().find(|i| i.text == page::SYNC_NOW).unwrap();
+        let control::Look::Button { kind, .. } = sync.look else { panic!("no Sync now button") };
+        each_look(|look| {
+            let mut fills = Vec::new();
+            for tint in [Role::None, Role::Hover, Role::Sel] {
+                let (fill, edge, ink) = kind.colors(true, tint);
+                if tint == Role::None {
+                    assert_eq!(color(fill), color(Role::Accent), "{look:?}: Sync now uses the Windows accent");
+                }
+                assert_eq!(color(ink), color(Role::OnAccent));
+                assert!(contrast_of(color(ink), color(fill)) >= 4.5 && contrast_of(color(edge), color(fill)) >= 3.0);
+                assert!(!fills.contains(&color(fill)), "{look:?}: {tint:?} changes the face");
+                fills.push(color(fill));
+            }
+        });
+        let saved = set(Some(Look { mode: Mode::Contrast, ramp: BLUE }));
+        for tint in [Role::None, Role::Hover, Role::Sel] {
+            let (fill, edge, ink) = kind.colors(true, tint);
+            assert_eq!([color(fill), color(edge), color(ink)], [color(Role::Accent), color(Role::OnAccent), color(Role::OnAccent)]);
+        }
+        set(saved);
     }
 
     #[test]
@@ -794,7 +860,7 @@ mod tests {
             let hills = hills().expect("a picture outside high contrast");
             let sky = if look.mode == Mode::Dark { BLACK } else { WHITE };
             prints.push((look.mode == Mode::Dark, hills));
-            assert_eq!(rgb(Role::Band), sky, "{look:?}: the icons' discs are sky");
+            assert_eq!(rgb(Role::Band), sky);
             let w = 860;
             let pixels = render_band(w, 96, band_at(w));
             assert!(pixels[..w as usize].iter().all(|p| *p == sky), "{look:?}: sky at the top");
@@ -819,7 +885,7 @@ mod tests {
             for page in [Role::Bg, Role::Layer] {
                 assert!(distance(rgb(Role::BandEdge), rgb(page)) >= 30, "{look:?}: the rule stands apart from {page:?}");
             }
-            for ink in [Role::BandText, Role::BandCaption, Role::BandMark] {
+            for ink in [Role::BandText, Role::BandCaption] {
                 let c = rgb(ink);
                 assert_eq!(c & 0xFFFF, (c >> 8) & 0xFFFF, "{look:?}: neutral ink");
                 assert!(contrast_of(c, sky) >= 4.5);
@@ -886,30 +952,101 @@ mod tests {
     }
 
     #[test]
-    fn the_type_icons_ride_the_middle_hill_on_discs_of_sky_and_are_left_out_in_high_contrast() {
-        let w = 860;
-        let at = [0, 0, w, page::HERO_H];
-        let discs: Vec<paint::Rect> =
-            page::stations(w, &[]).iter().filter_map(|d| if let control::Deco::Fill { at, .. } = d { Some(*at) } else { None }).collect();
-        assert_eq!(discs.len(), 4);
+    fn sky_pattern_paints_whole_faint_marks_only_on_unbroken_sky_and_disappears_in_high_contrast() {
+        let w = 863;
         let saved = set(Some(Look { mode: Mode::Contrast, ramp: BLUE }));
+        let at = [0, 0, w, page::HERO_H];
         assert!(render_band(w, 96, at) == render(&marked_band(w), 96, at), "high contrast shows the plain band, without the icons");
-        set(saved);
-        each_look(|look| {
-            let (plain, marked) = (render_band(w, 96, at), render(&marked_band(w), 96, at));
-            let rgb = |role| color(role) & 0xFFFFFF;
-            let (sky, ink) = (rgb(Role::Band), rgb(Role::BandMark));
-            assert!(contrast_of(ink, sky) >= 7.0, "{look:?}: the icons read on their discs");
-            for &[x, y, dw, dh] in &discs {
-                let (cx, cy) = (x + dw / 2, y + dh / 2);
-                let beside = (cy * w + cx - 8) as usize;
-                assert!(plain[beside] != sky && marked[beside] == sky, "{look:?}: the disc at {cx},{cy} shows sky where a hill was");
-                let marked = &marked;
-                let inside = (y..y + dh).flat_map(|py| (x..x + dw).map(move |px| marked[(py * w + px) as usize]));
-                // ClearType draws thin strokes with coloured fringes, so count the pixels nearer the ink than the sky.
-                assert!(inside.filter(|p| distance(*p, ink) < distance(*p, sky)).count() >= 6, "{look:?}: the disc at {cx},{cy} holds an icon in its ink");
+        for look in [Look { mode: Mode::Light, ramp: RAMPS[5] }, Look { mode: Mode::Dark, ramp: RAMPS[1] }] {
+            set(Some(look));
+            let sky = color(Role::Band) & WHITE;
+            for dpi in [96, 120, 144, 168] {
+                let px = |dip| scale(dip, dpi);
+                let at = [0, 0, px(w), px(page::HERO_H)];
+                let (plain, marked) = (render_band(w, dpi, at), render(&marked_band(w), dpi, at));
+                for mark in page::monogram(w, 0, &[]) {
+                    let control::Deco::BandPrint { at: [x, y, mw, mh], .. } = mark else { panic!("no backing shapes") };
+                    let mut strokes = 0;
+                    for py in px(y) - 1..=px(y + mh) {
+                        for xx in px(x) - 1..=px(x + mw) {
+                            let i = (py * at[2] + xx) as usize;
+                            assert_eq!(plain[i], sky, "{look:?}, {dpi} DPI: {mark:?} touches a hill at pixel ({xx},{py})");
+                            if plain[i] != marked[i] {
+                                assert!(distance(plain[i], marked[i]) < 180, "{look:?}: an opaque stroke");
+                                strokes += 1;
+                            }
+                        }
+                    }
+                    assert!(strokes >= 6 && strokes < px(mw) * px(mh) / 2, "{look:?}: {mark:?} must have visible strokes, not a solid backing ({strokes})");
+                }
             }
-        });
+        }
+        set(saved);
+        paint::release();
+    }
+
+    #[test]
+    fn sky_pattern_leaves_the_area_above_and_below_the_actual_lettering_untouched() {
+        let saved = set(Some(Look { mode: Mode::Light, ramp: BLUE }));
+        let diff = page::tests::diff_of("before", "after");
+        let preview = page::DiffView { preview: true, skill: "Long skill name ".repeat(10), ..diff.clone() };
+        let main = page::hero_of(&[], None, "", false, 0);
+        for (w, dpi) in [(641, 120), (979, 144)] {
+            let fit = |s: &str, font, width| paint::measure(s, font, width, dpi);
+            let l = page::diff_layout(w, 500, page::NAV_W);
+            let band = page::band(w);
+            let (width, height) = (scale(w, dpi), scale(page::HERO_H, dpi));
+            let at = [0, 0, width, height];
+            for head in [page::hero(&main, crate::board::Health::Ok, true, w, &fit), page::diff_head(&diff, &l, &fit), page::diff_head(&preview, &l, &fit)] {
+                render(&band[..1], dpi, at);
+                for i in &head.items {
+                    if let control::Look::Text { font, ink, flags } = i.look {
+                        paint::text(i.at, &i.text, font, ink, flags);
+                    }
+                }
+                let last_ink = paint::pixels().chunks_exact(width as usize).filter_map(|row| row.iter().rposition(|p| *p != WHITE)).max().unwrap();
+                let plain = render(&band, dpi, at);
+                let marks: Vec<_> = head.decos.into_iter().filter(|d| matches!(d, control::Deco::BandPrint { .. })).collect();
+                control::draw(&marks);
+                let drawn = paint::pixels();
+                let quiet = (last_ink + scale(12, dpi) as usize).min(width as usize);
+                for (before, after) in plain.chunks_exact(width as usize).zip(drawn.chunks_exact(width as usize)) {
+                    assert!(before[..quiet] == after[..quiet], "at {dpi} DPI the pattern encroached on the words ending at pixel {last_ink}");
+                }
+            }
+        }
+        set(saved);
+        paint::release();
+    }
+
+    #[test]
+    fn all_four_types_print_distinct_complete_silhouettes_in_both_orientations() {
+        let saved = set(Some(Look { mode: Mode::Light, ramp: BLUE }));
+        for dpi in [96, 120, 144, 192] {
+            let full = [0, 0, 32, 32];
+            let mut prints = Vec::new();
+            let mut seen = Vec::new();
+            for mark in page::monogram(1400, 0, &[]) {
+                let control::Deco::BandPrint { at: [_, _, w, h], art } = mark else { unreachable!() };
+                if seen.contains(&art) {
+                    continue;
+                }
+                seen.push(art);
+                let stamp = |at| {
+                    let paper = control::Deco::Fill { at: full, radius: 0, fill: Role::Band, border: Role::None };
+                    render(&[paper, control::Deco::BandPrint { at, art }], dpi, [0, 0, scale(32, dpi), scale(32, dpi)])
+                };
+                let count = |print: &[u32]| print.iter().filter(|p| **p != WHITE).count();
+                let mask = stamp(full);
+                assert!(count(&mask) >= 12);
+                assert!(!prints.contains(&mask), "missing or unrotated {art:?} at {dpi} DPI");
+                assert_eq!(count(&stamp([9, 9, w, h])), count(&mask), "{art:?} cropped at {dpi} DPI");
+                prints.push(mask);
+            }
+            assert_eq!(seen.len(), 8, "all four type glyphs, tilted both ways");
+        }
+        set(saved);
+        paint::release();
     }
 
     #[test]
