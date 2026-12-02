@@ -27,7 +27,7 @@ pub type Rect = [i32; 4];
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BandArt {
     Hills,
-    Mark { ch: char, clockwise: bool },
+    Mark { ch: char, clockwise: bool, size: u8 },
 }
 
 #[derive(Default)]
@@ -380,6 +380,11 @@ fn distance(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
 /// A box with rounded corners: `fill` covers all of it, `border` (one device pixel per 96 DPI) is drawn on top along
 /// its edge. Colours are 0xAARRGGBB; an alpha of 0 draws nothing.
 pub fn fill_argb(at: Rect, radius: i32, fill: u32, border: u32) {
+    fill_argb_corners(at, (radius, radius), fill, border);
+}
+
+/// Like [`fill_argb`], with a radius of its own for the two corners at the top and the two at the bottom.
+pub fn fill_argb_corners(at: Rect, (top, bottom): (i32, i32), fill: u32, border: u32) {
     CANVAS.with(|cell| {
         let cell = cell.borrow();
         let Some(c) = cell.as_ref() else { return };
@@ -390,17 +395,20 @@ pub fn fill_argb(at: Rect, radius: i32, fill: u32, border: u32) {
         }
         unsafe { GdiFlush() };
         let bw = (c.dpi / 96).max(1) as f32;
-        let rad = (radius as f32 * c.dpi as f32 / 96.0).min((r - l) as f32 / 2.0).min((b - t) as f32 / 2.0).max(0.0);
+        let half = ((r - l) as f32 / 2.0).min((b - t) as f32 / 2.0);
+        let round = |radius: i32| (radius as f32 * c.dpi as f32 / 96.0).min(half).max(0.0);
+        let (top, bottom) = (round(top), round(bottom));
         let (fa, ba) = (((fill >> 24) + 1) * (fill >> 24 != 0) as u32, ((border >> 24) + 1) * (border >> 24 != 0) as u32);
         let (hx, hy) = ((r - l) as f32 / 2.0, (b - t) as f32 / 2.0);
         let (cx, cy) = (l as f32 + hx, t as f32 + hy);
         // Pixels closer to an edge than this need the distance; the rest are plain fill.
-        let edge = (rad.max(bw) + 1.0).ceil() as i32;
+        let edge = (top.max(bottom).max(bw) + 1.0).ceil() as i32;
         let stride = c.cap.0 as usize;
         for y in y0..y1 {
             let row = unsafe { std::slice::from_raw_parts_mut(c.bits.add(y as usize * stride), stride) };
             let band = y < t + edge || y >= b - edge;
             let py = y as f32 + 0.5 - cy;
+            let rad = if py < 0.0 { top } else { bottom };
             let mut shade = |x: i32| {
                 let d = distance(x as f32 + 0.5 - cx, py, hx, hy, rad);
                 let outer = (0.5 - d).clamp(0.0, 1.0);
@@ -440,6 +448,11 @@ pub fn fill(at: Rect, radius: i32, fill: Role, border: Role) {
     fill_argb(at, radius, color(fill), color(border));
 }
 
+/// [`fill`] with a radius of its own for the corners at the top and at the bottom.
+pub fn fill_corners(at: Rect, round: (i32, i32), fill: Role, border: Role) {
+    fill_argb_corners(at, round, color(fill), color(border));
+}
+
 fn smooth(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -471,19 +484,19 @@ fn hill_profile(k: usize, v: f32, wave: impl FnOnce(f32) -> f32) -> f32 {
 }
 
 /// Render a type glyph once per angle and DPI. GDI supplies antialiased coverage (0..64), with no backing rectangle.
-fn mark_mask(dpi: u32, ch: char, clockwise: bool) -> Mask {
+fn mark_mask(dpi: u32, ch: char, clockwise: bool, size: u8) -> Mask {
     let fixed = |n: i32| FIXED { value: (n >> 16) as i16, fract: n as u16 };
     // Rotation by +/-25 degrees in GDI's signed 16.16 format.
     let (cos, sin) = (fixed(59396), if clockwise { 27697 } else { -27697 });
     let matrix = MAT2 { eM11: cos, eM12: fixed(sin), eM21: fixed(-sin), eM22: cos };
     let dc = measure_dc();
-    let f = font(Font::Icon(12), dpi);
+    let f = font(Font::Icon(size), dpi);
     unsafe {
         let old = SelectObject(dc, f);
         let mut m: GLYPHMETRICS = zeroed();
         let len = GetGlyphOutlineW(dc, ch as u32, GGO_GRAY8_BITMAP, &mut m, 0, null_mut(), &matrix);
         let mut mask = Mask::default();
-        if len != u32::MAX && len != 0 && Mask::layout(m.gmBlackBoxX, m.gmBlackBoxY).is_some_and(|(_, _, _, size)| size == len as usize) {
+        if len != u32::MAX && len != 0 && Mask::layout(m.gmBlackBoxX, m.gmBlackBoxY).is_some_and(|(_, _, _, bytes)| bytes == len as usize) {
             let mut dots = vec![0; len as usize];
             if GetGlyphOutlineW(dc, ch as u32, GGO_GRAY8_BITMAP, &mut m, len, dots.as_mut_ptr().cast(), &matrix) == len {
                 mask = Mask::from_gdi(m.gmBlackBoxX, m.gmBlackBoxY, dots);
@@ -494,7 +507,7 @@ fn mark_mask(dpi: u32, ch: char, clockwise: bool) -> Mask {
     }
 }
 
-fn band_mark(at: Rect, ch: char, clockwise: bool) {
+fn band_mark(at: Rect, ch: char, clockwise: bool, size: u8) {
     let ink = color(Role::BandMark);
     if ink >> 24 == 0 {
         return;
@@ -504,10 +517,10 @@ fn band_mark(at: Rect, ch: char, clockwise: bool) {
         let Some(c) = cell.as_ref() else { return };
         let (l, t, r, b) = edges(c, at);
         MARKS.with(|marks| {
-            let art = BandArt::Mark { ch, clockwise };
+            let art = BandArt::Mark { ch, clockwise, size };
             let mut marks = marks.borrow_mut();
             let index = marks.iter().position(|(a, d, _)| *a == art && *d == c.dpi).unwrap_or_else(|| {
-                marks.push((art, c.dpi, mark_mask(c.dpi, ch, clockwise)));
+                marks.push((art, c.dpi, mark_mask(c.dpi, ch, clockwise, size)));
                 marks.len() - 1
             });
             let m = &marks[index].2;
@@ -527,8 +540,8 @@ fn band_mark(at: Rect, ch: char, clockwise: bool) {
 
 /// Measured from the artwork, not the repaint rectangle, so a child sees the same hills and glyphs. No picture in high contrast.
 pub fn band_print(at: Rect, art: BandArt) {
-    if let BandArt::Mark { ch, clockwise } = art {
-        band_mark(at, ch, clockwise);
+    if let BandArt::Mark { ch, clockwise, size } = art {
+        band_mark(at, ch, clockwise, size);
         return;
     }
     let Some(hills) = theme::hills() else { return };
@@ -757,6 +770,28 @@ mod tests {
         assert_eq!(blend(0x000000, 0xFFFFFF, 256), 0xFFFFFF);
         assert_eq!(blend(0x204060, 0xFFFFFF, 0), 0x204060);
         assert_eq!(blend(0x000000, 0xFF8000, 128), 0x7F4000);
+    }
+
+    #[test]
+    fn the_top_and_the_bottom_of_a_box_are_rounded_by_the_radius_each_was_given_at_every_scale() {
+        const BG: u32 = 0x102030;
+        const INK: u32 = 0xE0E0E0;
+        for dpi in [96, 120, 144, 192] {
+            let (w, h) = (scale(60, dpi), scale(44, dpi));
+            // The four corner pixels: top left, top right, bottom left, bottom right.
+            let corners = |round: (i32, i32)| {
+                assert!(begin(dpi, w, h, 0, 0));
+                fill_argb([0, 0, 60, 44], 0, 0xFF00_0000 | BG, 0);
+                fill_argb_corners([0, 0, 60, 44], round, 0xFF00_0000 | INK, 0);
+                let px = pixels();
+                [px[0], px[(w - 1) as usize], px[((h - 1) * w) as usize], px[(h * w - 1) as usize]]
+            };
+            assert_eq!(corners((6, 0)), [BG, BG, INK, INK], "{dpi} DPI: round at the top only");
+            assert_eq!(corners((0, 6)), [INK, INK, BG, BG], "{dpi} DPI: round at the bottom only");
+            assert_eq!(corners((6, 6)), [BG; 4], "{dpi} DPI: round at both");
+            assert_eq!(corners((0, 0)), [INK; 4], "{dpi} DPI: round at neither");
+        }
+        release();
     }
 
     #[test]

@@ -251,14 +251,32 @@ pub enum Deco {
     Text { at: Rect, text: String, font: Font, ink: Role, flags: u32 },
 }
 
+/// The area that lights up while the pointer is anywhere over a row or a section header, whichever control is under it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RowBand {
+    pub at: Rect,
+    /// The radius of the corners at the top and at the bottom: those of the card the area is in, and 0 where it
+    /// meets the next row.
+    pub round: (i32, i32),
+}
+
+impl RowBand {
+    /// The corners of the area that a part of it, `at`, reaches: the ones at the edges that the two share.
+    fn corners_of(self, [_, y, _, h]: Rect) -> (i32, i32) {
+        let [_, top, _, height] = self.at;
+        (if top == y { self.round.0 } else { 0 }, if top + height == y + h { self.round.1 } else { 0 })
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Surface {
     /// Saved source that owns the page's actions; its button HWND can outlive that source.
     pub source_id: Option<String>,
     pub items: Vec<Item>,
     pub decos: Vec<Deco>,
-    /// Full item rows in page order, including any details and buttons below the heading.
-    pub row_bands: Vec<Rect>,
+    /// Full item rows and section headers in page order, including any details and buttons below a row's heading.
+    /// Sorted from the top and never overlapping.
+    pub row_bands: Vec<RowBand>,
     /// The height of everything, in DIPs; more than the panel shows makes it scroll.
     pub height: i32,
 }
@@ -280,7 +298,7 @@ struct Ctl {
 struct Panel {
     surface: Surface,
     /// The window last under the pointer and the row painted behind it.
-    hot_band: Option<(HWND, Rect)>,
+    hot_band: Option<(HWND, RowBand)>,
     /// One per item of the surface; null for an item not made yet (see [`NEAR`]).
     children: Vec<HWND>,
     bg: Role,
@@ -601,7 +619,9 @@ fn section_parts([x, y, w, h]: Rect, title_w: i32, warn: bool, n_marks: usize) -
     const MARK: i32 = 22;
     const WARN: i32 = 16;
     const LEFT: i32 = 52;
-    let marks_left = x + w - MARK * n_marks as i32;
+    // A mark's ink is 4 inside its cell; the extra 12 puts it where a switch or a list ends, 16 inside the card.
+    const EDGE: i32 = 12;
+    let marks_left = x + w - if n_marks > 0 { EDGE } else { 0 } - MARK * n_marks as i32;
     let room = marks_left - 8 - (x + LEFT);
     let warn = warn && room >= 6 + WARN;
     let tw = if warn { (title_w + 2).min(room - 6 - WARN) } else { room.max(0) };
@@ -667,7 +687,7 @@ fn focus_ink(look: &Look, enabled: bool) -> Role {
 /// an accent bar at its edge. The sources and the rows under them share it.
 fn draw_entry_back(at @ [x, y, _, h]: Rect, selected: bool, tint: Role) {
     if tint != Role::None {
-        draw_row_tint(at, tint);
+        draw_row_tint(at, (0, 0), tint);
     } else if selected {
         paint::fill(at, 0, Role::Sel, Role::None);
     }
@@ -677,8 +697,8 @@ fn draw_entry_back(at @ [x, y, _, h]: Rect, selected: bool, tint: Role) {
     }
 }
 
-fn draw_row_tint(at: Rect, tint: Role) {
-    paint::fill(at, 0, tint, if theme::contrast() { Role::Text } else { Role::None });
+fn draw_row_tint(at: Rect, round: (i32, i32), tint: Role) {
+    paint::fill_corners(at, round, tint, if theme::contrast() { Role::Text } else { Role::None });
 }
 
 /// The status mark at the left of a list entry, centred on its height.
@@ -799,8 +819,10 @@ fn draw_ctl(hwnd: HWND) {
         Look::Source { mark, selected, parts } => draw_source(c.at, mark, *selected, tint, parts),
         Look::Nav { mark, ink, selected } => draw_nav(c.at, mark, *ink, *selected, tint, &text),
         Look::Section { title, icon, open, marks, warn } => {
-            if tint != Role::None {
-                paint::fill(c.at, 4, tint, Role::None);
+            // The panel lights the whole header under the pointer; only a press is drawn here.
+            if tint == Role::Sel {
+                let [sx, sy, sw, sh] = if *open { c.at } else { [x + 1, y + 1, w - 2, h - 2] };
+                paint::fill([sx, sy, sw, sh], if *open { 4 } else { 5 }, tint, Role::None);
             }
             // Only a warning needs to know where the title ends.
             let title_w = if *warn { paint::measure(title, Font::Strong, 0, dpi).0 } else { 0 };
@@ -818,7 +840,9 @@ fn draw_ctl(hwnd: HWND) {
         Look::Row { tone, glyph, disclosure, commands } => {
             let RowText { name: text, tag, .. } = RowText::parse(&text);
             if tint == Role::Sel {
-                draw_row_tint(c.at, tint);
+                // A pressed row is as round as a lit one.
+                let lit = panel_of(unsafe { GetParent(hwnd) }).and_then(|p| Some(p.try_borrow().ok()?.hot_band?.1));
+                draw_row_tint(c.at, lit.map_or((0, 0), |band| band.corners_of(c.at)), tint);
             }
             let mark = match disclosure {
                 Some(true) => glyph::CHEVRON_DOWN,
@@ -839,7 +863,7 @@ fn draw_ctl(hwnd: HWND) {
             let over_details = || {
                 panel_of(unsafe { GetParent(hwnd) })
                     .and_then(|p| p.try_borrow().ok()?.hot_band)
-                    .is_some_and(|(_, [_, top, _, height])| (top..top + height).contains(&(y + h / 2)))
+                    .is_some_and(|(_, band)| (band.at[1]..band.at[1] + band.at[3]).contains(&(y + h / 2)))
             };
             if c.hover || focus || over_details() {
                 for &(target, zone) in &parts.icons {
@@ -1522,8 +1546,8 @@ fn draw_panel(hwnd: HWND) {
     }
     paint::set_origin(bx, by + p.scroll);
     draw(&p.surface.decos);
-    if let Some((_, at)) = p.hot_band {
-        draw_row_tint(at, Role::Hover);
+    if let Some((_, band)) = p.hot_band {
+        draw_row_tint(band.at, band.round, Role::Hover);
     }
     paint::set_origin(bx, by);
 }
@@ -1541,18 +1565,21 @@ fn row_pointer(panel: HWND, from: HWND, pos: Option<LPARAM>) {
         }
         let y = pt.y + p.scroll;
         let bands = &p.surface.row_bands;
-        let i = bands.partition_point(|r| scale(r[1] + r[3], p.dpi) <= y);
-        bands.get(i).copied().filter(|&[x, top, w, _]| y >= scale(top, p.dpi) && pt.x >= scale(x, p.dpi) && pt.x < scale(x + w, p.dpi))
+        let i = bands.partition_point(|b| scale(b.at[1] + b.at[3], p.dpi) <= y);
+        bands.get(i).copied().filter(|b| {
+            let [x, top, w, _] = b.at;
+            y >= scale(top, p.dpi) && pt.x >= scale(x, p.dpi) && pt.x < scale(x + w, p.dpi)
+        })
     });
     let old = p.hot_band;
-    p.hot_band = next.map(|at| (from, at));
+    p.hot_band = next.map(|band| (from, band));
     if from == panel && next.is_some() && old.is_none_or(|(owner, _)| owner != panel) {
         track_hover(panel);
     }
-    let old = old.map(|(_, at)| at);
+    let old = old.map(|(_, band)| band);
     if next != old {
-        for at in old.into_iter().chain(next) {
-            let (x, y, w, h) = pixels(at, p.scroll, p.dpi);
+        for band in old.into_iter().chain(next) {
+            let (x, y, w, h) = pixels(band.at, p.scroll, p.dpi);
             let rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
             unsafe { RedrawWindow(panel, &rect, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
         }
@@ -2028,9 +2055,9 @@ mod tests {
                     let p = section_parts(at, title_w, warn, n);
                     let (right, case) = (10 + w, format!("{w} wide, {n} marks, warning {warn}"));
                     assert_eq!((p.chevron[0], p.icon[0], p.title[0]), (14, 38, 62), "{case}");
-                    let marks_left = right - 22 * n as i32;
+                    let marks_left = right - if n > 0 { 12 } else { 0 } - 22 * n as i32;
                     let expected: Vec<Rect> = (0..n as i32).map(|i| [marks_left + 22 * i, 20, 22, 28]).collect();
-                    assert_eq!(p.marks, expected, "{case}: the marks are 22 wide at the right");
+                    assert_eq!(p.marks, expected, "{case}: the marks are 22 wide, 12 inside the right edge, where a switch or a list ends");
                     let title_end = p.title[0] + p.title[2];
                     assert!(p.title[2] >= 0 && (p.title[2] == 0 || title_end <= marks_left - 8), "{case}: the title {:?} runs into the marks", p.title);
                     let room = marks_left - 8 - 62;
@@ -2059,7 +2086,7 @@ mod tests {
         let wide = section_parts([0, 0, 600, 28], title_w, true, 4);
         assert_eq!((wide.title[2], wide.warn.map(|r| r[0])), (202, Some(260)));
         let narrow = section_parts([0, 0, 200, 28], title_w, true, 4);
-        assert_eq!((narrow.title[2], narrow.warn), (30, Some([88, 0, 16, 28])), "cut to 200 - 52 - 8 - 88 - 22");
+        assert_eq!((narrow.title[2], narrow.warn), (18, Some([76, 0, 16, 28])), "cut to 200 - 52 - 8 - 12 - 88 - 22");
     }
 
     thread_local! {
@@ -2127,6 +2154,15 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_lit_area_takes_only_the_corners_it_reaches() {
+        let band = RowBand { at: [10, 100, 300, 80], round: (5, 5) };
+        assert_eq!(band.corners_of([10, 100, 300, 80]), (5, 5), "all of it");
+        assert_eq!(band.corners_of([10, 100, 300, 44]), (5, 0), "the head of a row with details below it");
+        assert_eq!(band.corners_of([10, 136, 300, 44]), (0, 5), "the foot");
+        assert_eq!(band.corners_of([10, 120, 300, 40]), (0, 0), "the middle");
+    }
+
+    #[test]
     fn whole_row_hover_covers_the_edges_and_expanded_actions_but_not_the_next_row() {
         let (top, panel) = test_panel();
         set(panel, page::tests::hover_fixture());
@@ -2137,9 +2173,10 @@ mod tests {
         let dpi = dpi_of(panel);
         let bounds = |hwnd| pixels(ctl_of(hwnd).unwrap().borrow().at, scroll_offset(panel), dpi);
         let (x, _, w, h) = bounds(row);
-        let row_top = ctl_of(row).unwrap().borrow().at[1];
-        let top_edge = scale(row_top + 1, dpi) - scale(row_top, dpi);
         let (_, ny, _, _) = bounds(next);
+        // The line between two rows belongs to neither.
+        let next_top = ctl_of(next).unwrap().borrow().at[1];
+        let line = scale(next_top, dpi) - scale(next_top - 1, dpi);
         let pixel = |hwnd, px, py| {
             assert!(paint::begin(dpi, 1, 1, px, py));
             if hwnd == panel {
@@ -2149,7 +2186,16 @@ mod tests {
             }
             paint::pixels()[0]
         };
-        let sample = || [pixel(row, 0, h / 2), pixel(row, w - 1, h / 2), pixel(row, w / 2, top_edge), pixel(panel, x + w / 2, ny - 1), pixel(next, 0, h / 2)];
+        let sample = || {
+            [
+                pixel(row, 0, h / 2),
+                pixel(row, w - 1, h / 2),
+                pixel(row, w / 2, 0),
+                pixel(panel, x + w / 2, ny - line - 1),
+                pixel(next, 0, h / 2),
+                pixel(panel, x + w / 2, ny - 1),
+            ]
+        };
         let rest = sample();
         let move_to = |hwnd, px, py| unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, ((py << 16) | px) as LPARAM) };
         let leave = |hwnd| unsafe { SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0) };
@@ -2159,14 +2205,37 @@ mod tests {
             assert_ne!(over[i], rest[i], "unlit row edge or expanded area at sample {i}");
         }
         assert_eq!(over[4], rest[4], "neighbour stays at rest");
+        assert_eq!(over[5], rest[5], "the line between two rows stays a line");
         move_to(action, 2, 2);
         leave(row);
         assert_eq!(sample(), over, "the action belongs to the same highlighted row");
-        move_to(panel, x + w / 2, ny - 2);
+        move_to(panel, x + w / 2, ny - line - 2);
         leave(action);
         assert_eq!(sample(), over, "the bottom padding belongs to the row too");
         leave(panel);
         assert_eq!(sample(), rest);
+        // The lit area is as round as the card where it meets the card's corners: the top of the first row and the
+        // bottom of the last stay clear of them and are lit right up to them, as a lit row and as a pressed one.
+        let (_, _, nw, nh) = bounds(next);
+        let corners =
+            || [pixel(row, 0, 0), pixel(row, w - 1, 0), pixel(row, 4, 4), pixel(next, 0, nh - 1), pixel(next, nw - 1, nh - 1), pixel(next, 4, nh - 5)];
+        let rest = corners();
+        for (hwnd, from, at, name) in [(row, 0, h / 2, "first"), (next, 3, nh / 2, "last")] {
+            let lp = ((at << 16) | 1) as LPARAM;
+            for pressed in [false, true] {
+                move_to(hwnd, 1, at);
+                if pressed {
+                    unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp) };
+                }
+                let over = corners();
+                assert_eq!(over[from..from + 2], rest[from..from + 2], "the {name} row stays inside the card's corners (pressed: {pressed})");
+                assert_ne!(over[from + 2], rest[from + 2], "and is lit up to them (pressed: {pressed})");
+                if pressed {
+                    unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, lp) };
+                }
+                leave(hwnd);
+            }
+        }
         unsafe { DestroyWindow(top) };
         paint::release();
     }
@@ -2211,14 +2280,14 @@ mod tests {
     }
 
     #[test]
-    fn check_now_does_not_transfer_a_mouse_press_to_a_replacement_source() {
+    fn sync_now_does_not_transfer_a_mouse_press_to_a_replacement_source() {
         let (top, panel) = test_panel();
         for (replacement, expected) in [("A", 1), ("B", 0)] {
-            set(panel, page::tests::check_button_page("A"));
-            let check = child(panel, page::id::CHECK_NOW);
+            set(panel, page::tests::sync_button_page("A"));
+            let check = child(panel, page::id::SYNC_SOURCE);
             unsafe { SendMessageW(check, WM_LBUTTONDOWN, 1, 0) };
-            set(panel, page::tests::check_button_page(replacement));
-            assert_eq!(child(panel, page::id::CHECK_NOW), check);
+            set(panel, page::tests::sync_button_page(replacement));
+            assert_eq!(child(panel, page::id::SYNC_SOURCE), check);
             unsafe { SendMessageW(check, WM_LBUTTONUP, 0, 0) };
             assert_eq!(COMMANDS.with(|c| c.take()).len(), expected, "press on A, release on {replacement}");
         }

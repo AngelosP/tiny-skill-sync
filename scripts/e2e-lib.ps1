@@ -527,10 +527,10 @@ $UiPanel = @{ Hero = 101; Nav = 102; Page = 103; Head = 104; Files = 105; Code =
 $UiId = @{
     Sync = 200; HeroTitle = 201; HeroSub = 202
     NavAdd = 300; NavActivity = 301; NavSettings = 302; NavRepo = 1000
-    WelcomeAdd = 305; CheckNow = 306; More = 310; Every = 311; Enabled = 312; Retry = 313; OpenSettings = 314
+    WelcomeAdd = 305; SyncSource = 306; More = 310; Every = 311; Enabled = 312; Retry = 313; OpenSettings = 314
     ConfirmSource = 315; CancelSource = 316; RetrySource = 317; EditSource = 318; ApproveSource = 319
-    # Plus the index of the type (Skills, Agents, Instructions, Plugins).
-    SourceType = 326; GlobalType = 414
+    # Plus the index of the type (Skills, Agents, Instructions, Plugins). KindSwitch is the On/Off switch in a type's header.
+    SourceType = 326; GlobalType = 414; KindSwitch = 480
     RepoItems = 405; FolderRules = 406; FolderRulesText = 407
     GlobalRepoItems = 418; IgnoredEdit = 419; IgnoredText = 429; SourcesHeading = 430
     DefaultEvery = 320; OpenSkills = 321; OpenBackups = 322; Startup = 325; StartupText = 413

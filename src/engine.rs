@@ -163,7 +163,7 @@ fn failed(why: impl Into<String>) -> EngineError {
 }
 
 fn folder_changed() -> EngineError {
-    failed("the skills folder changed since the app last looked at it; check now (or run 'tss check') first, then try again")
+    failed("the skills folder changed since the app last looked at it; sync now (or run 'tss check') first, then try again")
 }
 
 #[derive(Clone, Debug)]

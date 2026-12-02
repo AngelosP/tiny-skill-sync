@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
-use super::control::{Deco, Item, Kind, Look, Mark, RowCmd, Surface, two_lines};
+use super::control::{Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, two_lines};
 use super::paint::{BandArt, Font, Rect, Tone, glyph};
 use super::sentence;
 use super::theme::Role;
@@ -36,9 +36,9 @@ const SPLITTER_W: i32 = 12;
 pub const HERO_H: i32 = 90;
 pub const SYNC_NOW: &str = "Sync now";
 pub const SYNC_TIP: &str = "Checks every enabled source now. Items you edited or deleted are never replaced without asking.";
+pub const SYNC_SOURCE_TIP: &str = "Checks only this source now. Items you edited or deleted are never replaced without asking.";
 pub const CUSTOM: &str = "Custom…";
 pub const SYNC_EVERY: &str = "Sync every";
-pub const CHECK_NOW: &str = "Check now";
 pub const PRESETS: &[&str] = &["30 minutes", "1 hour", "6 hours", "12 hours", "1 day", "1 week", "1 month"];
 const PAD_X: i32 = 24;
 const PAD_TOP: i32 = 18;
@@ -48,7 +48,8 @@ const ONE_LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
 const COMBO_W: i32 = 180;
 const TOGGLE_W: i32 = 92;
-const ROW_H: i32 = 42;
+/// A row of a list, the height between the lines that separate it from its neighbours: what it shows is centred in it.
+const ROW_H: i32 = 44;
 const LINE_H: i32 = 20;
 /// More lines of one file than this are not shown: the diff is for deciding, not for reading a whole file.
 const MAX_LINES: usize = 2_000;
@@ -65,7 +66,8 @@ pub mod id {
     pub const NAV_SETTINGS: i32 = 302;
     pub const SPLITTER: i32 = 304;
     pub const WELCOME_ADD: i32 = 305;
-    pub const CHECK_NOW: i32 = 306;
+    /// Sync now, for the source shown.
+    pub const SYNC_SOURCE: i32 = 306;
     pub const MORE: i32 = 310;
     pub const EVERY: i32 = 311;
     pub const ENABLED: i32 = 312;
@@ -118,6 +120,9 @@ pub mod id {
     pub const SECTION_WHAT: i32 = 470;
     pub const SECTION_KIND: i32 = 471;
     pub const SECTION_NEVER: i32 = 475;
+    /// Plus the index of the type: the on/off switch in its section's header, which does what its "What to sync"
+    /// list does.
+    pub const KIND_SWITCH: i32 = 480;
     /// Plus the index of the repository in the settings.
     pub const NAV_REPO: i32 = 1_000;
     pub const NOTE: i32 = 100_000;
@@ -305,6 +310,13 @@ impl<'a> Out<'a> {
         (self.fit)(text, font, 0).0
     }
 
+    /// Where the letters of a one-line label really are: the measured text, in the rows of its box that have ink (a
+    /// title's start 7 DIPs down and are 20 high, a caption's start 4 down and are 12 high, as measured in the fonts).
+    fn ink(&self, [x, y, w, _]: Rect, text: &str, font: Font) -> Rect {
+        let (down, high) = if font == Font::Title { (7, 20) } else { (4, 12) };
+        [x, y + down, self.width(text, font).min(w), high]
+    }
+
     fn button_width(&self, text: &str, glyph: Option<char>) -> i32 {
         self.width(text, Font::Body) + 24 + if glyph.is_some() { 22 } else { 0 }
     }
@@ -436,10 +448,14 @@ pub fn hero(h: &Hero, health: board::Health, can_sync: bool, w: i32, fit: Fit) -
     let bx = w - PAD_X - bw;
     o.button(Btn { enabled: can_sync, ..btn(id::SYNC, SYNC_NOW, Kind::BandSync, Some(glyph::SYNC)) }, bx, in_band(32), 32);
     let (tw, top) = ((bx - 16 - 78).max(0), in_band(28 + 16));
-    let text_end = 78 + o.width(&h.title, Font::Title).max(o.width(&h.sub, Font::Caption)).min(tw);
-    o.s.decos.extend(monogram(w, text_end, &o.s.items));
-    o.label(id::HERO_TITLE, [78, top, tw, 28], &h.title, Font::Title, Role::BandText);
-    o.label(id::HERO_SUB, [78, top + 28, tw, 16], &h.sub, Font::Caption, Role::BandCaption);
+    let (title, sub) = ([78, top, tw, 28], [78, top + 28, tw, 16]);
+    // The icon leaves a blank DIP all round its tile.
+    let logo = [mark[0] + 1, mark[1] + 1, mark[2] - 2, mark[3] - 2];
+    let mut keep_out = vec![logo, o.ink(title, &h.title, Font::Title), o.ink(sub, &h.sub, Font::Caption)];
+    keep_out.extend(o.s.items.iter().map(|i| i.at));
+    o.s.decos.extend(monogram(w, &keep_out));
+    o.label(id::HERO_TITLE, title, &h.title, Font::Title, Role::BandText);
+    o.label(id::HERO_SUB, sub, &h.sub, Font::Caption, Role::BandCaption);
     o.done(HERO_H)
 }
 
@@ -986,6 +1002,12 @@ pub fn source_choice(n: i32, value: &str) -> Option<SourceEdit> {
     }
 }
 
+/// What switching the switch in a type's header, with id `n`, to `on` changes: what choosing On or Off in its "What to
+/// sync" list does.
+pub fn type_switch(n: i32, on: bool) -> Option<SourceEdit> {
+    KINDS.get(usize::try_from(n - id::KIND_SWITCH).ok()?).map(|&kind| SourceEdit::Type(kind, Some(on)))
+}
+
 /// Folder names typed with commas between them, checked the way the settings are.
 pub fn parse_folders(text: &str) -> Result<Vec<String>, String> {
     let names: Vec<String> = text.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect();
@@ -1066,9 +1088,7 @@ pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
     let right = x + cw;
     let mut y = PAD_TOP;
     let preview = p.draft.is_some();
-    let check_w = o.button_width(CHECK_NOW, None);
-    let inline = !preview && cw - 40 - check_w - 8 >= 220;
-    let room = cw - if preview { 0 } else { 40 } - if inline { check_w + 8 } else { 0 };
+    let room = cw - if preview { 0 } else { 40 };
     let title =
         p.draft.map_or_else(|| p.view.repo.clone(), |draft| if p.source.repo.is_empty() { draft_repo(&draft.input.text) } else { p.source.repo.clone() });
     let private = p.draft.map_or(p.view.private, |_| p.source.use_token);
@@ -1081,24 +1101,11 @@ pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
     }
     let subtitle = p.draft.map_or_else(|| source_sub(p.view, p.now), |_| preview_sub(p.view, p.source));
     let h = o.para(id::SUB, [x, y + 28, room], subtitle, Font::Caption, Role::Text2);
-    let heading_bottom = (y + 28 + h).max(y + 32);
     if !preview {
         o.s.source_id = Some(p.source.id.clone());
-        let more = |o: &mut Out| o.item(id::MORE, [right - 32, y, 32, 32], "More", Look::Button { kind: Kind::Icon, glyph: Some(glyph::MORE) }, true);
-        if !inline {
-            more(&mut o);
-        }
-        let cy = if inline { y } else { heading_bottom + 8 };
-        let cx = if inline { right - 40 - check_w } else { x };
-        o.item(id::CHECK_NOW, [cx, cy, check_w, 32], CHECK_NOW, Look::Button { kind: Kind::Standard, glyph: None }, can_check(p.source, p.global));
-        if inline {
-            more(&mut o);
-        }
-        y = heading_bottom.max(cy + 32);
-    } else {
-        y = heading_bottom;
+        o.item(id::MORE, [right - 32, y, 32, 32], "More", Look::Button { kind: Kind::Icon, glyph: Some(glyph::MORE) }, true);
     }
-    y += GAP + 4;
+    y = (y + 28 + h).max(y + 32) + GAP + 4;
     if let Some(draft) = p.draft {
         y = preview_banner(&mut o, draft, p.global, x, y, cw) + GAP;
         if matches!(draft.stage, DraftStage::AlreadySetUp(_)) {
@@ -1158,16 +1165,22 @@ fn preview_detail(o: &mut Out, detail: &str, x: i32, y: i32, cw: i32) -> i32 {
     bottom
 }
 
-/// Sync every and Keep in sync, for the whole source, on one row when they fit, else on two.
+/// Sync every and Keep in sync, for the whole source, and Sync now for a saved one: on one row when they fit, else on
+/// two or three, with the list under its label when a long default leaves them no room side by side.
 fn interval_card(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
-    let editable = p.draft.is_none_or(|draft| !matches!(draft.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_)));
+    let editable = is_editable(p);
     let (items, shown) = every_choices(p.source.interval, Some(p.default));
     let every = SYNC_EVERY;
     let keep_label = "Keep in sync";
     let keep_text = if p.source.enabled { "Keep in sync: On" } else { "Keep in sync: Off" };
     let shown_text = format!("{every}\n{shown}");
     let labels = o.width(every, Font::Body).max(o.width(keep_label, Font::Body));
-    let fixed = 16 + 20 + 16 + 16 + COMBO_W + 16 + 1 + 16 + 16 + TOGGLE_W + 16;
+    // A preview has nothing to sync yet.
+    let mut sync = p.draft.is_none().then(|| Btn { enabled: can_check(p.source, p.global), ..btn(id::SYNC_SOURCE, SYNC_NOW, Kind::Standard, None) });
+    let sync_w = sync.as_ref().map_or(0, |b| o.button_width(&b.text, b.glyph));
+    // What the button takes at the right: itself and the space before it.
+    let taken = if sync.is_some() { sync_w + 16 } else { 0 };
+    let fixed = 16 + 20 + 16 + 16 + COMBO_W + 16 + 1 + 16 + 16 + TOGGLE_W + 16 + taken;
     let mark = o.s.decos.len();
     let toggle = Look::Toggle { on: p.source.enabled };
     let cy = y + (CARD_ROW_H - 32) / 2;
@@ -1180,18 +1193,46 @@ fn interval_card(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
         let sx = cx + COMBO_W + 16;
         o.fill([sx, cy, 1, 32], 0, Role::Divider, Role::None);
         o.text([sx + 17, y, flex, CARD_ROW_H], keep_label, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, cy, TOGGLE_W, 32], keep_text, toggle, editable);
+        o.item(id::ENABLED, [x + cw - 16 - taken - TOGGLE_W, cy, TOGGLE_W, 32], keep_text, toggle, editable);
+        if let Some(b) = sync {
+            o.button(b, x + cw - 16 - sync_w, cy, 32);
+        }
         CARD_ROW_H
     } else {
-        let combo = COMBO_W.min(cw - 52 - 16 - 8 - labels).max(120);
-        let lw = cw - 52 - 16 - combo - 8;
-        o.glyph([x + 16, y, 20, CARD_ROW_H], glyph::TIMER, 16, Role::Text);
-        o.text([x + 52, y, lw, CARD_ROW_H], every, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::EVERY, [x + cw - 16 - combo, cy, combo, 32], shown_text, Look::Combo { items }, editable);
-        o.fill([x + 1, y + CARD_ROW_H, cw - 2, 1], 0, Role::Divider, Role::None);
-        o.text([x + 52, y + CARD_ROW_H + 1, cw - 52 - 16 - TOGGLE_W - 8, CARD_ROW_H], keep_label, Font::Body, Role::Text, ONE_LINE);
-        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, cy + CARD_ROW_H + 1, TOGGLE_W, 32], keep_text, toggle, editable);
-        CARD_ROW_H * 2 + 1
+        // Sync now goes beside the interval when that leaves it room for its longest choice, else on a row of its own.
+        let least = items.iter().map(|c| o.width(c, Font::Body) + 44).max().unwrap_or(0).min(COMBO_W);
+        let own_row = sync.is_some() && cw < 52 + labels + 8 + least + 8 + taken;
+        let beside = if own_row { None } else { sync.take() };
+        let right = x + cw - 16 - beside.as_ref().map_or(0, |_| sync_w + 8);
+        // Neither the label nor the list may be cut. Where they cannot share the row (never with Sync now beside
+        // them, which needs more room than that), the list goes under the label, as in the settings.
+        let stacked = right - least - 8 - (x + 52) < o.width(every, Font::Body);
+        let top = if stacked { 12 + 20 + 10 + 32 + 12 } else { CARD_ROW_H };
+        if stacked {
+            o.glyph([x + 16, y + 12, 20, 20], glyph::TIMER, 16, Role::Text);
+            o.text([x + 52, y + 12, right - (x + 52), 20], every, Font::Body, Role::Text, ONE_LINE);
+            let combo = COMBO_W.min(right - (x + 52)).max(least);
+            o.item(id::EVERY, [x + 52, y + 12 + 20 + 10, combo, 32], shown_text, Look::Combo { items }, editable);
+        } else {
+            let combo = COMBO_W.min(right - (x + 52 + labels + 8)).max(least);
+            o.glyph([x + 16, y, 20, CARD_ROW_H], glyph::TIMER, 16, Role::Text);
+            o.text([x + 52, y, right - combo - 8 - (x + 52), CARD_ROW_H], every, Font::Body, Role::Text, ONE_LINE);
+            o.item(id::EVERY, [right - combo, cy, combo, 32], shown_text, Look::Combo { items }, editable);
+        }
+        if let Some(b) = beside {
+            o.button(b, x + cw - 16 - sync_w, cy, 32);
+        }
+        o.fill([x + 1, y + top, cw - 2, 1], 0, Role::Divider, Role::None);
+        let keep_y = y + top + 1;
+        o.text([x + 52, keep_y, cw - 52 - 16 - TOGGLE_W - 8, CARD_ROW_H], keep_label, Font::Body, Role::Text, ONE_LINE);
+        o.item(id::ENABLED, [x + cw - 16 - TOGGLE_W, keep_y + (CARD_ROW_H - 32) / 2, TOGGLE_W, 32], keep_text, toggle, editable);
+        let mut h = top + 1 + CARD_ROW_H;
+        if let Some(b) = sync {
+            o.fill([x + 1, y + h, cw - 2, 1], 0, Role::Divider, Role::None);
+            o.button(b, x + cw - 16 - sync_w, y + h + 1 + (CARD_ROW_H - 32) / 2, 32);
+            h += CARD_ROW_H + 1;
+        }
+        h
     };
     o.card(mark, [x, y, cw, h]);
     y + h
@@ -1280,12 +1321,12 @@ fn what_to_sync(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
     let states =
         KINDS.into_iter().map(|kind| format!("{} {}", kind.heading(), if type_enabled(p, kind) { "on" } else { "off" })).collect::<Vec<_>>().join("; ");
     let look = Look::Section { title: "What to sync".to_string(), icon: glyph::SYNC, open, marks, warn: false };
-    let hh = section_height(open);
-    o.item(id::SECTION_WHAT, [x, y, cw, hh], format!("What to sync, {}. {states}", expanded_text(open)), look, true);
+    let text = format!("What to sync, {}. {states}", expanded_text(open));
+    let bottom = section_header(o, [x, y, cw], Header { id: id::SECTION_WHAT, text, look, switch: None });
     if !open {
-        return y + hh;
+        return bottom;
     }
-    let (mark, top) = (o.s.decos.len(), y + hh + 4);
+    let (mark, top) = (o.s.decos.len(), bottom + 4);
     let mut ly = top + 8;
     let mut rows = KINDS
         .into_iter()
@@ -1304,31 +1345,20 @@ fn what_to_sync(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
     let combo = longest.max(COMBO_W).min(room).max(0);
     let titles = rows.iter().map(|r| o.width(r.1, Font::Body) + 2).max().unwrap_or(0);
     let beside = room - combo - 8 >= titles;
+    let editable = is_editable(p);
     for (kind_mark, title, n, (items, shown), purpose) in rows {
         let text = two_lines(&purpose, &shown);
         if beside {
             o.glyph([x + 16, ly, 20, 44], kind_mark, 16, Role::Text);
             o.text([x + 52, ly, room - combo - 8, 44], title, Font::Body, Role::Text, ONE_LINE);
-            o.item(
-                n,
-                [x + cw - 16 - combo, ly + 6, combo, 32],
-                text,
-                Look::Combo { items },
-                p.draft.is_none_or(|d| !matches!(d.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_))),
-            );
+            o.item(n, [x + cw - 16 - combo, ly + 6, combo, 32], text, Look::Combo { items }, editable);
             ly += 44;
         } else {
             let one = o.width(title, Font::Body) + 2 <= room;
             let th = if one { line_height(Font::Body) } else { (o.fit)(title, Font::Body, room.max(1)).1.max(line_height(Font::Body)) };
             o.glyph([x + 16, ly + 8, 20, line_height(Font::Body)], kind_mark, 16, Role::Text);
             o.text([x + 52, ly + 8, room, th], title, Font::Body, Role::Text, if one { ONE_LINE } else { WRAP });
-            o.item(
-                n,
-                [x + 52, ly + 8 + th + 4, combo, 32],
-                text,
-                Look::Combo { items },
-                p.draft.is_none_or(|d| !matches!(d.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_))),
-            );
+            o.item(n, [x + 52, ly + 8 + th + 4, combo, 32], text, Look::Combo { items }, editable);
             ly += 8 + th + 4 + 32 + 4;
         }
     }
@@ -1382,9 +1412,14 @@ fn sections(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32 {
         let warn = !open && on && kind_badge(k).1;
         let text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
         let look = Look::Section { title: heading, icon: kind_glyph(k.kind), open, marks: Vec::new(), warn };
-        let hh = section_height(open);
-        o.item(id::SECTION_KIND + kind_index(k.kind) as i32, [x, y, cw, hh], text, look, true);
-        y += hh;
+        let switch = HeaderSwitch {
+            id: id::KIND_SWITCH + kind_index(k.kind) as i32,
+            text: format!("Sync {}: {}", k.kind.nouns().1, on_off(on)),
+            on,
+            enabled: is_editable(p),
+        };
+        let header = Header { id: id::SECTION_KIND + kind_index(k.kind) as i32, text, look, switch: Some(switch) };
+        y = section_header(o, [x, y, cw], header);
         let first = index;
         index += k.rows.len();
         if !open {
@@ -1421,9 +1456,8 @@ fn never_synced(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32
     let count = v.notes.len() + v.more_notes as usize;
     let heading = format!("Never synced ({count})");
     let text = format!("{heading}, {}.", expanded_text(open));
-    let hh = section_height(open);
-    o.item(id::SECTION_NEVER, [x, y, cw, hh], text, Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false }, true);
-    y += hh;
+    let look = Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false };
+    y = section_header(o, [x, y, cw], Header { id: id::SECTION_NEVER, text, look, switch: None });
     if !open {
         return y;
     }
@@ -1446,10 +1480,54 @@ fn section_height(open: bool) -> i32 {
     if open { 28 } else { CARD_ROW_H }
 }
 
+/// Whether the settings of a source can be changed now: not while its preview is being read or saved.
+fn is_editable(p: &SourcePage) -> bool {
+    p.draft.is_none_or(|draft| !matches!(draft.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_)))
+}
+
+/// The on/off switch at the right of a section's header.
+struct HeaderSwitch {
+    id: i32,
+    /// What it is for and how it is set: its name for a screen reader.
+    text: String,
+    on: bool,
+    enabled: bool,
+}
+
+struct Header {
+    id: i32,
+    text: String,
+    look: Look,
+    switch: Option<HeaderSwitch>,
+}
+
+/// A section's header, which has a card of its own while the section is closed and none while it is open. Whichever
+/// part of it the pointer is over, all of it lights up. Returns its bottom.
+fn section_header(o: &mut Out, [x, y, cw]: [i32; 3], header: Header) -> i32 {
+    let open = matches!(header.look, Look::Section { open: true, .. });
+    let hh = section_height(open);
+    let at = if open { [x, y, cw, hh] } else { [x + 1, y + 1, cw - 2, hh - 2] };
+    let radius = if open { 4 } else { 5 };
+    o.s.row_bands.push(RowBand { at, round: (radius, radius) });
+    let mark = o.s.decos.len();
+    let room = if header.switch.is_some() { cw - 16 - TOGGLE_W - 8 } else { cw };
+    o.item(header.id, [x, y, room, hh], header.text, header.look, true);
+    if let Some(switch) = header.switch {
+        let look = Look::Toggle { on: switch.on };
+        o.item(switch.id, [x + cw - 16 - TOGGLE_W, y + (hh - 32) / 2, TOGGLE_W, 32], switch.text, look, switch.enabled);
+    }
+    if !open {
+        o.card(mark, [x, y, cw, hh]);
+    }
+    y + hh
+}
+
 fn type_enabled(p: &SourcePage, kind: SourceKind) -> bool {
     type_enabled_settings(p.source, p.global, kind)
 }
 
+/// Whether a type is on, as its header switch shows it. A saved source's board holds the answer. A preview's was read
+/// with the settings of that moment, so the switch reads the settings being edited, as the "What to sync" list does.
 fn kind_is_on(p: &SourcePage, kind: &KindView) -> bool {
     p.draft.map_or(kind.on, |_| type_enabled(p, kind.kind))
 }
@@ -1463,14 +1541,18 @@ fn kind_index(kind: SourceKind) -> usize {
 }
 
 /// The rows of one type, each with its status and, once opened, what can be done about it. `first` is the index of
-/// its first row on the page.
+/// its first row on the page. A row's own part is `ROW_H` high between the lines around it, so what it shows is
+/// centred in the area that lights up under the pointer.
 fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mut y: i32, cw: i32) -> i32 {
     let (mark, top) = (o.s.decos.len(), y);
+    // The card's border takes the first line.
+    y += 1;
     for (j, row) in k.rows.iter().enumerate() {
-        let start = y + 1;
         if j > 0 {
             o.fill([x + 1, y, cw - 2, 1], 0, Role::Divider, Role::None);
+            y += 1;
         }
+        let start = y;
         let base = skill_id(first + j, 0);
         let (tone, pill) = pill_of(row);
         let open = is_open(row, &k.lane, p.toggled);
@@ -1481,7 +1563,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mu
         };
         let explanation = if !row.plain() || row.facts.is_none() { printable_lines(&row.text) } else { "".into() };
         let text = format!("{}\n{}\n{facts}\n{explanation}", printable(&row.name), row.tag);
-        o.item(base, [x + 1, y, cw - 2, ROW_H], text, look, true);
+        o.item(base, [x + 1, start, cw - 2, ROW_H], text, look, true);
         y += ROW_H;
         let (tx, tw) = (x + 44, cw - 44 - 16);
         if row.plugin.is_some() {
@@ -1495,9 +1577,15 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mu
         if open {
             y = skill_card(o, row, base, [tx, y, tw]) + 6;
         }
-        y += 4;
-        o.s.row_bands.push([x + 1, start, cw - 2, y - start - i32::from(j + 1 == k.rows.len())]);
+        if y > start + ROW_H {
+            y += 4;
+        }
+        // The first and the last row reach the card's corners; the band lies inside the border, so its corners are 1 smaller.
+        let round = (if j == 0 { 5 } else { 0 }, if j + 1 == k.rows.len() { 5 } else { 0 });
+        o.s.row_bands.push(RowBand { at: [x + 1, start, cw - 2, y - start], round });
     }
+    // And the last one is the card's bottom border.
+    y += 1;
     o.card(mark, [x, top, cw, y - top]);
     y
 }
@@ -1888,30 +1976,52 @@ fn overlaps([x, y, w, h]: Rect, [ox, oy, ow, oh]: Rect) -> bool {
     x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
 }
 
-/// Four staggered rows anchored to the band. Skip whole marks, never moving their neighbours as the words change.
-pub(super) fn monogram(w: i32, text_end: i32, buttons: &[Item]) -> impl Iterator<Item = Deco> + '_ {
+/// Three staggered rows of icons anchored to the band, each starting at the left edge, and under them one straight line of
+/// smaller icons along the bottom, so the pattern also runs around the logo and the words and under them. A mark whose
+/// ink would come within 5 DIPs (3 for a small one) of a `keep_out` box (the logo, a line of letters, a button) is left
+/// out whole, never moving its neighbours as the words change. An empty `keep_out` gives the whole unobstructed field,
+/// which the tests compare with; the headers always pass their real list.
+pub(super) fn monogram(w: i32, keep_out: &[Rect]) -> impl Iterator<Item = Deco> + '_ {
     const SIZE: i32 = 16;
-    const STEP: usize = 30;
+    const STEP: i32 = 30;
+    const FONT: u8 = 12;
     const OFFSETS: [(i32, i32); 5] = [(0, 1), (3, -1), (-2, 0), (1, 2), (-3, -1)];
-    [3, 23, 43, 62].into_iter().enumerate().flat_map(move |(row, top)| {
-        let start = 16 + (row % 2 * STEP / 2) as i32;
-        (start..w).step_by(STEP).enumerate().filter_map(move |(col, column)| {
+    const TOPS: [i32; 3] = [3, 23, 43];
+    const LINE_FIRST: i32 = 6;
+    const LINE_STEP: i32 = 24;
+    const LINE_TOP: i32 = 70;
+    const LINE_SIDE: i32 = 12;
+    const LINE_MARGIN: i32 = 3;
+    // The largest icon size that leaves a bare pixel between a mark and the mountains.
+    const LINE_FONT: u8 = 8;
+    // The four icons of every row, tilted one way and the other, whatever the icon size.
+    let mark = |at, col: usize, row: usize, size| Deco::BandPrint {
+        at,
+        art: BandArt::Mark { ch: kind_glyph(KINDS[(col + row * 3) % KINDS.len()]), clockwise: (col / 4 + row) % 2 == 0, size },
+    };
+    // A stamp is kept if its room (`clear`) touches no box, it is 8 DIPs from the right edge, and it stands `reserve` DIPs
+    // (for pixel rounding and the antialiased ridge) above the highest the hills can be there.
+    let kept = move |[x, y, side, _]: Rect, clear, reserve| {
+        let right = w - (x + side);
+        right >= 8 && !keep_out.iter().any(|k| overlaps(clear, *k)) && (HERO_H - y - side - reserve) as f32 > super::paint::hill_ceiling((right - 1) as f32)
+    };
+    let rows = TOPS.into_iter().enumerate().flat_map(move |(row, top)| {
+        let staggered = 4 + row as i32 % 2 * STEP / 2;
+        std::iter::once(4).chain((staggered + STEP..w).step_by(STEP as usize)).enumerate().filter_map(move |(col, column)| {
             let (dx, dy) = OFFSETS[(col + row * 2) % OFFSETS.len()];
-            let (x, y) = (column + dx, top + dy);
-            let air = [x - 6, y - 6, SIZE + 12, SIZE + 12];
-            // Reserve a little extra at the right and bottom of the stamp for pixel rounding and the antialiased ridge.
-            let right = w - (x + SIZE);
-            if x < text_end + 16
-                || right < 8
-                || buttons.iter().any(|i| overlaps(air, i.at))
-                || (HERO_H - y - SIZE - 3) as f32 <= super::paint::hill_ceiling((right - 1) as f32)
-            {
-                return None;
-            }
-            let art = BandArt::Mark { ch: kind_glyph(KINDS[(col + row * 3) % KINDS.len()]), clockwise: (col / 4 + row) % 2 == 0 };
-            Some(Deco::BandPrint { at: [x, y, SIZE, SIZE], art })
+            let at = [column + dx, top + dy, SIZE, SIZE];
+            // The ink of the four icons fills 14 by 13 DIPs of the stamp, from 1 in, and keeps 5 DIPs clear all round.
+            kept(at, [at[0] - 4, at[1] - 4, 24, 23], 3).then(|| mark(at, col, row, FONT))
         })
-    })
+    });
+    // The line is straight and even, and goes on as the next row for kinds and tilts. Its ink stays inside its stamp,
+    // and its room is the stamp and a margin all round.
+    let line = std::iter::once(LINE_FIRST).chain((LINE_FIRST + LINE_STEP..w).step_by(LINE_STEP as usize)).enumerate().filter_map(move |(col, x)| {
+        let at = [x, LINE_TOP, LINE_SIDE, LINE_SIDE];
+        let room = LINE_SIDE + 2 * LINE_MARGIN;
+        kept(at, [x - LINE_MARGIN, LINE_TOP - LINE_MARGIN, room, room], 0).then(|| mark(at, col, TOPS.len(), LINE_FONT))
+    });
+    rows.chain(line)
 }
 
 const LAYER_RADIUS: i32 = 8;
@@ -2070,8 +2180,11 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
     o.glyph([56 + repo_w + 8, top, 12, 28], glyph::CHEVRON_RIGHT, 12, Role::BandCaption);
     let sx = 56 + repo_w + 28;
     let title_w = (right - 8 - sx).max(0);
-    let text_end = (sx + o.width(&skill, Font::Title).min(title_w)).max(sub_at[0] + o.width(&sub, Font::Caption).min(sub_at[2]));
-    o.s.decos.extend(monogram(w, text_end, &o.s.items));
+    // The first line of letters runs from the repository through the chevron to the end of the title.
+    let first = o.ink([sx, top, title_w, 28], &skill, Font::Title);
+    let mut keep_out = vec![[56, first[1], first[0] + first[2] - 56, first[3]], o.ink(sub_at, &sub, Font::Caption)];
+    keep_out.extend(o.s.items.iter().map(|i| i.at));
+    o.s.decos.extend(monogram(w, &keep_out));
     o.label(id::TITLE, [sx, top, title_w, 28], skill, Font::Title, Role::BandText);
     o.label(id::SUB, sub_at, sub, Font::Caption, Role::BandCaption);
     let files = v.files();
@@ -2452,7 +2565,7 @@ pub(super) mod tests {
         SourceConfig { id: name.to_string(), repo: name.to_string(), path: "skills".to_string(), branch: "main".to_string(), lanes, ..SourceConfig::default() }
     }
 
-    pub(in crate::win::ui) fn check_button_page(source_id: &str) -> Surface {
+    pub(in crate::win::ui) fn sync_button_page(source_id: &str) -> Surface {
         let source = SourceConfig { id: source_id.into(), ..source_cfg("owner/repo") };
         page_of(&skills_view("owner/repo", vec![]), &source, &HashSet::new(), 700)
     }
@@ -2477,15 +2590,30 @@ pub(super) mod tests {
 
     /// A source's page with only the sections in `sections` opened or closed; the others keep their defaults.
     fn page_with(v: &SourceView, s: &SourceConfig, toggled: &HashSet<String>, sections: &HashMap<SectionKey, bool>, w: i32) -> Surface {
-        let global = GlobalSettings::default();
-        source_page(&SourcePage { view: v, source: s, global: &global, default: DEFAULT_INTERVAL, now: NOW, toggled, draft: None, sections }, w, &fit)
+        page_under(v, s, &GlobalSettings::default(), toggled, sections, w)
+    }
+
+    /// Like `page_with`, with the global settings `global`.
+    fn page_under(
+        v: &SourceView,
+        s: &SourceConfig,
+        global: &GlobalSettings,
+        toggled: &HashSet<String>,
+        sections: &HashMap<SectionKey, bool>,
+        w: i32,
+    ) -> Surface {
+        source_page(&SourcePage { view: v, source: s, global, default: DEFAULT_INTERVAL, now: NOW, toggled, draft: None, sections }, w, &fit)
     }
 
     fn preview_page(draft: &SourceDraft, w: i32, measure: Fit) -> Surface {
-        let global = GlobalSettings::default();
+        preview_page_under(draft, &GlobalSettings::default(), w, measure)
+    }
+
+    /// Like `preview_page`, with the global settings `global`.
+    fn preview_page_under(draft: &SourceDraft, global: &GlobalSettings, w: i32, measure: Fit) -> Surface {
         let toggled = HashSet::new();
         let sections = HashMap::new();
-        source_preview(&PreviewPage { draft, global: &global, default: DEFAULT_INTERVAL, now: NOW, toggled: &toggled, sections: &sections }, w, measure)
+        source_preview(&PreviewPage { draft, global, default: DEFAULT_INTERVAL, now: NOW, toggled: &toggled, sections: &sections }, w, measure)
     }
 
     fn settings<'a>(startup: Result<&'a Startup, &'a str>) -> SettingsPage<'a> {
@@ -2777,21 +2905,32 @@ pub(super) mod tests {
     #[test]
     fn sky_pattern_has_staggered_whole_marks_above_every_ridge() {
         for w in [640, 980, 1400] {
-            let marks: Vec<_> = monogram(w, 0, &[]).collect();
+            let marks: Vec<_> = monogram(w, &[]).collect();
             assert!(!marks.iter().any(|d| matches!(d, Deco::Fill { .. })), "no discs behind the glyphs");
             let boxes: Vec<_> = marks.iter().map(deco_at).collect();
-            for kind in KINDS {
-                for clockwise in [true, false] {
-                    let want = BandArt::Mark { ch: kind_glyph(kind), clockwise };
-                    assert!(marks.iter().any(|d| matches!(d, Deco::BandPrint { art, .. } if *art == want)), "{kind:?}, tilted {clockwise}");
+            // The full-size icons, and the small ones of the bottom line, which has fewer marks in a narrow window.
+            for size in [12, 8].into_iter().filter(|s| *s == 12 || w >= 980) {
+                for kind in KINDS {
+                    for clockwise in [true, false] {
+                        let want = BandArt::Mark { ch: kind_glyph(kind), clockwise, size };
+                        assert!(
+                            marks.iter().any(|d| matches!(d, Deco::BandPrint { art, .. } if *art == want)),
+                            "{kind:?}, tilted {clockwise}, size {size} at {w}"
+                        );
+                    }
                 }
             }
             for (i, &at) in boxes.iter().enumerate() {
                 assert!(at[0] >= 0 && at[1] > 0 && at[0] + at[2] <= w && at[1] + at[3] < HERO_H);
                 assert!(!boxes[..i].iter().any(|b| overlaps(at, *b)));
+                // A small stamp has its ink inside it, so it only has to stay above the ridges, not a DIP clear of them.
+                let spare = if at[2] == 16 { 1.0 } else { 0.0 };
                 for x in at[0]..=at[0] + at[2] {
                     for k in 0..5 {
-                        assert!((at[1] + at[3]) as f32 + 1.0 < HERO_H as f32 - super::super::paint::hill(k, (w - x) as f32), "{at:?} crosses ridge {k} at {x}");
+                        assert!(
+                            (at[1] + at[3]) as f32 + spare < HERO_H as f32 - super::super::paint::hill(k, (w - x) as f32),
+                            "{at:?} crosses ridge {k} at {x}"
+                        );
                     }
                 }
             }
@@ -2802,18 +2941,97 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn sky_pattern_is_dense_in_the_space_beside_a_typical_heading() {
-        let h = hero_of(&[], None, "", false, NOW);
-        let counts = [980, 1400].map(|w| {
-            let head = hero(&h, board::Health::Ok, true, w, &caption_fit);
-            head.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. })).count()
-        });
-        assert!(counts[0] >= 28 && counts[1] >= 60, "980- and 1400-DIP headers: {counts:?}");
+    fn is_small(d: &Deco) -> bool {
+        matches!(d, Deco::BandPrint { art: BandArt::Mark { size: 8, .. }, .. })
     }
 
     #[test]
-    fn sky_pattern_starts_beyond_the_whole_text_block_and_avoids_the_buttons_on_all_three_headers() {
+    fn the_bottom_line_is_one_even_row_of_small_marks_that_runs_to_where_the_hills_rise() {
+        for w in [640, 767, 980, 1400] {
+            let small: Vec<Rect> = monogram(w, &[]).filter(is_small).map(|d| deco_at(&d)).collect();
+            assert!(small.len() >= 7, "{} small marks at {w}", small.len());
+            // One line: stamps 12 DIPs square at one height, from the left edge, 24 DIPs apart, none missing.
+            assert!(small.iter().enumerate().all(|(k, at)| *at == [6 + 24 * k as i32, 70, 12, 12]), "not one even line at {w}: {small:?}");
+            // It stops only where the mountains rise: they reach its height within four marks of its end.
+            let end = small.last().map_or(0, |at| at[0] + at[2]);
+            let reach = |x: i32| (0..5).any(|k| super::super::paint::hill(k, (w - x) as f32) >= 8.0);
+            assert!((end..end + 96).any(reach), "the line stops short of the hills at {w}");
+            // The upper marks keep their three rows, 16 DIPs square, give or take their jitter; none is where the line is.
+            for at in monogram(w, &[]).filter(|d| !is_small(d)).map(|d| deco_at(&d)) {
+                assert!(
+                    at[2] == 16 && [3, 23, 43].iter().any(|top| (top - 1..=top + 2).contains(&at[1])),
+                    "{at:?} is not in one of the three upper rows at {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sky_pattern_is_dense_in_the_space_beside_a_typical_heading() {
+        // How many marks a header has, and how many of them are in the bottom line, at 980 and at 1400 DIPs.
+        let counts_of = |marks: Vec<&Deco>| (marks.len(), marks.into_iter().filter(|d| is_small(d)).count());
+        let h = hero_of(&[], None, "", false, NOW);
+        let counts = [980, 1400].map(|w| counts_of(marks_of(&hero(&h, board::Health::Ok, true, w, &caption_fit))));
+        assert!(counts[0].0 >= 70 && counts[1].0 >= 128, "980- and 1400-DIP headers: {counts:?}");
+        // Nothing but the hills ends the line: it runs under the logo and the sentence, so nearly all of it is there.
+        assert!(counts[0].1 >= 19 && counts[1].1 >= 37, "bottom line of the 980- and 1400-DIP headers: {counts:?}");
+        let choices = diff_of("a\n", "b\n");
+        let preview = DiffView { preview: true, ..choices.clone() };
+        let counts = [&choices, &preview].map(|v| [980, 1400].map(|w| counts_of(marks_of(&diff_head(v, &diff_layout(w, 600, NAV_W), &caption_fit)))));
+        assert!(counts.iter().all(|c| c[0].0 >= 61 && c[1].0 >= 120), "Show changes and Preview at 980 and 1400 DIPs: {counts:?}");
+        assert!(counts.iter().all(|c| c[0].1 >= 19 && c[1].1 >= 37), "bottom line of Show changes and Preview at 980 and 1400 DIPs: {counts:?}");
+    }
+
+    /// The rows and columns the letters of a one-line label fill, from its box, measured with the real fonts: a title's
+    /// ink starts 7 DIPs down and is 20 high, a caption's starts 4 down and is 12 high.
+    fn letters([x, y, w, _]: Rect, text: &str, font: Font) -> Rect {
+        let (down, high) = if font == Font::Title { (7, 20) } else { (4, 12) };
+        [x, y + down, caption_fit(text, font, 0).0.min(w), high]
+    }
+
+    /// What the pattern must keep away from, read off a finished header: the logo (its icon leaves a blank DIP all
+    /// round), the letters of every line, the chevron and every button. Only what is in the band counts.
+    fn kept_clear(s: &Surface) -> Vec<Rect> {
+        let decos = s.decos.iter().filter_map(|d| match d {
+            Deco::Logo { at: [x, y, w, h], .. } => Some([x + 1, y + 1, w - 2, h - 2]),
+            Deco::Text { at, text, font, .. } => Some(letters(*at, text, *font)),
+            Deco::Glyph { at: [x, y, w, h], size, .. } => Some([*x, y + (h - i32::from(*size)) / 2, *w, i32::from(*size)]),
+            _ => None,
+        });
+        let items = s.items.iter().filter_map(|i| match i.look {
+            Look::Button { .. } => Some(i.at),
+            Look::Text { font, .. } => Some(letters(i.at, &i.text, font)),
+            _ => None,
+        });
+        decos.chain(items).filter(|b| b[1] < HERO_H).collect()
+    }
+
+    fn marks_of(s: &Surface) -> Vec<&Deco> {
+        s.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. })).collect()
+    }
+
+    /// The ink of a mark and the DIPs it keeps clear all round. An icon of the three upper rows fills 14 by 13 DIPs of its
+    /// 16 by 16 stamp from 1 in and keeps 5 clear; a small one of the bottom line stays inside its 12 by 12 stamp, which
+    /// is measured as a whole, and keeps 3 clear.
+    fn ink_and_gap(mark: &Deco) -> Rect {
+        let [x, y, side, _] = deco_at(mark);
+        if side == 16 { [x - 4, y - 4, 24, 23] } else { [x - 3, y - 3, 18, 18] }
+    }
+
+    /// The first line of a Show changes header, from the repository through the chevron to the end of the skill's name: the
+    /// pattern keeps clear of it as one run of letters, not of its separate pieces.
+    fn first_line(s: &Surface) -> Option<Rect> {
+        let repository = s.decos.iter().find_map(|d| match d {
+            Deco::Text { at, text, font: Font::Title, .. } if at[1] < HERO_H => Some(letters(*at, text, Font::Title)),
+            _ => None,
+        })?;
+        let name = s.items.iter().find(|i| i.id == id::TITLE)?;
+        let name = letters(name.at, &name.text, Font::Title);
+        Some([repository[0], name[1], name[0] + name[2] - repository[0], name[3]])
+    }
+
+    #[test]
+    fn sky_pattern_flows_around_the_logo_the_lettering_and_the_buttons_on_all_three_headers() {
         let short = hero_of(&[], None, "", false, NOW);
         let long_title = Hero { title: "long title ".repeat(30), ..short.clone() };
         let long_sub = Hero { sub: "long details ".repeat(30), ..short.clone() };
@@ -2822,39 +3040,100 @@ pub(super) mod tests {
         let long_name = DiffView { skill: "long skill name ".repeat(16), ..preview.clone() };
         for w in [640, 767, 980, 1400] {
             let l = diff_layout(w, 600, NAV_W);
-            let pattern: Vec<_> = monogram(w, 0, &[]).collect();
-            for s in [
-                hero(&short, board::Health::Ok, true, w, &caption_fit),
-                hero(&long_title, board::Health::Attention, false, w, &caption_fit),
-                hero(&long_sub, board::Health::Attention, false, w, &caption_fit),
-                diff_head(&choices, &l, &caption_fit),
-                diff_head(&preview, &l, &caption_fit),
-                diff_head(&long_name, &l, &caption_fit),
+            let field: Vec<_> = monogram(w, &[]).collect();
+            let main = hero(&short, board::Health::Ok, true, w, &caption_fit);
+            for (what, s) in [
+                ("hero", main.clone()),
+                ("hero with a long title", hero(&long_title, board::Health::Attention, false, w, &caption_fit)),
+                ("hero with a long sentence", hero(&long_sub, board::Health::Attention, false, w, &caption_fit)),
+                ("diff header", diff_head(&choices, &l, &caption_fit)),
+                ("preview header", diff_head(&preview, &l, &caption_fit)),
+                ("preview of a long name", diff_head(&long_name, &l, &caption_fit)),
             ] {
-                let text_end = s
-                    .items
-                    .iter()
-                    .filter_map(|i| match i.look {
-                        Look::Text { font, .. } => Some(i.at[0] + i.at[2].min(caption_fit(&i.text, font, 0).0)),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap();
-                let marks = s.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. }));
-                if w == 1400 && text_end < w / 2 {
+                let keep = kept_clear(&s);
+                if w == 1400 && ["hero", "diff header", "preview header"].contains(&what) {
                     for kind in KINDS {
-                        assert!(marks.clone().any(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { ch, .. }, .. } if *ch == kind_glyph(kind))));
+                        let drawn = marks_of(&s).iter().any(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { ch, .. }, .. } if *ch == kind_glyph(kind)));
+                        assert!(drawn, "{what}: no {kind:?} mark at 1400");
                     }
                 }
-                for mark in marks {
-                    assert!(pattern.contains(mark), "foreground changes must not move any remaining mark");
-                    let [x, y, mw, mh] = deco_at(mark);
-                    assert!(x >= text_end + 12, "at {w}: {mark:?} inside the full-height quiet area ending after {text_end}");
-                    let air = [x - 4, y - 4, mw + 8, mh + 8];
-                    assert!(
-                        s.items.iter().filter(|i| matches!(i.look, Look::Button { .. })).all(|i| !overlaps(air, i.at)),
-                        "at {w}: {mark:?} touches a button"
-                    );
+                let marks = marks_of(&s);
+                for &mark in &marks {
+                    assert!(field.contains(mark), "{what} at {w}: {mark:?} is not in the unobstructed pattern, so a neighbour moved");
+                    let near = keep.iter().find(|k| overlaps(ink_and_gap(mark), **k));
+                    assert!(near.is_none(), "{what} at {w}: {mark:?} is closer than its clearance to {near:?}");
+                }
+                // And no mark is left out without a reason: each one missing from the pattern is within its clearance of something.
+                let reasons: Vec<Rect> = keep.iter().copied().chain(first_line(&s)).collect();
+                assert!(field.len() > marks.len(), "{what} at {w}: nothing was left out");
+                for gone in field.iter().filter(|f| !marks.contains(f)) {
+                    assert!(reasons.iter().any(|k| overlaps(ink_and_gap(gone), *k)), "{what} at {w}: {gone:?} was left out with nothing within its clearance");
+                }
+            }
+
+            let marks: Vec<Rect> = marks_of(&main).into_iter().map(deco_at).collect();
+            let logo = main.decos.iter().find(|d| matches!(d, Deco::Logo { .. })).map(deco_at).unwrap();
+            let (title, sub) = (item(&main, id::HERO_TITLE), item(&main, id::HERO_SUB));
+            let (title, sub) = (letters(title.at, &title.text, Font::Title), letters(sub.at, &sub.text, Font::Caption));
+            let (title_end, sub_end) = (title[0] + title[2], sub[0] + sub[2]);
+            assert!(title_end + 12 < sub_end, "this heading has a title shorter than its sentence");
+            let left = marks.iter().filter(|m| m[0] + m[2] <= logo[0]).count();
+            assert!(left >= 3, "at {w}: {left} marks left of the logo");
+            let above = marks.iter().filter(|m| m[1] + m[3] <= title[1] && m[0] >= title[0] && m[0] + m[2] <= sub_end).count();
+            assert!(above >= 3, "at {w}: {above} marks above the lettering");
+            let beside = marks.iter().filter(|m| m[0] >= title_end && m[0] + m[2] <= sub_end && m[1] < title[1] + title[3] && m[1] + m[3] > title[1]).count();
+            assert!(beside >= 3, "at {w}: {beside} marks beside the shorter title");
+        }
+    }
+
+    // The words beside the logo are a different length in every state, so the pattern must decide the same way wherever
+    // they end. A box is moved over the band one DIP at a time: at every place exactly the marks whose ink would come
+    // within their clearance of it are gone, and every other mark is where it was. Thin boxes, a column as tall as the
+    // band and a strip as wide as it, have one edge each in the way and so reach every edge of every mark's room.
+    #[test]
+    fn a_box_anywhere_in_the_band_leaves_out_exactly_the_marks_whose_ink_would_come_within_their_clearance_of_it() {
+        for w in [640, 980, 1400] {
+            let field: Vec<Deco> = monogram(w, &[]).collect();
+            assert!(field.iter().any(is_small) && field.iter().any(|m| !is_small(m)), "{w}: marks of both sizes to test");
+            let columns = (-8..w).map(|x| [x, 0, 1, HERO_H]);
+            let strips = (0..HERO_H).map(|y| [0, y, w, 1]);
+            // A title, a caption beside the choices and the sentence under them, each 140 DIPs long, in every place.
+            let lettering = [[30, 20], [55, 12], [59, 12]].into_iter().flat_map(|[top, high]| (-148..=330).map(move |x| [x, top, 140, high]));
+            for b in columns.chain(strips).chain(lettering) {
+                let kept: Vec<Deco> = monogram(w, &[b]).collect();
+                let due: Vec<Deco> = field.iter().filter(|m| !overlaps(ink_and_gap(m), b)).cloned().collect();
+                assert!(
+                    kept == due,
+                    "{w} DIPs, box {b:?}: kept within their clearance: {:?}; left out beyond it: {:?}; not in the plain pattern: {:?}",
+                    kept.iter().filter(|m| overlaps(ink_and_gap(m), b)).collect::<Vec<_>>(),
+                    due.iter().filter(|m| !kept.contains(m)).collect::<Vec<_>>(),
+                    kept.iter().filter(|m| !field.contains(m)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_bottom_line_runs_under_the_logo_or_the_back_button_and_under_the_sentence_where_it_leaves_room() {
+        let short = hero_of(&[], None, "", false, NOW);
+        let choices = diff_of("a\n", "b\n");
+        let preview = DiffView { preview: true, ..choices.clone() };
+        for w in [640, 767, 980, 1400] {
+            let l = diff_layout(w, 600, NAV_W);
+            for (what, s, sentence) in [
+                ("hero", hero(&short, board::Health::Ok, true, w, &caption_fit), id::HERO_SUB),
+                ("diff header", diff_head(&choices, &l, &caption_fit), id::SUB),
+                ("preview header", diff_head(&preview, &l, &caption_fit), id::SUB),
+            ] {
+                let line: Vec<Rect> = marks_of(&s).into_iter().filter(|d| is_small(d)).map(deco_at).collect();
+                let under = |[x, _, w, _]: Rect| line.iter().filter(|m| m[0] + m[2] > x && m[0] < x + w).count();
+                let corner = s.decos.iter().find(|d| matches!(d, Deco::Logo { .. })).map_or_else(|| item(&s, id::BACK).at, deco_at);
+                assert!(under(corner) >= 2, "{what} at {w}: {} marks under the logo or the Back button", under(corner));
+                let text = item(&s, sentence);
+                let ink = letters(text.at, &text.text, Font::Caption);
+                // A sentence that does not fit beside the choices goes under them across the band, and takes the line's room.
+                if ink[1] + ink[3] + 3 <= 70 {
+                    assert!(under(ink) >= 3, "{what} at {w}: {} marks under the sentence", under(ink));
                 }
             }
         }
@@ -3370,7 +3649,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn what_to_sync_has_a_type_section_header_outside_its_card_with_the_type_icons() {
+    fn a_section_header_is_a_card_only_while_closed_and_the_type_headers_have_their_icons() {
         let mut v = four_types();
         v.notes.push(crate::inventory::SummaryNote { kind: None, path: "AGENTS.md".into(), reason: "it is never synced".into() });
         let mut cfg = source_cfg("o/a");
@@ -3383,7 +3662,7 @@ pub(super) mod tests {
                 let (head, skills) = (item(&s, id::SECTION_WHAT), item(&s, id::SECTION_KIND));
                 let [x, y, hw, hh] = head.at;
                 assert_eq!([x, hw, hh], [PAD_X, w - 2 * PAD_X, if open { 28 } else { 56 }]);
-                assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw, 28));
+                assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw - 16 - TOGGLE_W - 8, 28), "a type's header leaves room for its switch");
                 let state = if open { "expanded" } else { "collapsed" };
                 assert_eq!(head.text, format!("What to sync, {state}. Skills on; Agents off; Instructions on; Plugins on"));
                 assert_eq!(head.look, Look::Section { title: "What to sync".into(), icon: glyph::SYNC, open, marks: marks.clone(), warn: false });
@@ -3401,7 +3680,11 @@ pub(super) mod tests {
                     })
                     .collect();
                 let on_header = |[cx, cy, cw, ch]: Rect| cx < x + hw && x < cx + cw && cy < y + hh && y < cy + ch;
-                assert!(!cards.iter().any(|&c| on_header(c)), "at {w}: the header is drawn on a card: {cards:?}");
+                if open {
+                    assert!(!cards.iter().any(|&c| on_header(c)), "at {w}: an open header is drawn on a card: {cards:?}");
+                } else {
+                    assert_eq!(cards.iter().filter(|&&c| on_header(c)).collect::<Vec<_>>(), [&[x, y, hw, hh]], "at {w}: a closed header is a card of its own");
+                }
                 if !open {
                     assert_eq!(skills.at[1], y + hh + GAP, "at {w}: a closed What to sync is spaced like a type section");
                     assert!(!s.items.iter().any(|i| [id::SOURCE_TYPE, id::REPO_ITEMS, id::FOLDER_RULES].contains(&i.id)));
@@ -3461,6 +3744,289 @@ pub(super) mod tests {
         let skills_open = heads(HashMap::from([(SectionKey::Kind(SourceKind::Plugins), false)]));
         assert_eq!((skills_open[1].0.as_str(), skills_open[1].1), ("Skills (3), expanded.", false));
         assert_eq!((skills_open[4].0.as_str(), skills_open[4].1), ("Plugins (1), collapsed. Needs your attention.", true));
+    }
+
+    /// The four types of a source whose "What to sync" settings are `cfg` under `global`, as the board would show them.
+    fn types_following(cfg: &SourceConfig, global: &GlobalSettings) -> SourceView {
+        let mut v = four_types();
+        for k in &mut v.kinds {
+            k.on = cfg.effective_types(global).enabled(k.kind);
+        }
+        v
+    }
+
+    /// What a "What to sync" list shows as a plain on or off.
+    fn list_says_on(s: &Surface, kind: usize) -> bool {
+        let text = &item(s, id::SOURCE_TYPE + kind as i32).text;
+        matches!(text.rsplit('\n').next(), Some("On" | "Default (On)"))
+    }
+
+    #[test]
+    fn each_type_header_has_a_switch_on_the_right_and_the_other_headers_have_none() {
+        let mut v = four_types();
+        v.notes.push(crate::inventory::SummaryNote { kind: None, path: "AGENTS.md".into(), reason: "it is never synced".into() });
+        let cfg = source_cfg("o/a");
+        for w in [344, 900] {
+            for open in [false, true] {
+                let mut sections: HashMap<SectionKey, bool> = KINDS.into_iter().map(|kind| (SectionKey::Kind(kind), open)).collect();
+                sections.insert(SectionKey::NeverSynced, open);
+                let s = page_with(&v, &cfg, &HashSet::new(), &sections, w);
+                fits_in(&s, w);
+                let right = PAD_X + w - 2 * PAD_X;
+                for (i, kind) in KINDS.into_iter().enumerate() {
+                    let (head, switch) = (item(&s, id::SECTION_KIND + i as i32), item(&s, id::KIND_SWITCH + i as i32));
+                    let on = kind != SourceKind::Instructions;
+                    assert_eq!(switch.look, Look::Toggle { on }, "{kind:?} at {w}");
+                    assert_eq!(switch.text, format!("Sync {}: {}", kind.nouns().1, if on { "On" } else { "Off" }));
+                    assert!(switch.enabled);
+                    assert_eq!(switch.at[0] + switch.at[2], right - 16, "at {w}: {kind:?}'s switch is at the right end of its header");
+                    assert_eq!(switch.at[1] + switch.at[3] / 2, head.at[1] + head.at[3] / 2, "at {w}: {kind:?}'s switch is centred in its header");
+                    assert!(head.at[0] + head.at[2] <= switch.at[0], "at {w}: the header's own part stops before its switch");
+                }
+                let switches = s.items.iter().filter(|i| (id::KIND_SWITCH..id::KIND_SWITCH + 4).contains(&i.id)).count();
+                assert_eq!(switches, 4);
+                for n in [id::SECTION_WHAT, id::SECTION_NEVER] {
+                    assert_eq!(item(&s, n).at[2], w - 2 * PAD_X, "at {w}: {n} has no switch to leave room for");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_type_switch_and_its_what_to_sync_list_always_show_and_set_the_same_thing() {
+        // A list's "Default" is what the global settings say, so it is not the same as "On" when they say Off.
+        for default_on in [true, false] {
+            let mut global = GlobalSettings::default();
+            for kind in KINDS {
+                global.set_type(kind, default_on);
+            }
+            let sections = HashMap::from([(SectionKey::WhatToSync, true)]);
+            let page = |cfg: &SourceConfig| page_under(&types_following(cfg, &global), cfg, &global, &HashSet::new(), &sections, 700);
+            // From the list to the switch, from every state of the list.
+            for (i, kind) in KINDS.into_iter().enumerate() {
+                for (choice, on) in [(format!("Default ({})", on_off(default_on)), default_on), ("On".to_string(), true), ("Off".to_string(), false)] {
+                    let mut cfg = source_cfg("o/a");
+                    source_choice(id::SOURCE_TYPE + i as i32, &choice).expect("a choice of the list").apply(&mut cfg);
+                    let s = page(&cfg);
+                    let at = format!("{kind:?} is {choice:?} in its list, and every type is {} by default", on_off(default_on));
+                    assert_eq!(item(&s, id::SOURCE_TYPE + i as i32).text, format!("Sync {}\n{choice}", kind.nouns().1), "{at}");
+                    assert_eq!(item(&s, id::KIND_SWITCH + i as i32).look, Look::Toggle { on }, "{at}");
+                    assert_eq!(list_says_on(&s, i), on, "{at}");
+                }
+            }
+            // From the switch to the list: it sets On or Off itself, whatever the list had, and nothing else changes.
+            for (i, kind) in KINDS.into_iter().enumerate() {
+                for start in [None, Some(true), Some(false)] {
+                    for on in [true, false] {
+                        let mut cfg = source_cfg("o/a");
+                        cfg.set_type(kind, start);
+                        let before = cfg.clone();
+                        type_switch(id::KIND_SWITCH + i as i32, on).expect("a type's switch").apply(&mut cfg);
+                        let at = format!("{kind:?} switched {} from {start:?}, and every type is {} by default", on_off(on), on_off(default_on));
+                        assert_eq!(cfg.types.get(kind), Some(on), "{at}");
+                        for other in KINDS.into_iter().filter(|&other| other != kind) {
+                            assert_eq!(cfg.types.get(other), before.types.get(other), "{other:?} is left as it was: {at}");
+                        }
+                        let s = page(&cfg);
+                        assert_eq!(item(&s, id::SOURCE_TYPE + i as i32).text, format!("Sync {}\n{}", kind.nouns().1, on_off(on)), "{at}");
+                        assert_eq!(item(&s, id::KIND_SWITCH + i as i32).look, Look::Toggle { on }, "{at}");
+                    }
+                }
+            }
+        }
+        assert_eq!(type_switch(id::KIND_SWITCH + 4, true), None);
+        assert_eq!(type_switch(id::KIND_SWITCH - 1, true), None);
+        assert_eq!(type_switch(id::SECTION_KIND, true), None);
+    }
+
+    #[test]
+    fn a_preview_header_switch_follows_the_settings_and_waits_with_its_list() {
+        use crate::app::DraftInput;
+        let settings = SourceConfig { enabled: false, ..SourceConfig::default() };
+        let input = std::sync::Arc::new(DraftInput { ticket: 1, request: 1, text: "team/tools".into(), settings: settings.clone() });
+        let preview = preview_snapshot(location_preview(false));
+        for default_on in [true, false] {
+            let mut global = GlobalSettings::default();
+            global.set_type(SourceKind::Skills, default_on);
+            for (stage, editable) in [(DraftStage::Reviewed(preview.clone()), true), (DraftStage::Loading, false), (DraftStage::Saving, false)] {
+                let mut draft = SourceDraft { input: input.clone(), settings: settings.clone(), previous_preview: Some(preview.clone()), stage };
+                for choice in [Some(false), Some(true), None] {
+                    draft.settings.set_type(SourceKind::Skills, choice);
+                    let s = preview_page_under(&draft, &global, 720, &fit);
+                    fits_in(&s, 720);
+                    let (list, switch) = (item(&s, id::SOURCE_TYPE), item(&s, id::KIND_SWITCH));
+                    assert_eq!((list.enabled, switch.enabled), (editable, editable), "{:?}: the switch is as editable as the list", draft.stage);
+                    let at = format!("{:?}: with the list on {choice:?} and skills {} by default", draft.stage, on_off(default_on));
+                    assert_eq!(switch.look, Look::Toggle { on: list_says_on(&s, 0) }, "{at}");
+                    assert_eq!(list_says_on(&s, 0), choice.unwrap_or(default_on), "{at}");
+                }
+            }
+        }
+    }
+
+    /// The card of the interval, where Sync every is.
+    fn strip_of(s: &Surface) -> Rect {
+        let every = item(s, id::EVERY).at;
+        let card = s.decos.iter().find_map(|d| match d {
+            Deco::Fill { at, fill: Role::Card, .. } if at[1] <= every[1] && every[1] + every[3] <= at[1] + at[3] => Some(*at),
+            _ => None,
+        });
+        card.expect("the card of the interval")
+    }
+
+    /// A default such as "Default (12 hours)" is longer than any other entry of the Sync every list. Neither it nor the
+    /// label may be cut, down to the narrowest page: where they cannot share a row, the list goes under the label.
+    #[test]
+    fn a_long_default_interval_keeps_sync_every_and_its_longest_choice_whole() {
+        let (v, cfg, global) = (skills_view("o/a", vec![ok("x")]), source_cfg("o/a"), GlobalSettings::default());
+        let (sections, toggled) = (HashMap::from([(SectionKey::WhatToSync, false)]), HashSet::new());
+        let mut heights = HashSet::new();
+        for default in [Interval::new(1, Unit::Day), Interval::new(12, Unit::Hour)] {
+            for w in [344, 380, 420, 480, 560, 684, 900] {
+                let page = SourcePage { view: &v, source: &cfg, global: &global, default, now: NOW, toggled: &toggled, draft: None, sections: &sections };
+                let s = source_page(&page, w, &fit);
+                fits_in(&s, w);
+                let at = format!("at {w} with a default of {}", default.describe());
+                let (list, card) = (item(&s, id::EVERY), strip_of(&s));
+                let Look::Combo { items } = &list.look else { panic!("Sync every is not a list") };
+                let longest = items.iter().map(|i| fit(i, Font::Body, 0).0).max().unwrap();
+                assert!(list.at[2] - 44 >= longest, "{at}: the list is {} wide, too narrow for its longest choice ({longest} + 44)", list.at[2]);
+                let label = text_at(&s, SYNC_EVERY, (card[1], card[1] + card[3])).0;
+                assert!(label[2] >= fit(SYNC_EVERY, Font::Body, 0).0, "{at}: the label is cut off: {label:?}");
+                let [lx, ly, lw, lh] = label;
+                let [cx, cy, cw, ch] = list.at;
+                assert!(lx + lw <= cx || cx + cw <= lx || ly + lh <= cy || cy + ch <= ly, "{at}: the label {label:?} and the list {:?} overlap", list.at);
+                // A line may lie under the list, with some room between them.
+                let lines = s.decos.iter().filter_map(|d| match d {
+                    Deco::Fill { at, fill: Role::Divider, .. } if card[1] < at[1] && at[1] < card[1] + card[3] && at[1] > cy => Some(at[1]),
+                    _ => None,
+                });
+                assert!(lines.min().is_none_or(|line| line >= cy + ch + 8), "{at}: the list touches the line under it");
+                assert!(
+                    [id::EVERY, id::ENABLED, id::SYNC_SOURCE]
+                        .iter()
+                        .map(|&n| item(&s, n).at)
+                        .all(|[x, y, pw, ph]| { x >= card[0] + 16 && x + pw <= card[0] + card[2] - 16 && y >= card[1] && y + ph <= card[1] + card[3] }),
+                    "{at}: a control is outside the card {card:?}"
+                );
+                let tabbed: Vec<[i32; 2]> =
+                    s.items.iter().filter(|i| [id::EVERY, id::ENABLED, id::SYNC_SOURCE].contains(&i.id)).map(|i| [i.at[1], i.at[0]]).collect();
+                assert_eq!(tabbed.len(), 3, "{at}");
+                assert!(tabbed.windows(2).all(|pair| pair[0] < pair[1]), "{at}: Tab goes the way the eye does: {tabbed:?}");
+                heights.insert((default.describe(), card[3]));
+            }
+        }
+        let tallest = |default: &str| heights.iter().filter(|(d, _)| d == default).map(|&(_, h)| h).max();
+        assert!(tallest("12 hours") > tallest("1 day"), "only the long default needs the list under the label: {heights:?}");
+    }
+
+    #[test]
+    fn a_saved_source_gets_sync_now_in_its_interval_card_and_a_preview_does_not() {
+        use crate::app::DraftInput;
+        let (v, cfg) = (skills_view("o/a", vec![ok("x")]), source_cfg("o/a"));
+        let mut heights = HashSet::new();
+        for w in [300, 344, 380, 420, 480, 560, 612, 684, 760, 900] {
+            let s = page_of(&v, &cfg, &HashSet::new(), w);
+            fits_in(&s, w);
+            let card = strip_of(&s);
+            let parts = [item(&s, id::EVERY), item(&s, id::ENABLED), item(&s, id::SYNC_SOURCE)];
+            for part in parts {
+                let [x, y, pw, ph] = part.at;
+                assert!(
+                    x >= card[0] + 16 && x + pw <= card[0] + card[2] - 16 && y >= card[1] && y + ph <= card[1] + card[3],
+                    "at {w}: {} is not inside {card:?}: {:?}",
+                    part.id,
+                    part.at
+                );
+            }
+            let sync = parts[2];
+            assert_eq!((sync.text.as_str(), sync.enabled, sync.at[3]), ("Sync now", true, 32), "at {w}");
+            let Look::Combo { items } = &parts[0].look else { panic!("Sync every is not a list") };
+            let longest = items.iter().map(|i| fit(i, Font::Body, 0).0).max().unwrap();
+            assert!(parts[0].at[2] - 44 >= longest, "at {w}: Sync every is {} wide, too narrow for its longest choice ({longest} + 44)", parts[0].at[2]);
+            assert_eq!(sync.at[0] + sync.at[2], card[0] + card[2] - 16, "at {w}: the button is at the right end of the card");
+            assert!(!s.items.iter().any(|i| i.text == "Check now"), "at {w}: one name for syncing now");
+            // The controls are made, and so tabbed through, in the order the page lists them.
+            let tabbed: Vec<&Item> = s.items.iter().filter(|i| parts.iter().any(|part| part.id == i.id)).collect();
+            assert_eq!(tabbed.len(), 3, "at {w}");
+            let reads_on = |pair: &[&Item]| (pair[0].at[1], pair[0].at[0]) < (pair[1].at[1], pair[1].at[0]);
+            assert!(tabbed.windows(2).all(reads_on), "at {w}: Tab goes the way the eye does: {:?}", tabbed.iter().map(|i| (i.id, i.at)).collect::<Vec<_>>());
+            // Narrower than the narrowest page there is, the list may go under the label.
+            if w >= 344 {
+                heights.insert(card[3]);
+            }
+        }
+        assert_eq!(heights.len(), 3, "one row, two rows, and a row of its own for the button: {heights:?}");
+        let (narrow, wide) = (page_of(&v, &cfg, &HashSet::new(), 344), page_of(&v, &cfg, &HashSet::new(), 900));
+        assert!(item(&narrow, id::SYNC_SOURCE).at[1] > item(&narrow, id::ENABLED).at[1], "a narrow card puts the button last");
+        assert_eq!(item(&wide, id::SYNC_SOURCE).at[1], item(&wide, id::EVERY).at[1], "a wide card has everything in one row");
+
+        let settings = SourceConfig { enabled: false, ..SourceConfig::default() };
+        let input = std::sync::Arc::new(DraftInput { ticket: 1, request: 1, text: "team/tools".into(), settings: settings.clone() });
+        let draft = SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Reviewed(preview_snapshot(location_preview(false))) };
+        for w in [344, 900] {
+            let s = preview_page(&draft, w, &fit);
+            assert!(!s.items.iter().any(|i| i.id == id::SYNC_SOURCE), "an unsaved source has nothing to sync yet");
+            let card = strip_of(&s);
+            assert_eq!(card[3], if w == 900 { 56 } else { 113 }, "at {w}: a preview keeps the interval card it had");
+        }
+    }
+
+    #[test]
+    fn every_row_and_header_lights_up_the_area_it_is_centred_in() {
+        let mut v = four_types();
+        v.kinds[0].rows.push(edited("y"));
+        v.kinds[0].rows.push(ok("w"));
+        v.kinds[1].rows.push(edited("z"));
+        v.notes.push(crate::inventory::SummaryNote { kind: None, path: "AGENTS.md".into(), reason: "it is never synced".into() });
+        let cfg = source_cfg("o/a");
+        for w in [344, 900] {
+            for closed in [false, true] {
+                let mut sections: HashMap<SectionKey, bool> = [(SectionKey::WhatToSync, true), (SectionKey::NeverSynced, !closed)].into();
+                sections.extend(KINDS.into_iter().map(|kind| (SectionKey::Kind(kind), !closed)));
+                let s = page_with(&v, &cfg, &HashSet::new(), &sections, w);
+                // `row_pointer` looks a band up by its bottom edge.
+                assert!(s.row_bands.windows(2).all(|pair| pair[0].at[1] + pair[0].at[3] <= pair[1].at[1]), "at {w}: bands in order, apart: {:?}", s.row_bands);
+                // Where a band touches the corner of its card it is round like the card, and nowhere else. A band
+                // that is in no card is an open header's, which is round on its own.
+                let cards: Vec<Rect> = s.decos.iter().filter_map(|d| if let Deco::Fill { at, fill: Role::Card, .. } = d { Some(*at) } else { None }).collect();
+                let (mut in_cards, mut open_headers) = (0, 0);
+                for band in &s.row_bands {
+                    let [bx, by, bw, bh] = band.at;
+                    let Some(card) = cards.iter().find(|c| c[0] <= bx && bx + bw <= c[0] + c[2] && c[1] <= by && by + bh <= c[1] + c[3]) else {
+                        assert_eq!((band.round, bh), ((4, 4), section_height(true)), "at {w}: the band {:?} is in no card, so it is an open header's", band.at);
+                        open_headers += 1;
+                        continue;
+                    };
+                    let want = (if by == card[1] + 1 { 5 } else { 0 }, if by + bh == card[1] + card[3] - 1 { 5 } else { 0 });
+                    assert_eq!(band.round, want, "at {w}: the corners of the band {:?} in its card {card:?}", band.at);
+                    in_cards += 1;
+                }
+                assert!(in_cards > 0 && open_headers > 0, "at {w}: bands in cards: {in_cards}, open headers: {open_headers}; both kinds are on this page");
+                let band_of = |i: &Item| s.row_bands.iter().find(|b| b.at[1] <= i.at[1] + i.at[3] / 2 && i.at[1] + i.at[3] / 2 < b.at[1] + b.at[3]).copied();
+                for i in s.items.iter().filter(|i| matches!(i.look, Look::Section { .. } | Look::Row { .. })) {
+                    let band = band_of(i).unwrap_or_else(|| panic!("at {w}: {} ({:?}) lights nothing up", i.id, i.text)).at;
+                    let section = matches!(i.look, Look::Section { .. });
+                    let (above, below) = (i.at[1] - band[1], band[1] + band[3] - (i.at[1] + i.at[3]));
+                    if section {
+                        assert_eq!(above, below, "at {w}: {:?} is centred in its band {band:?} vs {:?}", i.text, i.at);
+                        // A closed header's card has a border of one line, which the band leaves alone.
+                        let at_right = band[0] + band[2] + 1 >= i.at[0] + i.at[2];
+                        assert!(band[0] <= i.at[0] + 1 && at_right, "at {w}: the band of {:?} spans all of the header", i.text);
+                    } else {
+                        assert_eq!((band[0], band[1], band[2]), (i.at[0], i.at[1], i.at[2]), "at {w}: a row lights up from its own top, edge to edge");
+                        assert!(band[3] >= i.at[3], "at {w}: and at least all of it");
+                        if band[3] == i.at[3] {
+                            assert_eq!(i.at[3], ROW_H);
+                        }
+                    }
+                }
+                for (n, switch) in s.items.iter().filter(|i| (id::KIND_SWITCH..id::KIND_SWITCH + 4).contains(&i.id)).enumerate() {
+                    let band = band_of(switch).unwrap_or_else(|| panic!("at {w}: the switch {n} is outside every band")).at;
+                    assert_eq!(switch.at[1] + switch.at[3] / 2, band[1] + band[3] / 2, "at {w}: switch {n} is centred in the band of its header");
+                }
+            }
+        }
     }
 
     /// Where a text between two heights is, whether it wraps, and its font, from the decorations or the controls.
@@ -3804,7 +4370,7 @@ pub(super) mod tests {
             look(1, Tone::Warn, Some(glyph::EDIT), everyday, Some(false));
             assert!(!has(&s, at(1, 2)) && !has(&s, at(1, 4)));
             assert_eq!(item(&s, at(1, 0)).text, format!("beta\nEdited on this PC\n{facts}\n{explanation}"));
-            assert_eq!(item(&s, at(2, 0)).at[1] - item(&s, at(1, 0)).at[1], ROW_H + 4);
+            assert_eq!(item(&s, at(2, 0)).at[1] - item(&s, at(1, 0)).at[1], ROW_H + 1, "a plain row's pitch is its height and the line under it");
             look(2, Tone::Off, None, vec![CopyLink, OnGitHub], None);
             look(3, Tone::Warn, Some(glyph::WARN), vec![Open, Preview, CopyPath], Some(true));
             assert_eq!(item(&s, at(3, 4)).text, "Keep my version");
@@ -3835,11 +4401,11 @@ pub(super) mod tests {
             let s = page_of(&v, &r, &none, w);
             fits_in(&s, w);
             assert_eq!(item(&s, id::EVERY).text, "Sync every\n2 hours");
-            assert_eq!(item(&s, id::CHECK_NOW).text, "Check now");
-            assert!(item(&s, id::CHECK_NOW).enabled);
-            let buttons: Vec<_> = s.items.iter().filter(|i| matches!(i.id, id::CHECK_NOW | id::MORE)).collect();
+            assert_eq!(item(&s, id::SYNC_SOURCE).text, "Sync now");
+            assert!(item(&s, id::SYNC_SOURCE).enabled);
+            let actions: Vec<_> = s.items.iter().filter(|i| matches!(i.id, id::MORE | id::EVERY | id::ENABLED | id::SYNC_SOURCE)).collect();
             let reading_order = |i: &Item| (i.at[1], i.at[0]);
-            assert!(reading_order(buttons[0]) < reading_order(buttons[1]), "source actions must tab in reading order at {w}");
+            assert!(actions.windows(2).all(|pair| reading_order(pair[0]) < reading_order(pair[1])), "source actions must tab in reading order at {w}");
             assert!(item(&s, id::PRIVATE).at[0] > 24);
             let mut tops: Vec<i32> = s.items.iter().map(|i| i.at[1]).collect();
             tops.dedup();
@@ -3852,14 +4418,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn check_now_needs_an_enabled_source_and_an_active_lane() {
+    fn sync_now_needs_an_enabled_source_and_an_active_lane() {
         let v = skills_view("o/a", vec![]);
         let mut source = source_cfg("o/a");
         source.types.set(SourceKind::Skills, false);
-        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::CHECK_NOW).enabled);
+        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::SYNC_SOURCE).enabled);
         source.types.set(SourceKind::Skills, true);
         source.enabled = false;
-        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::CHECK_NOW).enabled);
+        assert!(!item(&page_of(&v, &source, &HashSet::new(), 700), id::SYNC_SOURCE).enabled);
     }
 
     #[test]
@@ -4395,7 +4961,7 @@ pub(super) mod tests {
 
         let off = render(&draft);
         assert_eq!(item(&off, id::EVERY).text, "Sync every\nDefault (1 day)");
-        assert!(!off.items.iter().any(|i| i.id == id::CHECK_NOW));
+        assert!(!off.items.iter().any(|i| i.id == id::SYNC_SOURCE), "an unsaved source has nothing to sync yet");
         assert_eq!(item(&off, id::ENABLED).text, "Keep in sync: Off");
         assert!(matches!(item(&off, id::ENABLED).look, Look::Toggle { on: false }));
 

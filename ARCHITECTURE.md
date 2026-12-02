@@ -245,7 +245,7 @@ the engine runs each lane through the same typed pipeline as before, using a `Re
   and an unchanged source still costs one conditional request. These entries are scheduling data only: they own
   nothing and never decide an adoption, an update or a deletion. One goes when the lane gets a real record, and it is
   ignored and dropped at the next save when the lane's location changed or the lane is no longer configured.
-- **Check now** verifies and syncs only the saved source's active lanes. It is disabled for a paused source or one with no active lanes, and absent on a draft. The queue and worker both check the selected source's identity, active lanes and effective folder rules against reloaded settings. Turning on a single type queues only its lane, even when the lane ID is also the source ID. A scoped report leaves neighboring rows and the watcher's global look alone.
+- **Sync now on a source's page** (the button in its **Sync every** card and the same entry in **More**; the **Sync now** at the top of the window is the global command) verifies and syncs only the saved source's active lanes. It is disabled for a paused source or one with no active lanes, and absent on a draft. The queue and worker both check the selected source's identity, active lanes and effective folder rules against reloaded settings. Turning on a single type queues only its lane, even when the lane ID is also the source ID. A scoped report leaves neighboring rows and the watcher's global look alone.
 - Both writable stages (local verification and sync) check for interrupted work under `engine.lock` before recovery runs. A scoped check refuses any pending Skills change: its marker does not record the repository, branch and folder where the change began. It also refuses loose-file recovery outside the selected source or lane. **Sync now** can finish global recovery before checking all enabled sources. Only a completed global look at the disk acknowledges the home watcher's state stamp; a scoped check followed by a settings reload or scheduling decision does not.
 - Scheduling is per source: a due lane, or `Which::One` with the source ID or a file lane's ID,
   checks every lane of that source, plugins included. `Which::One` with a plugin lane's ID (as `tss resolve` and the
@@ -711,7 +711,7 @@ everything they show.
   After the popup returns, the window looks up the repository and skill again before acting: a refresh can reorder
   the rows or remove a command while the menu is open. Keyboard focus returns by skill identity rather than by the
   old row index.
-  Navigation entries paint their full width. For source items, the page also supplies the bounds between row dividers, including expanded details. The panel paints one hover background behind every control in the row; crossing from the heading to an action changes the action under the pointer, not the row highlight or click targets. Only the old and new row bounds need repainting.
+  Navigation entries paint their full width. For a source's page, the `Surface` also lists the areas that light up (`row_bands`, in order and never overlapping): one per item row, with its expanded details, and one per section header. A plain row is one 44-DIP control that is exactly its area, so its content is centred in what lights up. Each area carries the radius of its two ends: the first and last row of a card follow the card's rounded corners, and the others are square where they meet the next row (`RowBand::corners_of` gives a control only the corners it reaches, so a pressed row is as round as a lit one). The panel paints the one hover background behind every control in the area; crossing from the heading to an action changes the action under the pointer, not the row highlight or click targets. Only the old and new area bounds need repainting.
 - **`paint.rs`** draws each paint into one off-screen bitmap and copies it to the screen at once, so nothing flickers.
   Rounded boxes are anti-aliased by hand (GDI cannot); text is drawn by GDI with ClearType. Positions are in DIPs and
   become pixels at the window's DPI. A control has no background of its own: it asks its parent to draw what is under
@@ -719,7 +719,7 @@ everything they show.
   draws five overlapping mountain layers against a flat sky. Each ridge has its own peaks and slopes. The picture
   is positioned relative to the band, not to the control being repainted, so the ridges and scattered glyphs line up
   behind the controls. The glyphs blend into the sky through small grayscale masks from the same icon font
-  as the lists. Each glyph and tilt is rasterized once per DPI; closing the window releases the masks.
+  as the lists. Each glyph, tilt and size is rasterized once per DPI; closing the window releases the masks.
   Text in a clear ink is not drawn.
 - **`theme.rs`** holds the Windows 11 light and dark colours and the high contrast colours. It follows the app mode the
   user chose in Windows (`AppsUseLightTheme`) and the accent colour, as the seven shades Windows derives from it
@@ -749,7 +749,7 @@ everything they show.
   shows a chevron, an icon, then its title. Type sections show detected counts, including zero and Sync off, and
   their section text spells out the count, type state and expanded/collapsed state. A collapsed type that is on and
   has something needing the user (an item needing attention or a plugin awaiting approval, as on its chip in the
-  sources list) shows a warning after its title, and its section text adds "Needs your attention." A collapsed disclosure has the same 56-DIP hit area as a single schedule card; opening it leaves a compact heading above the contents.
+  sources list) shows a warning after its title, and its section text adds "Needs your attention." A collapsed section is a card of its own, 56 DIPs high like a single schedule card, with a hover area inside its border; opening it leaves a compact heading above the contents. Each type's header also holds an On/Off switch at its right end. It is the same setting as the type's choice in **What to sync**: `page::type_switch` gives the same `SourceEdit::Type(kind, Some(on))` as choosing On or Off there, and both controls are built from the one snapshot after the edit, so they cannot disagree. It is as editable as the list (not while a preview is being read or saved). A saved source's interval card also holds the source's **Sync now** (one row when wide, beside the interval or on a row of its own when narrow; where a long default leaves the label and the list no room side by side, the list goes under its label, as in Settings); a preview has none.
 - **`window.rs`** is the main window: the header band at the top, the repositories down the left, the page on the
   right. The main view, **Show changes** and **Preview** share a 90-DIP band (`HERO_H` in `page.rs`), up from
   72 DIPs without enlarging the controls. Both `page::backdrop` and `page::diff_backdrop` draw `page::band` in the
@@ -798,10 +798,29 @@ call that runs a message loop (a question, the tray menu, `DestroyWindow`).
 
 The main header (`page::hero`) holds the tray status logo, a title, the line under it and **Sync now**. The logo
 shows the app's health; the check-dots in the list show the status of individual entries. The four type glyphs form
-a faint pattern in four staggered rows of sky (`page::monogram`). All three headers leave the full height clear from
-the left edge to 16 DIPs past the wider visible line of text. A mark too close to a button or ridge is left out whole,
-without moving its neighbours. The ridge check uses the same five hill profiles as the painter, at their maximum wave
-height across the stamp, with room for pixel rounding and the soft ridge edges. The marks are decorations, not controls.
+a faint pattern in the sky (`page::monogram`): three staggered rows of full-size marks and, under them, one straight
+line of smaller marks along the bottom of the band. Each row starts with a mark in a column along the left edge, so
+the pattern also runs over and beside the logo and heading, like an outline. Each header lists what the marks must
+keep clear of: the logo, every button, and each line of lettering by its measured ink (`Out::ink`), which also frees
+the space beside a shorter line. A full-size mark whose ink would come within 5 DIPs of any of them is left out whole;
+a small one needs 3. The rows, line, step, jitter, kinds and tilts do not depend on the text, so longer text only
+removes marks and never moves a neighbour.
+
+The bottom line exists because the far-left mountains leave only about 15 DIPs of sky under the lettering, and a
+full-size mark with its clearances needs about 23. Its marks are the same four glyphs at icon size 8 (about 10 by 9
+pixels of ink at 100% scale, against 14 by 13), in 12 DIP stamps on one height (70 DIPs down), 24 DIPs apart, the
+first one 6 DIPs from the left edge, with no jitter, so it reads as a line. It runs under the logo and the caption
+(or Back) and stops where the mountains rise, by the same ridge check as the rows but with no spare room: the stamp
+is bigger than its ink, which leaves a bare pixel. A test checks that on real pixels across window widths and every
+DPI from 96 to 192, and icon size 9 fails it, so 8 is the largest size that fits. In a narrow Show changes, the
+sentence moves down under the choices and is in the line's way, so the marks under it are left out.
+
+In Show changes and Preview, Back keeps a 12 DIP margin from the left edge and its own 5 DIP clearance, so those two
+headers have no column of full-size marks down the left edge (at most one, at the top, where it clears Back); the
+bottom line still runs under Back, and their top row and the space beside the text still get marks. The ridge check,
+which also leaves a mark out, uses the same five hill profiles as the painter, at their maximum wave height across the
+stamp, with room for pixel rounding and the soft ridge edges (none for the bottom line). The marks are decorations,
+not controls.
 
 The band's title says how everything is in one line, the worst first: a problem of the app, sources that can't be read,
 items that need you, sources that need you, the first check still to come, or all up to date. The line under it says

@@ -30,7 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::control::{self, BN_CLICKED, CBN_SELENDOK, RowCmd, Surface};
 use super::dialogs::{self, Ask, Check, Field};
-use super::page::{self, CUSTOM, DiffView, Fit, HERO_H, Hit, MIN_LIST_W, NAV_W, Page, Part, Report, SYNC_TIP, SettingsPage, SourcePage, SplitKey, id};
+use super::page::{
+    self, CUSTOM, DiffView, Fit, HERO_H, Hit, MIN_LIST_W, NAV_W, Page, Part, Report, SYNC_SOURCE_TIP, SYNC_TIP, SettingsPage, SourcePage, SplitKey, id,
+};
 use super::paint::{self, Font, Rect, glyph};
 use super::shell::{self, Snapshot};
 use super::theme::{self, Role};
@@ -115,6 +117,8 @@ struct Win {
     focus: HWND,
     /// The Sync now button that has its tooltip.
     tipped: HWND,
+    /// The Sync now button of the source page that has its tooltip; null while no source page shows one.
+    tipped_source: HWND,
 }
 
 thread_local! {
@@ -350,6 +354,7 @@ pub fn open() {
         startup: None,
         focus: null_mut(),
         tipped: null_mut(),
+        tipped_source: null_mut(),
     };
     STATE.with(|s| *s.borrow_mut() = Some(state));
     WINDOW.with(|w| w.set(hwnd));
@@ -567,7 +572,10 @@ fn render(hwnd: HWND) {
         let px = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
         (px * 96 + dpi as i32 - 1) / dpi as i32
     };
-    let Some((plan, diff, hero)) = with_state(|st| (lay_out(st, requested_list_width(), w, h, bar, &fit), st.diff.is_some(), st.p.hero)) else { return };
+    let Some((plan, diff, hero, view)) = with_state(|st| (lay_out(st, requested_list_width(), w, h, bar, &fit), st.diff.is_some(), st.p.hero, st.p.page))
+    else {
+        return;
+    };
     let switched = DIFF_MODE.with(|d| d.replace(diff)) != diff;
     for (panel, part) in plan {
         match part {
@@ -590,6 +598,11 @@ fn render(hwnd: HWND) {
     let sync = control::child(hero, id::SYNC);
     if !sync.is_null() && with_state(|st| std::mem::replace(&mut st.tipped, sync)).is_some_and(|before| before != sync) {
         control::tip(sync, SYNC_TIP);
+    }
+    // The page keeps this button while it shows a source, so it is told once; a page without one resets the memory.
+    let own = control::child(view, id::SYNC_SOURCE);
+    if with_state(|st| std::mem::replace(&mut st.tipped_source, own)).is_some_and(|before| before != own) && !own.is_null() {
+        control::tip(own, SYNC_SOURCE_TIP);
     }
 }
 
@@ -949,6 +962,18 @@ fn set_enabled(toggle: HWND) {
     refresh();
 }
 
+/// A type's switch in its section's header: what choosing On or Off in its "What to sync" list does.
+fn type_switch(hwnd: HWND, n: i32, toggle: HWND) {
+    let on = unsafe { SendMessageW(toggle, BM_GETCHECK, 0, 0) } != 0;
+    let Some(edit) = page::type_switch(n, on) else { return };
+    if let Some(draft) = current_draft() {
+        let _ = shell::edit_draft(draft.input.ticket, |settings| edit.apply(settings));
+    } else if let Some(source) = shown_source(|s, _| s.id.clone()) {
+        let _ = shell::edit_source(&source, |s| edit.apply(s));
+    }
+    update(hwnd);
+}
+
 /// A "What to sync" choice on a source's page: a type, or repository-specific items.
 fn source_choice(hwnd: HWND, n: i32, combo: HWND) {
     if let Some(draft) = current_draft() {
@@ -1082,7 +1107,7 @@ fn more(hwnd: HWND, button: HWND) {
     let Some(source) = shown_source(|s, _| s.clone()) else { return };
     let mut items = Vec::new();
     if shown_check_id().is_some() {
-        items.push(page::CHECK_NOW);
+        items.push(page::SYNC_NOW);
     }
     items.push(ON_GITHUB);
     if source.lanes.id(SourceKind::Skills).is_some() {
@@ -1094,7 +1119,7 @@ fn more(hwnd: HWND, button: HWND) {
         return;
     }
     match items[chosen] {
-        page::CHECK_NOW if shown_check_id().as_ref() == Some(&source.id) => {
+        page::SYNC_NOW if shown_check_id().as_ref() == Some(&source.id) => {
             shell::want(Job::check_source(source.id));
         }
         ON_GITHUB => open_on_github(&page::lane_config(&source, SourceKind::Skills, &source.id)),
@@ -1607,12 +1632,13 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             id::NAV_ACTIVITY => go(hwnd, Some(Page::Activity)),
             id::NAV_SETTINGS | id::OPEN_SETTINGS => go(hwnd, Some(Page::Settings)),
             id::MORE => more(hwnd, ctl),
-            id::CHECK_NOW => {
+            id::SYNC_SOURCE => {
                 if let Some(id) = shown_check_id() {
                     shell::want(Job::check_source(id));
                 }
             }
             id::ENABLED => set_enabled(ctl),
+            n if (id::KIND_SWITCH..id::KIND_SWITCH + 4).contains(&n) => type_switch(hwnd, n, ctl),
             id::APP_AUTO => {
                 let on = unsafe { SendMessageW(ctl, BM_GETCHECK, 0, 0) } != 0;
                 set_app_update(|prefs| prefs.enabled = on);

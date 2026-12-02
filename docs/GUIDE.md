@@ -103,7 +103,8 @@ allows the same current-or-historical adoption checks.
 
 4. Review the source page. Its type sections show detected counts, including zero and types set to **Sync off**;
    plugin rows include their declared details. Preview rows have no local status or repair actions, and links use the
-   discovered GitHub paths. The **Sync every**, **Keep in sync**, **What to sync** and folder-rule settings remain
+   discovered GitHub paths. The **Sync every**, **Keep in sync**, **What to sync** (and each type's switch) and
+   folder-rule settings remain
    editable. **Keep in sync** starts off while you review. **What to sync** is open by default; content sections
    start collapsed. **What to sync** can also collapse; its type icons are solid when on and dimmed when off, with
    adjacent text spelling out each type's state. A collapsed type with something that needs you shows a warning after
@@ -411,8 +412,14 @@ mountains and **Sync now** change colour with it. The heading and the choices in
 Blue and other accents use brighter, more vivid shades in dark mode.
 
 The logo beside the main heading matches the [tray icon](#the-tray-icon) in both colour and fill, and changes with
-it. Faint, tilted icons for skills, agents, instructions and plugins fill the open sky in staggered rows. They start
-past the longer line of the heading and stay clear of every ridge and button. Longer text leaves room for fewer icons.
+it. Faint, tilted icons for skills, agents, instructions and plugins fill the open sky in staggered rows. They also run
+along the left edge and above and beside the logo and the heading, like an outline around them, and they keep a small
+gap from the logo, the text, the buttons and the mountains. Longer text only removes icons; none of the others move.
+Under the logo and the text there is room for only one row of small icons, so a single tidy line of them, about a third
+smaller than the others, runs along the bottom of the band from the left edge to where the mountains rise. In
+**Show changes** and **Preview** there is no room left of **Back**, so the larger icons run along the top and in the
+space beside the text, and the bottom line still passes under **Back**. In a narrow **Show changes** window the line
+under the skill's name moves down under the choices, and the bottom line leaves that stretch empty.
 In Windows high contrast, the band uses the system window colour with a line
 in the system text colour. The artwork is hidden, and **Sync now** uses the system highlight and text colours.
 
@@ -427,7 +434,7 @@ enabled source at once. Items you edited or deleted are never replaced without a
 
 Down the left are your sources, then **Add source**, **Activity** and **Settings**. Each source uses one line: its status mark, repository name and type counts. A type that is off is dimmed; a type that needs you has an amber warning. If not every count fits, a chip such as "+2" stands for the remaining types and warns if any of them need you. A narrow list shortens the owner, then the repository name. An extra status word appears only when needed and there is room. Hover over the row or use a screen reader for the full repository, branch, folder, type counts and status.
 
-Hovering highlights the whole row in the sidebar, in a source's item list and in the file lists in **Show changes** and **Preview**. The highlight stays on an item as you move across its name, status, buttons or expanded details. Hovering alone does not select it or run an action.
+Hovering highlights the whole row in the sidebar, in a source's item list, over a section's header and in the file lists in **Show changes** and **Preview**. The lit area runs edge to edge inside its card, what the row shows is centred in it, and the first and last rows follow the card's rounded corners. The highlight stays on an item as you move across its name, status, buttons or expanded details. Hovering alone does not select it or run an action.
 
 Drag the thin divider between the list and the page to see more of a long name. The line lights up and widens when you hover or drag. Or Tab to **Resize list** and use Left or Right to move it
 8 pixels at 100% display scale (hold Shift for 32); Home and End go to the narrowest and widest list. The list keeps at least 160 pixels and
@@ -437,22 +444,34 @@ number in `window.txt`). Hovering alone does not resize either pane.
 - **A source:** its location (with a **Private** label when it is read with your token), the folder and branch, and
   when it was last checked.
   - When it can't be read, a box says why, with **Try again** and **Open Settings** (where the GitHub sign-in is).
-  - **Check now** checks only this saved source and only the types turned on for it. If the source is paused or all its types are off, the button is disabled and **More** does not offer it. If a skill change was interrupted, the app cannot tell for certain which source started it, so even that source's check must wait. A check also stops if recovery would change another source's agent or instruction file. Choose **Sync now** in the header to finish recovery and check all enabled sources.
   - **Sync every** sets how often this source syncs: **Default** (the interval in Settings), a common interval, or **Custom…**.
   - **Keep in sync** off pauses it: it is not checked, and nothing it installed is changed.
+  - **Sync now**, at the right end of the same card, syncs only this saved source and only the types turned on for it.
+    Rest the mouse on it to see that; the **Sync now** at the top of the window syncs every enabled source. A narrower
+    window puts it beside the interval list, and a narrow one gives it a row of its own. In the narrowest window, a
+    long default such as **Default (30 minutes)** moves the interval list under its label, so that nothing is cut off.
+    If the source is paused or all its types are off, the button is disabled and **More** does not offer it. A preview
+    has no button, because nothing is saved yet. If a skill change was interrupted, the app cannot tell for certain
+    which source started it, so even that source's sync must wait. It also stops if recovery would change another
+    source's agent or instruction file. Choose **Sync now** at the top of the window, which syncs every source, to
+    finish recovery and check all enabled sources.
   - On a saved source, **What to sync** starts collapsed and the content sections (including **Never synced**, when
     present) start expanded. The app remembers sections you open or close for that source until you quit.
   - **What to sync** has a choice per type, **Default (On)** or **Default (Off)** to follow Settings, or **On** or
     **Off** for this source only; **Repository-specific skills and agents** (**Default**, **Include** or **Skip**); and
     **Folder rules…**, which asks for folder names this source should also skip and names it should never skip. See
     [What a source finds](#what-a-source-finds).
-  - The **More** button holds **Check now** (all of the source's types at once), **Open on GitHub**, **Open skills
+  - The **More** button holds **Sync now** (all of the source's types at once, the same as the button in the card), **Open on GitHub**, **Open skills
     folder** (when the source syncs skills) and **Remove source…**. Removing stops the whole source, every type.
     When it syncs skills, it asks whether to leave its files installed (they become yours) or to delete its skills too
     (skills you edited are kept, and files you added stay where they are); agents, instruction files and plugins stay
     installed either way.
 - **What it holds,** grouped under **Skills**, **Agents**, **Instructions** and **Plugins**. Each type shows its
-  detected count, including zero; a type that is off also says **Sync off**. Sections can be expanded or collapsed.
+  detected count, including zero; a type that is off also says **Sync off**. Sections can be expanded or collapsed; a
+  collapsed one is a white card of its own, like the **Sync every** card above it, and an open one is a plain heading
+  above its items. Each type's header has an **On** or **Off** switch at its right end. It is the same setting as
+  that type's choice in **What to sync**, so the two always agree: switching it sets **On** or **Off** for this
+  source, and **Default** is chosen in **What to sync**.
   Type-section text names the type, its detected count and expanded/collapsed state. **What to sync** also collapses;
   its type icons, solid when on and dimmed when off, are paired with adjacent text spelling out each type's state. A
   collapsed type with something that needs you shows a warning after its name. Under each open

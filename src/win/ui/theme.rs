@@ -505,7 +505,7 @@ mod tests {
     /// The band with the type icons on it.
     fn marked_band(w: i32) -> Vec<control::Deco> {
         let mut decos = page::band(w).to_vec();
-        decos.extend(page::monogram(w, 0, &[]));
+        decos.extend(page::monogram(w, &[]));
         decos
     }
 
@@ -960,17 +960,20 @@ mod tests {
         for look in [Look { mode: Mode::Light, ramp: RAMPS[5] }, Look { mode: Mode::Dark, ramp: RAMPS[1] }] {
             set(Some(look));
             let sky = color(Role::Band) & WHITE;
-            for dpi in [96, 120, 144, 168] {
+            for dpi in [96, 108, 120, 132, 144, 168, 192] {
                 let px = |dip| scale(dip, dpi);
                 let at = [0, 0, px(w), px(page::HERO_H)];
                 let (plain, marked) = (render_band(w, dpi, at), render(&marked_band(w), dpi, at));
-                for mark in page::monogram(w, 0, &[]) {
+                for mark in page::monogram(w, &[]) {
                     let control::Deco::BandPrint { at: [x, y, mw, mh], .. } = mark else { panic!("no backing shapes") };
                     let mut strokes = 0;
                     for py in px(y) - 1..=px(y + mh) {
                         for xx in px(x) - 1..=px(x + mw) {
                             let i = (py * at[2] + xx) as usize;
-                            assert_eq!(plain[i], sky, "{look:?}, {dpi} DPI: {mark:?} touches a hill at pixel ({xx},{py})");
+                            // The stamp of a small mark of the bottom line is allowed to touch the lowest ridge; its ink is not.
+                            if mw == 16 {
+                                assert_eq!(plain[i], sky, "{look:?}, {dpi} DPI: {mark:?} touches a hill at pixel ({xx},{py})");
+                            }
                             if plain[i] != marked[i] {
                                 assert!(distance(plain[i], marked[i]) < 180, "{look:?}: an opaque stroke");
                                 strokes += 1;
@@ -985,33 +988,132 @@ mod tests {
         paint::release();
     }
 
+    // The hills keep their shape from the right edge, so a run of widths as long as the spacing of the bottom line (24 DIPs)
+    // meets the line's last marks at every distance from the ridges; every DPI is tried at a few widths.
     #[test]
-    fn sky_pattern_leaves_the_area_above_and_below_the_actual_lettering_untouched() {
-        let saved = set(Some(Look { mode: Mode::Light, ramp: BLUE }));
+    fn the_bottom_line_leaves_a_whole_bare_pixel_between_its_ink_and_every_mountain_at_every_width_and_dpi() {
+        let saved = set(Some(Look { mode: Mode::Light, ramp: RAMPS[5] }));
+        let sky = color(Role::Band) & WHITE;
+        let sweep = (640..=663).chain(1377..=1400).flat_map(|w| [96, 120, 144, 192].map(|dpi| (w, dpi)));
+        for (w, dpi) in sweep.chain((96..=192).flat_map(|dpi| [641, 863, 1021].map(|w| (w, dpi)))) {
+            let (width, height) = (scale(w, dpi) as usize, scale(page::HERO_H, dpi) as usize);
+            let at = [0, 0, width as i32, height as i32];
+            let (plain, marked) = (render_band(w, dpi, at), render(&marked_band(w), dpi, at));
+            let line_top = scale(70, dpi) as usize;
+            let mut low_ink = 0;
+            for i in (0..plain.len()).filter(|&i| plain[i] != marked[i]) {
+                let (x, y) = (i % width, i / width);
+                low_ink += usize::from(y >= line_top);
+                for ny in y.saturating_sub(1)..(y + 2).min(height) {
+                    for nx in x.saturating_sub(1)..(x + 2).min(width) {
+                        assert_eq!(
+                            plain[ny * width + nx],
+                            sky,
+                            "{w} DIPs at {dpi} DPI: the ink at pixel ({x},{y}) has a mountain pixel at ({nx},{ny}) next to it"
+                        );
+                    }
+                }
+            }
+            assert!(low_ink >= 100, "{w} DIPs at {dpi} DPI: only {low_ink} pixels of ink in the bottom line");
+        }
+        set(saved);
+        paint::release();
+    }
+
+    #[test]
+    fn sky_pattern_keeps_a_gap_around_the_real_logo_lettering_and_buttons_and_runs_left_of_the_logo() {
+        let looks = [Look { mode: Mode::Light, ramp: BLUE }, Look { mode: Mode::Dark, ramp: BLUE }];
+        let saved = set(Some(looks[0]));
         let diff = page::tests::diff_of("before", "after");
         let preview = page::DiffView { preview: true, skill: "Long skill name ".repeat(10), ..diff.clone() };
         let main = page::hero_of(&[], None, "", false, 0);
-        for (w, dpi) in [(641, 120), (979, 144)] {
+        for (look, (w, dpi)) in looks.into_iter().flat_map(|look| [(641, 96), (641, 120), (979, 144), (979, 192)].map(move |case| (look, case))) {
+            set(Some(look));
+            let (mode, sky) = (look.mode, color(Role::Band) & WHITE);
             let fit = |s: &str, font, width| paint::measure(s, font, width, dpi);
             let l = page::diff_layout(w, 500, page::NAV_W);
             let band = page::band(w);
-            let (width, height) = (scale(w, dpi), scale(page::HERO_H, dpi));
-            let at = [0, 0, width, height];
-            for head in [page::hero(&main, crate::board::Health::Ok, true, w, &fit), page::diff_head(&diff, &l, &fit), page::diff_head(&preview, &l, &fit)] {
+            let (width, height, gap) = (scale(w, dpi) as usize, scale(page::HERO_H, dpi) as usize, scale(4, dpi) as usize);
+            let at = [0, 0, width as i32, height as i32];
+            let heads = [
+                ("hero", page::hero(&main, crate::board::Health::Ok, true, w, &fit)),
+                ("diff header", page::diff_head(&diff, &l, &fit)),
+                ("preview header", page::diff_head(&preview, &l, &fit)),
+            ];
+            for (what, head) in heads {
+                let (marks, others): (Vec<_>, Vec<_>) = head.decos.into_iter().partition(|d| matches!(d, control::Deco::BandPrint { .. }));
+                // The sky with what the pattern must keep away from: the logo, every line of words, the choices and Back.
                 render(&band[..1], dpi, at);
+                control::draw(&others);
                 for i in &head.items {
-                    if let control::Look::Text { font, ink, flags } = i.look {
-                        paint::text(i.at, &i.text, font, ink, flags);
+                    match i.look {
+                        control::Look::Text { font, ink, flags } => paint::text(i.at, &i.text, font, ink, flags),
+                        control::Look::Button { .. } => paint::fill(i.at, 0, Role::Text, Role::None),
+                        _ => {}
                     }
                 }
-                let last_ink = paint::pixels().chunks_exact(width as usize).filter_map(|row| row.iter().rposition(|p| *p != WHITE)).max().unwrap();
+                let ink: Vec<bool> = paint::pixels().iter().map(|p| *p != sky).collect();
+                // The gap is only proved if the words and the chevron really are in the ink map.
+                let inked = |[x, y, w, h]: paint::Rect| {
+                    let across = scale(x, dpi) as usize..(scale(x + w, dpi) as usize).min(width);
+                    (scale(y, dpi) as usize..(scale(y + h, dpi) as usize).min(height))
+                        .flat_map(|py| across.clone().map(move |px| py * width + px))
+                        .filter(|&i| ink[i])
+                        .count()
+                };
+                let words = head.items.iter().filter(|i| matches!(i.look, control::Look::Text { .. })).map(|i| (i.at, format!("{:?}", i.text)));
+                let drawn = others.iter().filter_map(|d| match d {
+                    control::Deco::Text { at, .. } | control::Deco::Glyph { at, .. } => Some((*at, format!("{d:?}"))),
+                    _ => None,
+                });
+                for (at, name) in words.chain(drawn).filter(|(at, _)| at[1] < page::HERO_H) {
+                    assert!(inked(at) >= 8, "{what}, {mode:?} at {w} DIPs, {dpi} DPI: {name} left no ink in {at:?}, so the gap around it was not tested");
+                }
                 let plain = render(&band, dpi, at);
-                let marks: Vec<_> = head.decos.into_iter().filter(|d| matches!(d, control::Deco::BandPrint { .. })).collect();
-                control::draw(&marks);
-                let drawn = paint::pixels();
-                let quiet = (last_ink + scale(12, dpi) as usize).min(width as usize);
-                for (before, after) in plain.chunks_exact(width as usize).zip(drawn.chunks_exact(width as usize)) {
-                    assert!(before[..quiet] == after[..quiet], "at {dpi} DPI the pattern encroached on the words ending at pixel {last_ink}");
+                let tile = (scale(24, dpi) as usize..scale(64, dpi) as usize, scale(25, dpi) as usize..scale(65, dpi) as usize);
+                let logo_ink = (0..ink.len()).filter(|&i| ink[i] && tile.0.contains(&(i % width)) && tile.1.contains(&(i / width))).count();
+                let (small, big): (Vec<_>, Vec<_>) =
+                    marks.into_iter().partition(|d| matches!(d, control::Deco::BandPrint { art: paint::BandArt::Mark { size: 8, .. }, .. }));
+                // The upper rows keep 4 DIPs of bare pixels from the real ink; the small marks of the bottom line keep 3, rounded up.
+                let (mut printed, mut left_of_logo, mut line) = (0, false, Vec::new());
+                for (group, gap, is_line) in [(&big, gap, false), (&small, (3 * dpi as usize).div_ceil(96), true)] {
+                    render(&band, dpi, at);
+                    control::draw(group);
+                    for (i, (before, after)) in plain.iter().zip(&paint::pixels()).enumerate() {
+                        if before == after {
+                            continue;
+                        }
+                        let (x, y) = (i % width, i / width);
+                        printed += 1;
+                        left_of_logo |= x < tile.0.start;
+                        if is_line {
+                            line.push((x, y));
+                        }
+                        let near = (y.saturating_sub(gap)..(y + gap + 1).min(height))
+                            .any(|ry| (x.saturating_sub(gap)..(x + gap + 1).min(width)).any(|rx| ink[ry * width + rx]));
+                        assert!(
+                            !near,
+                            "{what}, {mode:?} at {w} DIPs, {dpi} DPI: the pattern at pixel ({x},{y}) is within {gap} pixels of the logo, the words or a button"
+                        );
+                    }
+                }
+                assert!(printed > 0, "{what}, {mode:?} at {w} DIPs, {dpi} DPI: no pattern");
+                // The bottom line runs under the logo or Back, and under the first 100 DIPs of the sentence where that is beside the choices.
+                let under = |from: i32, to: i32| {
+                    let across = scale(from, dpi) as usize..scale(to, dpi) as usize;
+                    line.iter().any(|(x, y)| across.contains(x) && *y >= scale(68, dpi) as usize)
+                };
+                let sentence = head.items.iter().find(|i| matches!(i.look, control::Look::Text { font: paint::Font::Caption, .. })).map_or([0; 4], |i| i.at);
+                assert!(
+                    under(if what == "hero" { 24 } else { 12 }, if what == "hero" { 64 } else { 44 }),
+                    "{what}, {mode:?} at {w} DIPs, {dpi} DPI: nothing is printed under the logo or Back"
+                );
+                if sentence[1] + sentence[3] <= 67 {
+                    assert!(under(sentence[0], sentence[0] + 100), "{what}, {mode:?} at {w} DIPs, {dpi} DPI: nothing is printed under the sentence");
+                }
+                if what == "hero" {
+                    assert!(left_of_logo, "{mode:?}, {dpi} DPI: nothing is printed left of the logo");
+                    assert!(logo_ink * 2 > tile.0.len() * tile.1.len(), "{mode:?}, {dpi} DPI: the logo was not drawn, so its clearance was not tested");
                 }
             }
         }
@@ -1022,11 +1124,11 @@ mod tests {
     #[test]
     fn all_four_types_print_distinct_complete_silhouettes_in_both_orientations() {
         let saved = set(Some(Look { mode: Mode::Light, ramp: BLUE }));
-        for dpi in [96, 120, 144, 192] {
+        for dpi in [96, 108, 120, 132, 144, 168, 192] {
             let full = [0, 0, 32, 32];
             let mut prints = Vec::new();
             let mut seen = Vec::new();
-            for mark in page::monogram(1400, 0, &[]) {
+            for mark in page::monogram(1400, &[]) {
                 let control::Deco::BandPrint { at: [_, _, w, h], art } = mark else { unreachable!() };
                 if seen.contains(&art) {
                     continue;
@@ -1040,10 +1142,13 @@ mod tests {
                 let mask = stamp(full);
                 assert!(count(&mask) >= 12);
                 assert!(!prints.contains(&mask), "missing or unrotated {art:?} at {dpi} DPI");
-                assert_eq!(count(&stamp([9, 9, w, h])), count(&mask), "{art:?} cropped at {dpi} DPI");
+                // A stamp at whole DIPs lands on a different part of a pixel at a fractional scale.
+                for origin in [7, 8, 9] {
+                    assert_eq!(count(&stamp([origin, 9, w, h])), count(&mask), "{art:?} cropped at {dpi} DPI, {origin} DIPs in");
+                }
                 prints.push(mask);
             }
-            assert_eq!(seen.len(), 8, "all four type glyphs, tilted both ways");
+            assert_eq!(seen.len(), 16, "all four type glyphs, tilted both ways, at two sizes");
         }
         set(saved);
         paint::release();
@@ -1056,8 +1161,8 @@ mod tests {
             let (width, height) = (scale(w, dpi), scale(page::HERO_H, dpi));
             let decos = marked_band(w);
             let whole = render(&decos, dpi, [0, 0, width, height]);
-            // Repaint where the hills climb, then a smaller rectangle among the tall hills at the right.
-            for (inset, span, oy) in [(370, 180, 3), (220, 140, 9)] {
+            // Repaint where the hills climb, a smaller rectangle among the tall hills at the right, then the bottom line.
+            for (inset, span, oy) in [(370, 180, 3), (220, 140, 9), (w - 100, 90, 60)] {
                 let (ox, pw) = (width - scale(inset, dpi) + 1, scale(span, dpi));
                 let child = render(&decos, dpi, [ox, oy, pw, height - oy]);
                 for (i, row) in child.chunks_exact(pw as usize).enumerate() {

@@ -1491,7 +1491,8 @@ function Test-Unchanged($Before, $After, [IntPtr]$Window, [string]$State, [objec
     Check "${State}: $What looks the same as before" ($n -eq 0) $(if ($n -lt 0) { 'the two pictures are not the same size' } else { "$n pixels of $($Part[0])/$($Part[1]) changed" })
 }
 
-# Sample the clear sky beside the title, the far hill, and the content 6 DIPs below the band.
+# Sample the clear sky in the narrow gap between the logo (or the Back button) and the lettering, where no glyph can fit,
+# the far hill, and the content 6 DIPs below the band.
 function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [string]$Mode, [bool]$HighContrast) {
     $what = "${State}: the header band"
     $l = Find-Ui $Window $Left[0] $Left[1]
@@ -1518,6 +1519,9 @@ function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [str
     $size = [math]::Max(2, (& $px 4))
     $margin = & $px 6
     $x = $pb[0] + $margin
+    # Middle of the gap between the logo (right edge 64 DIPs) and the lettering (from 78), or between Back (right edge 44)
+    # and the lettering (from 56): too narrow for a glyph and the gap it keeps, so only bare sky is there.
+    $gapX = $pb[0] + (& $px $(if ($hero) { 71 } else { 50 }))
     $below = if ($hero) { [TssLive]::GetDlgItem($Window, $UiPanel.Nav) } else { $panel }
     # At fractional DPI the last pixel of a centred swatch can fall on the first source.
     # Use the measured empty space to the left of the row instead.
@@ -1531,7 +1535,7 @@ function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [str
     # At 14 DIPs from the right, paint::hill puts the first two ridges about 5 and 37 DIPs down.
     # The 4-DIP swatch at 20 is between them and outside even the narrow diff's rightmost button.
     $spots = @(
-        [pscustomobject]@{ Name = 'sky'; X = $x; Y = [int][math]::Floor(($lb[1] + $lb[3]) / 2); H = $size; Panel = $panel },
+        [pscustomobject]@{ Name = 'sky'; X = $gapX; Y = [int][math]::Floor(($lb[1] + $lb[3]) / 2); H = $size; Panel = $panel },
         [pscustomobject]@{ Name = 'content'; X = $paperX; Y = $bottom + $margin; H = $size; Panel = $below },
         [pscustomobject]@{ Name = 'hill'; X = $pb[2] - (& $px 14); Y = $pb[1] + (& $px 20); H = $size; Panel = $panel },
         [pscustomobject]@{ Name = 'last band row'; X = $x; Y = $bottom - 1; H = 1; Panel = $panel },
@@ -1826,6 +1830,22 @@ function Test-BodyTip($c, $Row) {
         if ($parts.Count -and @($parts | Where-Object { -not $label.Contains($_) }).Count -eq 0) { $label }
     } 5 50
     Check "hovering over the body of $($Row.Name) shows its facts and explanation when present" ($null -ne $tip) ($parts -join ' / ')
+}
+
+# The Sync now in a source's schedule card checks only that source, and its tip says so (the one at the top of the window
+# checks every enabled source).
+function Test-StripTip($c, [IntPtr]$Window) {
+    $over = [TssLive]::CoveredBy($Window)
+    if ($over -ne '') { Check 'the strip''s Sync now has an unobstructed view' $false $over; return }
+    $was = ([TssLive]::CursorAt()) -split ','
+    try {
+        Move-Pointer (Get-Ui $Window $UiPanel.Page $UiId.SyncSource)
+        $tip = Wait-Maybe {
+            $t = Find-LiveWindow $c.Tray.Id 'tooltips_class32' -Visible
+            if ($t -ne [IntPtr]::Zero -and ($label = [TssLive]::Text($t, 256)) -match '^Checks only this source now\.') { $label }
+        } 5 50
+        Check 'hovering the Sync now in the schedule card says it checks only this source' ($null -ne $tip -and $tip -notmatch 'every enabled') $tip
+    } finally { [void][TssLive]::SetCursorPos([int]$was[0], [int]$was[1]) }
 }
 
 # Read the flat row before interacting; exercise both its keyboard menu and its painted pointer targets.
@@ -2164,7 +2184,7 @@ function Test-Ui {
             (Test-SourceSettingsEditable $win) -and
             $previewRows.Count -eq 3 -and @($previewRows | Where-Object { $_.Tag -ne 'Preview' -or $_.Buttons.Count }).Count -eq 0 -and
             ($previewRows.Name -join ',') -eq 'alpha,beta,gamma' -and
-            $null -eq (Read-Ui $win $UiPanel.Page $UiId.More) -and $null -eq (Read-Ui $win $UiPanel.Page $UiId.CheckNow) -and
+            $null -eq (Read-Ui $win $UiPanel.Page $UiId.More) -and $null -eq (Read-Ui $win $UiPanel.Page $UiId.SyncSource) -and
             (Get-Entries $c.Skills) -eq '' -and @(Read-Nav $win).Count -eq 0
         ) "$(Get-Entries $c.Skills); $(@(Read-Nav $win).Count) source(s)"
         Check 'the preview switch text says Keep in sync: Off' (
@@ -2333,6 +2353,9 @@ function Test-Ui {
             $null -ne $cfg -and $nav.Count -eq 1 -and $nav[0].Kinds -eq 'Skills: Sync off' -and
             ((Read-Ui $win $UiPanel.Page $UiId.SourceType) -replace "`r?`n", ' / ') -eq 'Sync skills / Off'
         ) (Show-Nav $win)
+        Check 'and the switch in the Skills header says Off and is off, the same as the list' (
+            (Read-Ui $win $UiPanel.Page $UiId.KindSwitch) -ceq 'Sync skills: Off' -and -not (Get-Checked $win $UiPanel.Page $UiId.KindSwitch)
+        ) (Read-Ui $win $UiPanel.Page $UiId.KindSwitch)
         Check 'its three skills show "Sync off", say they are kept as they are, offer no repair, and are untouched on disk' (
             $null -ne $offRows -and @($offRows | Where-Object { $_.Detail -ne 'Sync off: Skills are not synced from this source, so it is kept as it is.' -or $_.Buttons.Count }).Count -eq 0 -and
             ((Get-DiskFiles $c.Skills) | ConvertTo-Json -Compress) -eq ($before | ConvertTo-Json -Compress)
@@ -2349,6 +2372,35 @@ function Test-Ui {
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not ($x.sources[0].types -and $x.sources[0].types.PSObject.Properties['skills'])) { $x } } 8
         $back = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -eq 1 -and $n[0].Kinds -eq 'Skills 3' -and $n[0].Sub -eq 'Up to date' -and (Get-MarkCount $c.Report 'job-check') -gt $checks) { $true } } 30
         Check 'choosing "Default (On)" again follows Settings, and the skills are up to date again' ($null -ne $cfg -and $null -ne $back) (Show-Nav $win)
+        Check 'and the switch in the Skills header says On and is on again' (
+            (Read-Ui $win $UiPanel.Page $UiId.KindSwitch) -ceq 'Sync skills: On' -and (Get-Checked $win $UiPanel.Page $UiId.KindSwitch)
+        ) (Read-Ui $win $UiPanel.Page $UiId.KindSwitch)
+
+        # ---- the switch in a type's header makes the same change as the type's choice in What to sync
+        Click-Ui $win $UiPanel.Page $UiId.KindSwitch
+        $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.sources[0].types -and $x.sources[0].types.skills -eq $false) { $x } } 8
+        $both = Wait-Maybe {
+            if (((Read-Ui $win $UiPanel.Page $UiId.SourceType) -replace "`r?`n", ' / ') -eq 'Sync skills / Off' -and
+                (Read-Ui $win $UiPanel.Page $UiId.KindSwitch) -ceq 'Sync skills: Off' -and -not (Get-Checked $win $UiPanel.Page $UiId.KindSwitch)) { $true }
+        } 10
+        Check 'turning the Skills header switch off is saved for the source, and the list in What to sync follows it' (
+            $null -ne $cfg -and $null -ne $both
+        ) ((Read-Ui $win $UiPanel.Page $UiId.SourceType) + ' / ' + (Read-Ui $win $UiPanel.Page $UiId.KindSwitch))
+        $checks = Get-MarkCount $c.Report 'job-check'
+        Click-Ui $win $UiPanel.Page $UiId.KindSwitch
+        $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.sources[0].types -and $x.sources[0].types.skills -eq $true) { $x } } 8
+        $back = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -eq 1 -and $n[0].Kinds -eq 'Skills 3' -and $n[0].Sub -eq 'Up to date' -and (Get-MarkCount $c.Report 'job-check') -gt $checks) { $true } } 30
+        $both = Wait-Maybe {
+            if (((Read-Ui $win $UiPanel.Page $UiId.SourceType) -replace "`r?`n", ' / ') -eq 'Sync skills / On' -and
+                (Read-Ui $win $UiPanel.Page $UiId.KindSwitch) -ceq 'Sync skills: On' -and (Get-Checked $win $UiPanel.Page $UiId.KindSwitch)) { $true }
+        } 10
+        Check 'turning it on again is saved as On, the list and the switch both say On, and the skills are up to date again' (
+            $null -ne $cfg -and $null -ne $back -and $null -ne $both
+        ) (Show-Nav $win)
+        Choose-Ui $win $UiPanel.Page $UiId.SourceType 'Default (On)'
+        $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not ($x.sources[0].types -and $x.sources[0].types.PSObject.Properties['skills'])) { $x } } 8
+        Check 'choosing "Default (On)" again removes the choice the switch saved' ($null -ne $cfg) (Read-Ui $win $UiPanel.Page $UiId.SourceType)
+        Wait-Settled $c
 
         # ---- repository-specific items and folder rules of one source
         Choose-Ui $win $UiPanel.Page $UiId.RepoItems 'Include'
@@ -2567,7 +2619,7 @@ function Test-Ui {
         Check 'More opens a menu' ($menu -ne [IntPtr]::Zero)
         if ($menu -ne [IntPtr]::Zero) {
             $items = @([TssLive]::MenuItems($menu))
-            Check 'it offers Check now, Open on GitHub, Open skills folder and Remove source' (($items -join ' | ') -ceq "Check now | Open on GitHub | Open skills folder | - | Remove source$([char]0x2026)") ($items -join ' | ')
+            Check 'it offers Sync now, Open on GitHub, Open skills folder and Remove source' (($items -join ' | ') -ceq "Sync now | Open on GitHub | Open skills folder | - | Remove source$([char]0x2026)") ($items -join ' | ')
             New-Item -ItemType Directory -Force $Shots | Out-Null
             [void][TssLive]::CaptureScreen($menu, (Join-Path $Shots '10-more-menu.png'), 24)
             Choose-MenuItem $menu ([array]::IndexOf($items, "Remove source$([char]0x2026)"))
@@ -2588,10 +2640,10 @@ function Test-Ui {
 
         # ---- failed checks: what the window says about each
         $c.Proxy.SetMode('api', 'close')
-        Check 'Check now is on the saved source page' ((Read-Ui $win $UiPanel.Page $UiId.CheckNow) -ceq 'Check now')
-        Click-Ui $win $UiPanel.Page $UiId.CheckNow
+        Check 'Sync now is on the saved source page' ((Read-Ui $win $UiPanel.Page $UiId.SyncSource) -ceq 'Sync now')
+        Click-Ui $win $UiPanel.Page $UiId.SyncSource
         $nav = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -ge 1 -and $n[0].Sub -eq 'No connection') { $n[0] } } 30
-        Check 'with the network down, Check now ends with the source saying "No connection"' ($null -ne $nav) (Show-Nav $win)
+        Check 'with the network down, Sync now ends with the source saying "No connection"' ($null -ne $nav) (Show-Nav $win)
         $hero = Read-Hero $win
         Check 'the top of the window says the source can not be read, and why' ($hero.Title -match '^1 source can.t be read$' -and $hero.Sub -match 'connection') "$($hero.Title) / $($hero.Sub)"
         $lead = Read-Ui $win $UiPanel.Page $UiId.InfoLead
@@ -2772,17 +2824,26 @@ function Test-Ui {
                     Test-TabOrder $win "a $($size[0]) window with a long folder name"
                     $comboBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.Every)) -split ',')
                     $switchBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.Enabled)) -split ',')
+                    $syncBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SyncSource)) -split ',')
                     $nextBox = [int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SectionWhat)) -split ',')
                     # The centred 32-DIP control starts 12 DIPs into the card; the following section has a 12-DIP gap.
                     $cardHeight = ($nextBox[1] - $comboBox[1]) * 96 / $dpi
                     if ($size[0] -eq 'wide') {
-                        Check 'the wide schedule is a single 56-DIP row' (
-                            $comboBox[1] -eq $switchBox[1] -and $comboBox[2] -le $switchBox[0] -and [math]::Abs($cardHeight - 56) -le 1
+                        Check 'the wide schedule is a single 56-DIP row, with Sync now at its right end' (
+                            $comboBox[1] -eq $switchBox[1] -and $comboBox[2] -le $switchBox[0] -and [math]::Abs($cardHeight - 56) -le 1 -and
+                            $syncBox[1] -eq $comboBox[1] -and $syncBox[0] -ge $switchBox[2]
                         ) "$cardHeight DIPs"
                     } else {
-                        Check 'the narrow schedule stacks two 56-DIP rows with a divider' (
-                            [math]::Abs(($switchBox[1] - $comboBox[1]) * 96 / $dpi - 57) -le 1 -and [math]::Abs($cardHeight - 113) -le 1
-                        ) "$cardHeight DIPs"
+                        # Two or three 56-DIP rows with 1-DIP dividers: Sync now is beside the interval in the first row
+                        # when that leaves the interval room for its longest choice, else it has a row of its own.
+                        $rows = [math]::Round(($cardHeight + 1) / 57)
+                        $syncRow = [math]::Round(($syncBox[1] - $comboBox[1]) * 96 / $dpi / 57)
+                        Check 'the narrow schedule stacks its rows with dividers, and Sync now is at the right of the first or the last one' (
+                            [math]::Abs(($switchBox[1] - $comboBox[1]) * 96 / $dpi - 57) -le 1 -and
+                            ($rows -eq 2 -or $rows -eq 3) -and [math]::Abs($cardHeight - (57 * $rows - 1)) -le 1 -and
+                            (($rows -eq 2 -and $syncRow -eq 0) -or ($rows -eq 3 -and $syncRow -eq 2)) -and
+                            [math]::Abs($syncBox[2] - $switchBox[2]) -le 2
+                        ) "$cardHeight DIPs, Sync now in row $($syncRow + 1)"
                     }
                     if ($size[0] -eq 'narrow') {
                         # The skill is below the fold of a narrow window; scroll it into view and look again.
@@ -2792,15 +2853,17 @@ function Test-Ui {
                         Test-Layout $win 'a narrow window scrolled to the long skill'
                     }
                 }
+                Show-PageControl $win $UiId.SyncSource
+                Test-StripTip $c $win
                 $other = @($two | Where-Object { $_.Folder -eq 'skills' })[0]
                 $c.Proxy.SetMode('api', 'close')
                 try {
-                    Show-PageControl $win $UiId.CheckNow
-                    $button = Get-Ui $win $UiPanel.Page $UiId.CheckNow
+                    Show-PageControl $win $UiId.SyncSource
+                    $button = Get-Ui $win $UiPanel.Page $UiId.SyncSource
                     Click-RowAt $button ([int]((Get-Width $button) / 2))
                     $failed = Wait-Maybe { @(Read-Nav $win | Where-Object { $_.Folder -eq $longFolder -and $_.Sub -eq 'No connection' }).Count -eq 1 } 30
                     $after = @(Read-Nav $win)
-                    Check 'clicking Check now fails only the selected source while offline' (
+                    Check 'clicking Sync now fails only the selected source while offline' (
                         $null -ne $failed -and $after.Count -eq 2 -and $other.Sub -ne 'No connection' -and
                         @($after | Where-Object { $_.Text -ceq $other.Text }).Count -eq 1
                     ) (Show-Nav $win)
