@@ -111,6 +111,49 @@
   `dev.ps1 bench -SkipBuild` and `dev.ps1 e2e -Only ui -SkipBuild`. Never probe the tray exe with `--version`: it ignores
   the flag and starts the tray (use throwaway TSS_ and COPILOT_ paths and stop only that PID).
 
+## Strip Sync now, header switches, card headers (review, uncommitted)
+
+- `cargo test --lib win::ui` with `TSS_TEST_ROOT` under `%TEMP%` and `TSS_SKILLS_DIR` removed: 133 passed, 0 failed at review (the
+  11 new or changed tests ran, e.g. `a_saved_source_gets_sync_now_...`, `every_row_and_header_lights_up_...`,
+  `whole_row_hover_covers_...`), 134 after the fixes (one test added for a long default interval). Output redirected with
+  `*>`; "Finished ... 0.05s" means the exe was already built.
+- A saved page's header switch reads the board's `on`, so the global default is applied by `type_enabled_settings` only for a
+  preview; `types_following(cfg, global)` in the page tests plays the board. Mutants of that preview code (switch ignoring the
+  global default, or ignoring the settings being edited) both fail `a_preview_header_switch_follows_the_settings_and_waits_with_its_list`.
+- The lib test exe is DPI-unaware: `app.manifest` is linked only into bins and examples (`build.rs`) and nothing in `src` sets a
+  DPI awareness, so `GetDpiForWindow` is 96 in `control.rs` pixel tests whatever the desktop scale. Other scales are covered
+  only by `paint.rs` (96/120/144/192) and `scale()` loops. The page geometry tests use the synthetic 7-DIP-per-character `fit`.
+- Gaps found at review and closed in the same run: the `ui` e2e scenario now uses `KindSwitch` (the header switch reads the same as
+  the list, and clicking it makes the same change as the list's choice) and checks the strip's Sync now tooltip; a global Off
+  is covered by `types_following(cfg, global)` in `page.rs`; `engine::folder_changed()` now says "sync now (or run 'tss
+  check')". The e2e additions were only parse-checked, because that scenario reads real GitHub.
+- Still without a unit test: `window.rs` glue (`type_switch`, `id::SYNC_SOURCE` -> `Job::check_source`, More menu
+  `page::SYNC_NOW`); `tests\app.rs` `check_now_*` prove the scoped job only. It was proven by driving the real window against a
+  local fake GitHub (next bullet). A live mutant (strip button and More menu wired to the all-sources job) failed 6 of the
+  scoped-request checks; undoing it (hash-checked) gave all checks back.
+- Driving the real window offline: point the debug exe at a tiny local HTTP server with `TSS_API_BASE` and `TSS_RAW_BASE`
+  (`src\github.rs:363`). Under the API base it must answer `repos/<owner>/<repo>/git/trees/<ref>` (ETag and 304,
+  `?recursive=1`) and `repos/<owner>/<repo>/commits/<ref>`; under the raw base `<owner>/<repo>/<commit>/<path>`
+  (`src\github.rs:372`, `:588`). It should log each request and change one file on demand, so a check's scope is read from
+  its log. Use a disposable `TSS_HOME`, a config of format 3 with `global.types.plugins` false, a `startup-offer-seen` file,
+  `TSS_NO_SAVED_TOKEN=1` and `TSS_NO_APP_UPDATES=1` (`New-LiveStartInfo` in `scripts\common.ps1`).
+- Narrowest page recipe: set the window to 640x480 DIPs and drag the splitter (control panel id 304) to the widest list; with
+  its 17 px scroll bar the page then lays out at 344 px, which is where the stacked "Sync every" strip appears.
+- The Section pressed fill and focus ring are drawn in the control's own (narrower) rect while the hover band spans the header
+  (cosmetic; deferred).
+
+## Sky pattern outline (review, uncommitted)
+
+- `dev.ps1 test -Quick -Filter sky_pattern` runs 5 lib tests (3 in page.rs, 2 in theme.rs), 0.40 s; all passed. The theme.rs pixel
+  test uses real GDI text at 96/120/144/192 but only the light theme and widths 641/979. e2e.ps1 parse check: 0 errors.
+- `Test-Band` sky sample is x=71 DIP (hero) or 50 (diff), y = middle of the title control; both lie in the gap no mark can enter.
+- Gaps found at review and closed in the same run: the theme.rs pixel test now also runs in dark mode and fails unless the repository
+  text, chevron, title and sentence of each header left ink in the picture (so a gap around nothing cannot pass); a page.rs check
+  proves every mark missing from the unobstructed pattern (`monogram(w, &[])`) is within 5 DIPs of something, which is what catches
+  a clearance that is too wide; Show changes and Preview have density floors of 41 at 980 and 92 at 1400. 20 deliberate bugs were run
+  one at a time (hash-checked undo): 17 failed a test, 3 survived as behaviour-neutral (the title's ink window 7/20 down to 4 or 14
+  high changes no mark; the main header's button keep-out removes nothing because the right-hand mountains already do).
+
 ## Open proposals
 
 - CONTRIBUTING.md Tests: list the extra filters a Plugins change needs (copilot, proc runner, fake_manager), or prefix those tests `plugin_`.

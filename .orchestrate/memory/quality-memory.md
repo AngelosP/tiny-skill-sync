@@ -44,6 +44,14 @@
 - `proc::gh_token` worst case: 5 s wait, plus the 1 s reader deadline (proc.rs:183), plus 2 x 100 ms (proc.rs:270). `run_capture` passes a fresh AtomicBool, so a lookup cannot be cancelled.
 - The engine's `ask_github` also retries with the token on any RateLimited or NotFound, but it returns the retry's error.
 - scripts\test.ps1 runs `cargo fmt --check`, then `cargo clippy --all-targets -- -D warnings`. Only the default lint groups apply (no pedantic).
+- Strip Sync now, header switches and card headers (uncommitted at HEAD 205df7f; review found no blocker):
+  - Ids: `SYNC_SOURCE` 306 (was `CHECK_NOW`), `KIND_SWITCH` 480..483, `SECTION_*` 470..475; no collisions. `PREVIEW_NOTE_TEXT` and `IGNORED_TEXT` are both 429, which predates it. `SYNC_NOW` is the one constant for the top button, the strip button and the More item.
+  - `Surface.row_bands` is `Vec<RowBand { at, round }>`; `row_pointer` binary-searches it, so it must stay sorted and non-overlapping. Only `rows_card` and `section_header` push to it.
+  - Header switch and "What to sync" list both mean `override.unwrap_or(global)`: the switch reads `kind_is_on` (saved: `KindView.on` from `source.effective_types`; draft: `type_enabled`), the list reads `type_choices`. Same snapshot, so they agree; the page tests cover a global Off too (`types_following(cfg, global)`).
+  - Page width at the 640-DIP minimum is 344, so the card width `cw` is 296 (`PAD_X` 24).
+  - Fixed after this review, in the same run: `engine::folder_changed()` now says "sync now (or run 'tss check')"; `scripts\e2e.ps1` (`ui` scenario) now checks `KindSwitch` both ways and the strip's tip (parse-checked only: it uses real GitHub); the "What to sync" marks keep a 12 DIP inset like the other right-hand controls.
+  - Still open: the Section pressed fill and focus ring are drawn in the control's own, narrower rect (cosmetic; the hover band is the whole header).
+  - Line endings in the working tree are mixed (CRLF: paint.rs, docs, scripts; LF: control.rs, page.rs, window.rs) with `core.autocrlf=true` and an LF index, so git prints "LF will be replaced by CRLF" warnings. `git diff --check` still exits 0.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.

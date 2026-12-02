@@ -62,6 +62,42 @@
   rather than quoting hex. `diff_head` stacks its sentence under the buttons at y 44 when it does not fit beside them;
   a long Failed reason can still be cut at 640 DIP (one line, no tooltip).
 
+- Review of the uncommitted "four UI tweaks" (collapsed cards, per-source Sync now, 44 DIP rows, type-header switches):
+  `Look::Section` is made only in `page.rs` (What to sync, the four type headers, Never synced), so only the source page
+  and the preview page have collapsible sections. Open = 28 DIP plain header; collapsed = `CARD_ROW_H` 56 DIP card
+  (`section_height`). Pixel scans of the light and dark closed renders: every collapsed card is 56 px with 12 px between;
+  the interval strip is 56 / 113 / 170 px for one / two / three rows.
+- Type-header switch: `id::KIND_SWITCH + i` (480..483), a 92x32 `Look::Toggle` named "Sync <plural>: On|Off", 16 DIP from
+  the card's right edge. Its header control is only `cw - 16 - 92 - 8` wide, so the header's focus ring and press tint
+  cover the title part, not the whole card (inspection; the hover band is the panel's, whole header). Not yet seen:
+  focus ring, disabled look, pressed look. Space/Enter activate any control (`ctl_proc` WM_KEYDOWN); `control::set`
+  updates controls in place by id, so focus stays on a toggled switch and moves to the first tab stop only when the
+  focused control is destroyed or disabled.
+- `section_parts` kept the right-hand marks flush with the control edge, so their ink sat 4-6 px inside the card border while
+  switches, combos and status dots sit 16 px in. Fixed in the same run with an inset of 12 DIP (`EDGE`): the marks now sit
+  about 16 px in, seen live; the test `a_section_header_cuts_its_title_before_its_warning_or_its_marks` asserts the inset.
+- Strip (`page::interval_card`): one row when `(cw - fixed)/2 >= labels`; else Sync now beside the list unless
+  `cw < 52 + labels + 8 + least + 8 + taken` (about card width 388), then its own third row. `MIN_PAGE_W` is 360: layout
+  width 344 there with a scroll bar (card 296); a 640 window gives card 332. At review a long default such as "Default (30
+  minutes)" squeezed the "Sync every" label there. Fixed in the same run: when label and list cannot share a row, the list
+  goes under its label, as in Settings (strip 143 px, or 200 px with Sync now on a row of its own). Covered by
+  `a_long_default_interval_keeps_sync_every_and_its_longest_choice_whole` and seen live at the narrowest page (640x480 window,
+  list dragged widest).
+- Tooltips: `control::tip(ctl, text)`; each Sync now button has one: the band's (`SYNC_TIP`, "Checks every enabled source
+  now. ...") and the strip's (`SYNC_SOURCE_TIP`, "Checks only this source now. ..."), both wired in `window.rs` `render()`
+  (`tipped`, `tipped_source`); panel items have no tooltip field. Both buttons are named "Sync now", so the tip is what
+  tells them apart.
+- `engine::folder_changed` said "check now (or run 'tss check')" and reaches the window as error feedback (Resolve, Remove
+  source, plugin approve); it now says "sync now (or run 'tss check')". `board.rs`/`app.rs` still say "Check again", which
+  was kept on purpose. The page test only forbids an item text "Check now".
+- Live smoke (scratch scripts against a local fake GitHub: 55 PASS, then 37 PASS in a second run) covers both Sync now
+  buttons' tooltips and real hover, which repositories each button checks, and the layouts at 640/720/800 DIP and at the
+  narrowest page. It still does not cover keyboard activation, the focus ring, the pressed look, the disabled header switch,
+  the preview page, high DPI or a Plugins header (its fixture has no plugins). `system-96-*` renders are byte-identical to
+  `light-96-*` (the OS was light): they add no dark coverage.
+- Read-only PNG scans work with `Add-Type System.Drawing` + `Bitmap.FromFile` + `GetPixel`; smoke logs are UTF-16
+  (`Get-Content -Encoding Unicode`).
+
 ## Baselines
 
 - 2026-11-20, uncommitted issue #7 F on 893cebe: `scripts\dev.ps1 test -Quick -Filter page` 36 passed;

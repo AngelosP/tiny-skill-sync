@@ -102,6 +102,38 @@
 - Measured in the final bench (`bench-20261122-150051.md`, all rows within budget): open to painted median 33.0 ms,
   max 37.4; not measured: resize time with 50 to 200 sources.
 
+### Row bands, header switches, Sync now (inspection of the uncommitted tree on 205df7f, 2026-12-01)
+
+- Hover (control.rs `row_pointer`): the band under the pointer comes from `partition_point` over the sorted bands, O(log n)
+  (about 11 probes for 2,100 bands) and the same shape as HEAD. A changed band invalidates only the old and new band
+  rects (`RedrawWindow` with `RDW_INVALIDATE | RDW_ALLCHILDREN`, no `UPDATENOW`); an unchanged band invalidates nothing.
+  The nav and diff lists have no bands and keep the per-control tint.
+- Painting: `paint::begin` reuses one cached DIB and DC (grows in 128-px steps); `fill_argb_corners` writes into the DIB
+  bits with no allocation and no GDI object. Every window painted runs `draw_panel`, which walks all decos with a
+  `paint::visible` check: O(decos) per window, about 70 us at 2,000 decos (an estimate, not timed). Child HWNDs exist
+  only within `NEAR` = 1,200 DIPs of the viewport.
+- Rounded corners shade `ceil(max(top, bottom, bw) + 1)` rows per pixel with a `sqrt`: 6 rows at 96 DPI, 11 at 192 DPI,
+  only for first/last rows and closed headers. Splitting top and bottom edges would save about 40 us (an estimate).
+- Page build per row: 1 item, 1 divider, 1 band (24 bytes, 16 at HEAD). Per type header: +1 band and +1 switch child
+  (`KIND_SWITCH`). The narrow interval layout adds about 10 `measure` calls. Nothing O(n^2) was added. `render()`
+  rebuilds every panel on each `update` / `WM_SIZE`; `fitted()` builds twice when a page overflows (older than this).
+- No new timer, thread, poll or file I/O; `type_switch` and `SYNC_SOURCE` run only on a click. `row_bands` is 24 bytes
+  per band: about 50 KB at 2,100 bands (about 34 KB at HEAD).
+- Size of the diff (counted with `git diff -U0` against each file's first `#[cfg(test)]` line): 196 production lines added
+  (control 43, page 122, paint 15, window 16) and 296 test lines (control 51, page 223, paint 22). A rule of thumb of
+  10 to 20 bytes of code per line at opt-level "z" gives 2 to 4 KB; not measured.
+
+### Sky pattern around the lettering (inspection, 2026-12-01)
+
+- `hero()` / `diff_head()` run only inside `window.rs` `lay_out`, called by `render` (window.rs:564) on `WM_REFRESH`
+  (`update`), size, drag, theme and DPI. `window::refresh()` posts nothing while the window is closed (hwnd null), so a
+  tray-only idle app and an unchanged poll with the window closed never build a header. An open window rebuilds every
+  panel on each `on_kick` (older than this change). `monogram` is lazy, no allocation per mark; `keep_out` is one small Vec.
+- Band marks: `paint::band_mark` looks up `MARKS` (Vec, <=8 masks per DPI: 4 kinds x 2 tilts) linearly, no allocation on a
+  hit, blends the mask rows (about 20x20 px at 96 DPI). Masks are dropped at `paint.rs:258` (window close).
+- `scripts\dev.ps1 test -Quick -Filter sky_pattern`: 5 lib tests passed (0.40 s) on this tree.
+- Exe 1,780,224 bytes (coordinator) = 2,355 bytes under the budget.
+
 ## Baselines
 
 - `bench-20261119-225701.md`: tray 7.9 ms median; idle threads/handles 5/149; after poll 9/340; exe 1,168,384 bytes.
@@ -133,6 +165,18 @@
 - A section header measures its title only when `warn` is set (control.rs `draw_ctl`, `Look::Section`). The bench
   fixture's 3 up-to-date skills probably never set it (not confirmed), so paint timing does not cover that branch.
 - No measurement exists of a Copilot CLI launch (wall time, CPU, memory) or of a plugin poll.
+
+- `bench-20261130-200454.md` (a local run on the owner's PC, Ryzen 7 5800X3D, Windows 11, warm): open to painted median
+  76.1 ms, max 80.3 (n 5); the 19:42 run (exe 1,767,424 bytes, so a different build) read 58.9 / 66.2 and an unchanged
+  poll of 15.6 ms CPU; not a pure noise estimate. Window
+  13.7 / 5.1 MiB; poll CPU 46.9 ms (3 ticks, 3.1 ms under 50 ms), 0/0 file I/O; idle 0 CPU, threads/handles 5/149; after
+  a poll 9/340; exe 1,771,008 bytes.
+- `target\release\tiny-skill-sync.exe` seen on 2026-12-01, built 03:27 (before HEAD 205df7f was committed at 03:59 and
+  before the row-bands change): 1,773,056 bytes, 9,523 bytes under the 1,782,579-byte budget (1.70 MiB).
+- `target\release` built on 2026-12-01 at 16:10 from the final tree of the four-tweaks run (row bands, header switches,
+  Sync now in the strip, stacked interval layout; coordinator's `scripts\build.ps1`, measured by file size, no bench):
+  tray 1,779,200 bytes, 3,379 bytes under the budget (0.19%); tss.exe 1,486,848. The tray is 6,144 bytes larger than the
+  03:27 build above, which is not exactly HEAD. The next change that adds code will probably need size work or a new budget.
 
 ## Open proposals
 
