@@ -1597,7 +1597,7 @@ function Test-Unchanged($Before, $After, [IntPtr]$Window, [string]$State, [objec
 }
 
 # Sample the clear sky in the narrow gap between the logo (or the Back button) and the lettering, where no glyph can fit,
-# the far hill, and the content 6 DIPs below the band.
+# the far hill, and the content just below the band: 6 DIPs down in the diff's gap, or the strip above the first source.
 function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [string]$Mode, [bool]$HighContrast) {
     $what = "${State}: the header band"
     $l = Find-Ui $Window $Left[0] $Left[1]
@@ -1628,26 +1628,32 @@ function Test-Band($Shot, [IntPtr]$Window, [string]$State, [object[]]$Left, [str
     # and the lettering (from 56): too narrow for a glyph and the gap it keeps, so only bare sky is there.
     $gapX = $pb[0] + (& $px $(if ($hero) { 71 } else { 50 }))
     $below = if ($hero) { [TssLive]::GetDlgItem($Window, $UiPanel.Nav) } else { $panel }
-    # At fractional DPI the last pixel of a centred swatch can fall on the first source.
-    # Use the measured empty space to the left of the row instead.
-    $gutter = if ($hero) {
+    # The source rows run from edge to edge, so under the main window's band the only clear content is the strip above
+    # the first source. Measure it: at fractional DPI a fixed swatch 6 DIPs down can reach the row.
+    if ($hero) {
+        $top = [int](([TssLive]::Bounds($below) -split ',')[1])
         $row = Get-Ui $Window $UiPanel.Nav $UiId.NavRepo
-        [int](([TssLive]::Bounds($row) -split ',')[0]) - $pb[0]
-    } else { & $px 12 }
-    $paperW = [math]::Min($size, $gutter)
-    if ($paperW -lt 1) { Check $what $false "no clear gutter ($gutter px)"; return }
-    $paperX = $pb[0] + [int][math]::Floor($gutter / 2)
+        $clear = [int](([TssLive]::Bounds($row) -split ',')[1]) - $top
+        $paperX = $x
+        $paperY = $top + [int][math]::Floor($clear / 2)
+        $paperH = [math]::Min($size, $clear)
+        if ($paperH -lt 1) { Check $what $false "no clear strip above the first source ($clear px)"; return }
+    } else {
+        $paperX = $pb[0] + [int][math]::Floor((& $px 12) / 2)
+        $paperY = $bottom + $margin
+        $paperH = $size
+    }
     # At 14 DIPs from the right, paint::hill puts the first two ridges about 5 and 37 DIPs down.
     # The 4-DIP swatch at 20 is between them and outside even the narrow diff's rightmost button.
     $spots = @(
         [pscustomobject]@{ Name = 'sky'; X = $gapX; Y = [int][math]::Floor(($lb[1] + $lb[3]) / 2); H = $size; Panel = $panel },
-        [pscustomobject]@{ Name = 'content'; X = $paperX; Y = $bottom + $margin; H = $size; Panel = $below },
+        [pscustomobject]@{ Name = 'content'; X = $paperX; Y = $paperY; H = $paperH; Panel = $below },
         [pscustomobject]@{ Name = 'hill'; X = $pb[2] - (& $px 14); Y = $pb[1] + (& $px 20); H = $size; Panel = $panel },
         [pscustomobject]@{ Name = 'last band row'; X = $x; Y = $bottom - 1; H = 1; Panel = $panel },
         [pscustomobject]@{ Name = 'first content row'; X = $paperX; Y = $bottom; H = 1; Panel = $below }
     )
     foreach ($s in $spots) {
-        $sw = if ($s.Name -in 'content', 'first content row') { $paperW } else { $size }
+        $sw = $size
         $sx = $s.X - [int][math]::Floor($sw / 2)
         $sy = $s.Y - [int][math]::Floor($s.H / 2)
         $box = [int[]](([TssLive]::Bounds($s.Panel)) -split ',')
