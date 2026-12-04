@@ -53,6 +53,37 @@ def compose(scene, source, index, count, stroke):
     return image
 
 
+def shared_palette(firsts, general=224, reserved=32, min_pixels=64, min_chroma=64, min_gap=32):
+    """One palette for every frame, so the pulse frames do not flicker.
+
+    The general colours come from a downscaled sample, where a small status mark (a green tile, the green tray icon)
+    is outvoted by large shades and ends up as a grey. The remaining entries go to the most common strongly coloured
+    shades that the general colours do not already come close to.
+    """
+    samples = Image.new("RGB", (480 * len(firsts), 380))
+    for index, frame in enumerate(firsts):
+        samples.paste(frame.resize((480, 380)), (index * 480, 0))
+    flat = samples.quantize(colors=general, method=Image.Quantize.MEDIANCUT).getpalette()[: general * 3]
+    colours = [tuple(flat[i : i + 3]) for i in range(0, len(flat), 3)]
+
+    counts = {}
+    for frame in firsts:
+        for count, rgb in frame.getcolors(maxcolors=frame.width * frame.height):
+            if max(rgb) - min(rgb) >= min_chroma:
+                counts[rgb] = counts.get(rgb, 0) + count
+    added = 0
+    for rgb, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+        if added == reserved or count < min_pixels:
+            break
+        if min(sum((a - b) ** 2 for a, b in zip(rgb, kept)) for kept in colours) > min_gap**2:
+            colours.append(rgb)
+            added += 1
+
+    palette = Image.new("P", (1, 1))
+    palette.putpalette([value for rgb in colours for value in rgb])
+    return palette
+
+
 def encode(manifest, output):
     scenes = json.loads(manifest.read_text(encoding="utf-8-sig"))
     if len(scenes) != 6:
@@ -71,11 +102,7 @@ def encode(manifest, output):
     if not 20_000 <= sum(durations) <= 30_000 or min(durations) <= 0:
         raise ValueError("The GIF must last 20-30 seconds")
 
-    # One shared palette avoids color flicker between the pulse frames.
-    samples = Image.new("RGB", (480 * len(scenes), 380))
-    for index in range(len(scenes)):
-        samples.paste(frames[index * 4].resize((480, 380)), (index * 480, 0))
-    palette = samples.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+    palette = shared_palette([frames[index * 4] for index in range(len(scenes))])
     encoded = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]
     output.parent.mkdir(parents=True, exist_ok=True)
     pending = output.with_suffix(".tmp")

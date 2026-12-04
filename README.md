@@ -43,9 +43,9 @@ Windows 10 or 11, x64. No runtime or installer is needed. The exes are not signe
    and start its first check; the default interval is one day. If approvable plugins were found, **Add and approve
    plugins** is a separate, explicit choice. Using the regular Add action leaves them waiting for approval.
 
-Public repositories need no sign-in. For private ones, choose **Sign in…** in Settings: the
-[sign-in wizard](docs/GUIDE.md#private-repositories) helps you use the GitHub CLI, Git Credential Manager,
-an environment variable, or a personal access token.
+Public repositories need no sign-in. If you preview or add a private one the app can't read yet, the
+[sign-in wizard](docs/GUIDE.md#private-repositories) opens to help you use the GitHub CLI, Git Credential Manager,
+an environment variable, or a personal access token. You can also open it with **Sign in…** in Settings.
 
 ## How it works
 
@@ -84,8 +84,8 @@ Skill downloads are copied, never run.
 2. Its skills appear in the app and are verified on disk in an isolated copy of the Copilot skills folder.
 3. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
 4. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
-5. Choose **Keep my version**. That skill stays yours and the other skills stay in sync. The healthy tray icon is
-   now solid green; the demo shows the earlier blue icon in an enlarged illustration.
+5. Choose **Keep my version**. That skill stays yours and the other skills stay in sync. The solid green tray icon,
+   shown enlarged, means all is well.
 
 ## More
 

@@ -34,6 +34,15 @@ function Assert-Demo([bool]$Ok, [string]$What) {
     Write-Host "PASS: $What"
 }
 
+# Read-Skills opens every collapsed section to read it. Close "What to sync" again before a capture, as a saved source
+# shows it, so the skills stay inside the window.
+function Close-WhatToSync([IntPtr]$Window) {
+    if ((Read-Ui $Window $UiPanel.Page $UiId.SectionWhat) -match '^What to sync, expanded\.') {
+        Click-Ui $Window $UiPanel.Page $UiId.SectionWhat
+        [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.SectionWhat) -match '^What to sync, collapsed\.' } 'What to sync to close' 5 50)
+    }
+}
+
 function Wait-PublicDemo([string]$Commit, [string]$Relative, [string]$Blob) {
     [void](Wait-Live {
         (Get-PublicCommit $fixture $branch) -eq $Commit -and
@@ -156,10 +165,25 @@ try {
     $commit = Push-Upstream $fixture $branch @(@{ Path = 'demo-skills/review-notes/SKILL.md'; Text = $review + "`nNew upstream rule: include one example.`n" }) 'demo: update an edited skill'
     $up = Get-UpstreamFiles $fixture $commit 'demo-skills'
     Wait-PublicDemo $commit 'review-notes/SKILL.md' $up['review-notes/SKILL.md'].Id
-    [void](Invoke-TrayCheck $tray $report)
+    # Each GitHub server keeps its own answer for up to a minute, so one check may still see the old version (as e2e's
+    # holds scenario allows for), and the window shows a check's result a moment after the check's mark. Check again.
+    $edited = $null
+    $shown = ''
+    for ($try = 1; $try -le 6 -and -not $edited; $try++) {
+        [void](Invoke-TrayCheck $tray $report)
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $rows = @(Read-Skills $win)
+            $edited = $rows | Where-Object { $_.Name -eq 'review-notes' -and $_.Detail -match 'Update held' } | Select-Object -First 1
+            if (-not $edited) { Start-Sleep -Milliseconds 250 }
+        } while (-not $edited -and $wait.Elapsed.TotalSeconds -lt 10)
+        if (-not $edited) { $shown = ($rows | ForEach-Object { "$($_.Name): $($_.Tag) / $($_.Detail)" }) -join ' ;; ' }
+    }
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'the upstream update did not overwrite the edit'
-    $edited = @(Read-Skills $win | Where-Object Name -eq 'review-notes')[0]
-    Assert-Demo ($edited.Detail -match 'Update held') 'the window explicitly reports the held update'
+    $held = 'the window explicitly reports the held update'
+    if (-not $edited) { $held += " (it showed: $shown)" }
+    Assert-Demo ($null -ne $edited) $held
+    Close-WhatToSync $win
     Save-DemoScene $win '04-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
         (Get-Ui $win $UiPanel.Page $edited.Id) 'Sync now used here to show the conflict without another wait.'
     Click-Ui $win $UiPanel.Page ($edited.Id + 2)
@@ -174,6 +198,7 @@ try {
     [void](Wait-Live { @(Read-Skills $win | Where-Object Tag -eq 'Kept as yours').Count -eq 1 } 'the kept skill')
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'Keep my version preserved the edit'
     Assert-Demo ([IO.File]::ReadAllText((Join-Path $skills 'write-tests\SKILL.md')) -eq $tests) 'the other skill is unchanged'
+    Close-WhatToSync $win
     Save-DemoScene $win '06-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
         (Get-Ui $win $UiPanel.Hero $UiId.HeroTitle) 'Green tray icon: all is well (enlarged illustration).'
     Close-Window $tray

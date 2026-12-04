@@ -56,6 +56,27 @@ class DemoGifTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "beside the manifest"):
             encode(self.manifest, self.root / "demo.gif")
 
+    def test_small_green_status_colours_survive_the_shared_palette(self):
+        # Thousands of large shades crowd the palette, as the window's banner does. A small green mark in the window
+        # and the green tray icon must still come out green, not merged into a grey.
+        image = Image.new("RGB", (640, 480))
+        image.putdata([(40 + y * 200 // 480,) * 2 + (40 + x * 215 // 640,) for y in range(480) for x in range(640)])
+        ImageDraw.Draw(image).rectangle((500, 400, 515, 415), fill=(16, 124, 16))
+        image.save(self.root / "shot.png")
+        output = self.root / "demo.gif"
+        encode(self.manifest, output)
+
+        def greenest(frame, box):
+            return max(g - max(r, b) for r, g, b in frame.crop(box).getdata())
+
+        with Image.open(output) as gif:
+            gif.seek(0)
+            mark = gif.convert("RGB").getpixel((160 + 508, 168 + 408))
+            gif.seek(20)
+            tray = greenest(gif.convert("RGB"), (24, 718, 48, 742))
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(mark, (16, 124, 16))), 16, mark)
+        self.assertGreater(tray, 40)
+
 
 if __name__ == "__main__":
     unittest.main()
