@@ -154,6 +154,31 @@
   one at a time (hash-checked undo): 17 failed a test, 3 survived as behaviour-neutral (the title's ink window 7/20 down to 4 or 14
   high changes no mark; the main header's button keep-out removes nothing because the right-hand mountains already do).
 
+## GitHub sign-in wizard (review, uncommitted on 37962b9)
+
+- `scripts\test.ps1 -Quick -Filter X` with `CARGO_NET_OFFLINE=true`, all passed: `signin` 93 (lib 41, app 12, engine_failures 5,
+  engine_plugins 1, http 3, signin_rules 29, signin_settings 2), `wizard` 23 (lib 22, app 1), `github_auth` 15,
+  `engine_settings_change` 2, `cancelled_session_end` 1, `gh_token` 1. Names include the module path, so `wizard` (15
+  `github_auth_wizard` tests, 5 `page.rs` and 2 `control.rs` `wizard_` tests, 1 app test) contains all of `github_auth`;
+  `signin` misses those 22 library tests. A nested child's "running 1 test" line is not an extra test. Full gate
+  (coordinator): 1,201 passed, 1 ignored.
+- `cred::target()` is a OnceLock over `choose_target(cfg!(test), TSS_HOME, TSS_TEST_ROOT)`. Unit tests always get a
+  `tiny-skill-sync-test:` target; integration binaries get one only when TSS_HOME or TSS_TEST_ROOT is set (test.ps1 sets
+  TSS_TEST_ROOT and TSS_NO_SAVED_TOKEN). There is no tests/common guard, although design section 6 asked for one. No integration test
+  reaches cred, SystemTokens, `GitHubRemote::from_env`, `gh_token` or `Tools::from_env` (cli.rs uses the TestHost fake).
+- `TokenWriteLock` is the named mutex `Local\<target>:write`, so two test runs with the same TSS_TEST_ROOT share it. The
+  `delete_token_if_matches` unit test takes it for real, so a run in parallel with a mutation copy can flake.
+- The child re-exec tests in `tests\signin_settings.rs` and `src\win\signin.rs` check only `status.success()`. After a rename
+  they pass with 0 tests. `proc.rs` asserts "1 passed".
+- The AutoOpenKey dedup table in `tests\signin_rules.rs` only exercises the derived PartialEq. The real dedup test is
+  `tests\app.rs` `signin_auto_open_uses_live_gates_and_only_records_an_actual_open`.
+- No unit test covers the shell.rs `try_auto_sign_in` sampling (`window_in_front`, `dialog_or_menu_open`, `leaving`) or the
+  `run_sign_in` `outcome.shown` gate. Only the live token-wizard scenario does, and its "no wizard" checks are single snapshots.
+- `GitHubRemote::from_env`'s TSS_HOME loopback gate has no test (the viewer test flips the field). The wizard probe uses `from_env`.
+- e2e `Read-Ui` reads text with SendMessageW WM_GETTEXT, which waits for the app to pump messages. `Measure-Object -Line`
+  skips blank lines; use `(Get-Content FILE).Count`.
+
 ## Open proposals
 
 - CONTRIBUTING.md Tests: list the extra filters a Plugins change needs (copilot, proc runner, fake_manager), or prefix those tests `plugin_`.
+- CONTRIBUTING.md GitHub sign-in tests: a quick filtered run needs both `-Filter signin` and `-Filter wizard`.

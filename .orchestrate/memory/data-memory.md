@@ -40,6 +40,21 @@
   `prune_lane_polls` at startup/sync; `has_source_id`/`check_fresh_id` ignore them.
 - `seen.json` (`src/seen.rs`): version 1, no lock; `seen::update` re-reads, merges, atomically replaces only on change,
   and never overwrites a newer version (`Ok(None)`).
+- Sign-in wizard (reviewed uncommitted over 37962b9): `config.json` `token_env` is local only, with no `CONFIG_VERSION`
+  bump (still 3). `read_token_env_field` silently turns a non-string, invalid or default value into `None` (no
+  `problems()` line). `to_json` writes only a valid non-default name. `save_token_env` edits just that key in the raw
+  JSON map under `local_settings_lock`. It keeps v1/v2 files at their version, sorts the keys (no `preserve_order`)
+  and refuses unparseable or newer files. Shipped local readers v0.7.0 to v0.16.0 have no top-level
+  `deny_unknown_fields`, so they ignore the field and drop it on their next save. Portable companions never carry it.
+- Whole-`Config` equality includes `token_env`. `Session::authorize` (engine.rs ~533) and `Config::save_if_unchanged`
+  therefore refuse when only the name changed on disk, until settings reload. Jobs with `Job::target()` force a local
+  reload on the worker; `Poll` and `Check(None)` reload only when `reload_settings` is set. The UI waits on the folder
+  watches only while no job is busy.
+- `cred::target()` is the real `tiny-skill-sync:github-token` only without `TSS_HOME` or `TSS_TEST_ROOT` and outside
+  `cfg(test)`; otherwise it is `tiny-skill-sync-test:github-token[-<instance_tag>]`. `TSS_NO_SAVED_TOKEN` disables
+  reads only. Writes and deletes take the mutex `Local\{target}:write`. The sign-in auto-open keys
+  (`App.auto_opened`, `credential_generation`) live in memory only (no `signin` type derives `Serialize`), and only
+  in-app credential changes clear them.
 
 ## Baselines
 

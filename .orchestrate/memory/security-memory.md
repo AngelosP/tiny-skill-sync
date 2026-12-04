@@ -91,6 +91,25 @@
   - Token copies that were never wiped (pre-existing): `cred::decode_blob` intermediates, the `proc::read_some`
     buffer and stdout Vec, and WinHTTP's internal copy of the header.
 
+- GitHub sign-in wizard (reviewed 2026-12-03, uncommitted tree on 37962b9; static only):
+  - `signin::looks_like_token`: at most 512 ASCII-graphic characters; ghp_/gho_/ghu_/github_pat_ plus a suffix, or
+    40 hex; ghs_ refused. `engine\probe.rs` checks the shape, then GET /user (`valid_login`), then `default_branch`.
+    Only NotFound means "cannot read"; 401 and every non-rate-limit 403 are `Rejected`.
+  - `proc::signin_env` (login and `credential fill` only) drops GIT_ASKPASS, SSH_ASKPASS, GIT_DIR, GH_DEBUG,
+    GIT_TRACE*, GCM_TRACE* and GIT_CONFIG_*, plus GH_TOKEN and GITHUB_TOKEN for `gh auth login`.
+    `gh_token_at` (detection, the probe and the old fallback) inherits the full environment plus GH_ENV.
+  - `proc::resolve_tools` honours TSS_GH_EXE/TSS_GIT_EXE only with a non-empty TSS_HOME: absolute, an existing
+    file, no fallback. `candidates` order (pre-existing): the exe's folder, the Windows folders, absolute PATH.
+  - `cred::target()` switches to `tiny-skill-sync-test:github-token-<tag>` under TSS_HOME, TSS_TEST_ROOT or
+    cfg(test). TSS_NO_SAVED_TOKEN blocks `read_token`/`has_token`/`delete_token_if_matches`, not
+    `write_token`/`delete_token`.
+  - Wizard removal (`github_auth_wizard.rs` `removal_decision`) comes only from the GhAccount primary click. It
+    re-probes the saved token and compares before deleting. Router `commit` drops work after cancel or close.
+  - `github_url`: https only, authority exactly github.com[:443], no userinfo, backslash or control characters.
+  - Harness: `signin-fixture-tool.rs gh-readonly` forwards only `auth token --hostname github.com`; `git-disabled`
+    refuses everything. The e2e sign-in proxy never forwards and logs only flags. `Invoke-InSandbox`
+    (`dev.ps1 run`) sets no TSS_GH_EXE/TSS_GIT_EXE, so the real gh, Git and GCM can start there.
+
 ## Baselines
 
 - 2026-11-20 relaunch review: `cargo test --lib only_a_tray_proven` and `cargo test --lib restarted` pass (debug);
@@ -104,6 +123,8 @@
   - No live e2e, real Copilot CLI run or advisory scan.
 - 2026-11-22 token fallback review: `scripts\dev.ps1 test -Quick -Filter release_hash` passed 2 lib tests (exit 0).
   The `release::tests` retry tests were inspected but not run by security.
+- 2026-12-03 sign-in wizard review: static only; no check, test or scanner was run because a timing measurement
+  was in progress. Cargo.toml and Cargo.lock were unchanged.
 
 ## Open proposals
 

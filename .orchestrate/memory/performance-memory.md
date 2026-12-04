@@ -178,6 +178,28 @@
   tray 1,779,200 bytes, 3,379 bytes under the budget (0.19%); tss.exe 1,486,848. The tray is 6,144 bytes larger than the
   03:27 build above, which is not exactly HEAD. The next change that adds code will probably need size work or a new budget.
 
+## GitHub sign-in wizard (static review, 2026-12-03, HEAD 37962b9 plus working tree)
+
+- Exe budget raised to 1.90 MiB = 1,992,294 bytes (`scripts\bench.ps1:433`). File stat of the live-run build (06:44):
+  tray 1,901,568 bytes (90,726 bytes headroom), tss.exe 1,515,008. Cargo.toml, Cargo.lock, build.rs unchanged.
+- Release profile is already opt-level z, fat LTO, 1 codegen unit, panic abort, strip; no profile win left.
+  No size tool is wired into scripts (`size-s`/`size-z` profiles exist but are unused).
+- Poll path additions are pure: `note_sign_in_outcome`/`checked_sign_in` return early without a `need`; engine
+  `for_request`/`for_repo` run only in `map_err`; token acquisition (`SystemTokens`) unchanged.
+- Wizard-only polling: helper worker `park_timeout` up to 15 min (`signin_run.rs` `PIPE_POLL`, 25 ms, raised to
+  100 ms after review), dialog timer 150 ms, detection `git config` 10 ms sleep loop (5 s cap). Wizard open runs
+  `Config::load` + CredRead on the UI thread. Detached wizard workers are not joined; a probe can outlive close by one
+  WinHTTP timeout. No bench or soak opens the wizard, so these are inspection-only.
+- Measured 2026-12-03 (coordinator, same PC, back to back): final build `bench-20261203-074412/074613/074725.md` vs
+  HEAD 37962b9 `bench-HEAD-37962b9-run1/run2.md`. Equal within noise: tray 7.8 vs 7.8-7.9 ms, painted 35.3-35.7 vs
+  35.1-35.7 ms, idle 0 cycles/0 I/O/0 faults and 5/154, unchanged poll 0/0 reads/writes with 1,181 other ops in all,
+  after a poll 9/345 and 2.9 MiB private in all. Poll CPU 46.9/15.6/15.6 vs 31.3/31.3 ms (ticks). HEAD exe was
+  1,781,760 bytes (819 under the old 1.70 MiB cap; an earlier brief's "1.63 MiB" was wrong); sign-in adds 119,808.
+- Soak `soak-20261203-071631` (25 min, 5-min checks, 3 changes): private 3.1 MiB after warm-up, flat at about
+  3.5 MiB after 614 s; 0 reads/writes between checks; CPU 203 ms. Its `cycles_m` column shows tick noise: the three
+  changed checks each cost 145-154 M cycles but were charged 15.6 to 62.5 ms; unchanged checks cost about 40 M
+  cycles. Compare soaks by cycles, not by ms totals (GUIDE's 22-min soak said 94 ms).
+
 ## Open proposals
 
 - Replace the blocking `ended_within(1 s)` on the UI thread with a timer or a non-blocking check that pumps messages.
@@ -186,3 +208,6 @@
 - Plugins: treat stable attention as settled, keeping the ETag, or bound native rechecks for unsettled sources.
   Reuse the previous snapshot in `execute`. Stop the action loop after a TimedOut. Start CLI children below normal
   priority. Add bench rows for a plugin 304 poll and for an unsettled poll.
+- Sign-in wizard (left as notes): nudge the dialog by message instead of the 150 ms timer, read only `token_env` on
+  open, document the helper poll in `ARCHITECTURE.md`; add a bench row with the wizard open. Exe headroom is now
+  90,726 bytes under 1.90 MiB; wire a size breakdown before the next feature.

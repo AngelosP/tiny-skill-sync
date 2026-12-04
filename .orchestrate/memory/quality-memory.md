@@ -52,6 +52,15 @@
   - Fixed after this review, in the same run: `engine::folder_changed()` now says "sync now (or run 'tss check')"; `scripts\e2e.ps1` (`ui` scenario) now checks `KindSwitch` both ways and the strip's tip (parse-checked only: it uses real GitHub); the "What to sync" marks keep a 12 DIP inset like the other right-hand controls.
   - Still open: the Section pressed fill and focus ring are drawn in the control's own, narrower rect (cosmetic; the hover band is the whole header).
   - Line endings in the working tree are mixed (CRLF: paint.rs, docs, scripts; LF: control.rs, page.rs, window.rs) with `core.autocrlf=true` and an LF index, so git prints "LF will be replaced by CRLF" warnings. `git diff --check` still exits 0.
+- GitHub sign-in wizard (uncommitted at HEAD 37962b9, 2026-12-03, read-only review; nothing was run):
+  - Pure model in src\signin.rs (`Wizard`, `Event`, `Effect`, `view`). The window is src\win\ui\github_auth_wizard.rs (never wizard.rs). Detection is in src\win\signin.rs; the helper sessions are in src\win\signin_run.rs.
+  - Every GitHub link in the window now goes through `github_auth_wizard::open_github_url` (ShellExecuteW on the UI thread; there is no CoInitialize anywhere in src), not `proc::explorer`. `proc::explorer` now opens folders only (ui\mod.rs).
+  - `proc::run_capture` has no production caller (it is pub, so dead_code does not fire). `gh_token` goes through `gh_token_at`. `TOKEN_ARGS` includes `--hostname github.com`.
+  - `cred::target()` uses `tiny-skill-sync-test-<instance tag>` whenever TSS_HOME or TSS_TEST_ROOT is set. `win::signin::EnvKeys::from_env` reads only the process environment when TSS_HOME is set; tests never read the registry environment.
+  - The wizard saves `token_env` to config.json (`config::save_token_env`, a fail-fast lock). The home-folder watch (`check_home` in shell.rs) reloads it, and `draft_settings_changed` ignores a change to `token_env` alone.
+  - In `remove_token` (github_auth_wizard.rs), `Removal::Keep` and an unreadable token both return true. signin.rs then treats that as removed. Verify this before relying on the token-removal Finish text.
+  - The doc comments named coordination work legs ("Frozen contracts", "Wiring", "Settings implements ..."). Grep for such names in later reviews.
+  - Live log e2e-20261203-024519 (157 checks) never clicks "Copy code and open GitHub" or a link, and never removes a saved token.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.

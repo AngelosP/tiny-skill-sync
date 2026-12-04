@@ -26,8 +26,8 @@
   card grows; controls stack under the text when under 160 DIP would remain beside them. `Desc::Path` is one 18-DIP
   line (path ellipsis). Titles are ONE_LINE decos. Narrowest Settings width is about 343 DIP (640 window, list 268,
   page 360, minus scroll bar). `paint::measure` and `paint::text` use the same DT_WORDBREAK|DT_EDITCONTROL flags.
-- e2e `ui` matches the token description only by its second sentence; shot `02c-settings-startup-token` shows that
-  row. No e2e shot shows Settings at 640 wide. Never save a token to see the saved variant (shared credential).
+- Shot `02c-settings-startup-token` (ui, light only) shows the Settings GitHub row with its "Sign in..." button. No e2e
+  shot shows Settings at 640 wide. Never save a token to see the saved variant (shared credential).
 - App-update rate limit text is "GitHub has limited update requests. Try again later." (`release.rs`), kept even when
   the token retry fails, so a user cannot tell whether a token was tried.
 - Plugin choices (Approve, Reinstall, Uninstall, Forget) dispatch with no confirmation (`window.rs` `skill()`); only
@@ -97,6 +97,22 @@
   `light-96-*` (the OS was light): they add no dark coverage.
 - Read-only PNG scans work with `Add-Type System.Drawing` + `Bitmap.FromFile` + `GetPixel`; smoke logs are UTF-16
   (`Get-Content -Encoding Unicode`).
+- Sign-in wizard (replaced the one-page token dialog; reviewed 2026-12-03 from shots): wording in `signin.rs`
+  `view`/`rows`/`reason`; layout in `github_auth_wizard.rs` `layout` and `page.rs` `Question::wizard` (`wizard_ways`,
+  `wizard_details`, `wizard_steps`, `wizard_status`). e2e shots: `token-wizard-{light,dark}-{choose,gh-device,gh-account,
+  gh-finish,git,git-finish,environment,environment-finish,paste-masked,paste-rejected,paste-finish}.png`. The harness
+  will not shoot an unmasked token and always clicks a way row before Next (`Choose-WizardWay`). No shot yet of a greyed
+  row, of "Sign in..." on the preview failure card or saved-source error box, or of Add/Settings in dark.
+- Wizard keyboard (inspection): `first_focus` takes the first focusable item, edits first. Labels and paras are
+  `Look::Text` (never focusable), so page 1 opens on the Check again link (always enabled) and the GitHub CLI pages on
+  Back (Primary disabled at entry; `focus_after_redraw` keeps Back; seen in gh-device/gh-account). `default_enter` makes
+  Enter IDOK on the dialog, NAME/TOKEN and way rows; IDOK on page 1 is Next with the *selected* way. Rows are separate
+  tab stops and focus does not select (Space does), so Enter on an unselected row runs the selected way.
+- Wizard size and look: ASK_W 468; detail pages capped at `DETAILS_HEIGHT` 472 client, the choose page is not
+  (`client_height`). Shots carry about 8 px of invisible frame left/right/bottom; paste-rejected is the tallest seen
+  (about 490 px window). Rows grey while "Checking this PC…" and when a tool is missing; greyed `RadioDetail` paints title
+  and caption in Text3. Statuses are paras (no live region); errors have a glyph plus words. "Sign in..." buttons
+  (page.rs infobar, preview_banner, Settings) use ASCII dots, unlike "Edit…" and "Folder rules…".
 
 ## Baselines
 
@@ -110,4 +126,7 @@
 - Plugin rows: explain Removed from GitHub (Uninstall vs Forget), Turned off in Copilot and Removed in Copilot in
   `plugin_row` details; confirm Uninstall; put the approve warning in row text (proposed 2026-11-20, issue #7 F).
 - App-update rate limit: when no token could be found, add how to get one (as skill checks do); visually check
-  Settings at 640 wide and the Save a GitHub token dialog once fresh exes can run (proposed 2026-11-22).
+  Settings at 640 wide (proposed 2026-11-22).
+- Sign-in wizard (proposed 2026-12-03): Enter on a way row selects it before Next (or one radio tab stop whose arrows
+  select); first focus on the selected row; move focus from fallback Back to Primary once it enables; grey captions in
+  Text2. Shots still wanted: a greyed row, the failure-card and error-box Sign in buttons, dark Add/Settings.
