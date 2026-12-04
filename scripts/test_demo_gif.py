@@ -20,10 +20,13 @@ class DemoGifTests(unittest.TestCase):
         image.save(self.root / "shot.png")
         self.scenes = [
             dict(shot="shot.png", heading=f"Scene {i + 1}", caption="Only demo data.",
-                 footer="A readable caption.", duration=4000, focus=[30, 30, 300, 80], tray=i == 5)
-            for i in range(6)
+                 footer="A readable caption.", duration=4000, focus=[30, 30, 300, 80], arrow="below", tray=i == 6)
+            for i in range(7)
         ]
         self.manifest = self.root / "story.json"
+        self.manifest.write_text(json.dumps(self.scenes), encoding="utf-8")
+
+    def write_scenes(self):
         self.manifest.write_text(json.dumps(self.scenes), encoding="utf-8")
 
     def test_decoded_contract_and_identical_bytes_on_repeat(self):
@@ -34,13 +37,45 @@ class DemoGifTests(unittest.TestCase):
         self.assertLess(first.stat().st_size, 5_000_000)
         with Image.open(first) as gif:
             self.assertEqual(gif.size, (960, 760))
-            self.assertEqual(gif.n_frames, 24)
+            self.assertEqual(gif.n_frames, 28)
             self.assertEqual(gif.info["loop"], 0)
             duration = 0
             for index in range(gif.n_frames):
                 gif.seek(index)
                 duration += gif.info["duration"]
-            self.assertEqual(duration, 24_000)
+            self.assertEqual(duration, 28_000)
+
+    def test_an_arrow_points_at_the_focus_and_no_box_is_drawn(self):
+        # The 640x480 shot is pasted unscaled at (160, 168). The arrow comes from the left of the focus and moves in
+        # towards it over the scene's first frames.
+        self.scenes[0].update(focus=[200, 200, 300, 240], arrow="left")
+        self.write_scenes()
+        output = self.root / "demo.gif"
+        encode(self.manifest, output)
+
+        def orange(rgb):
+            return max(abs(a - b) for a, b in zip(rgb, (0xFF, 0xBD, 0x59))) <= 24
+
+        with Image.open(output) as gif:
+            reach = []
+            for index in (0, 3):
+                gif.seek(index)
+                frame = gif.convert("RGB")
+                row = [x for x in range(960) if orange(frame.getpixel((x, 168 + 220)))]
+                reach.append(max(row, default=-1))
+                outline = [frame.getpixel((x, 168 + 200)) for x in range(160 + 200, 160 + 300)]
+                outline += [frame.getpixel((160 + 300, y)) for y in range(168 + 200, 168 + 240)]
+                self.assertFalse(any(orange(rgb) for rgb in outline), "the focus has no box around it")
+        first, settled = reach
+        self.assertTrue(160 + 200 - 24 <= settled < 160 + 200, f"the settled arrow ends just left of the focus: {settled}")
+        self.assertGreaterEqual(settled - first, 12, "the arrow moves in towards the focus")
+
+    def test_refuses_an_arrow_over_the_captions(self):
+        Image.new("RGB", (936, 600), "white").save(self.root / "shot.png")
+        self.scenes[0].update(focus=[100, 0, 200, 20], arrow="above")
+        self.write_scenes()
+        with self.assertRaisesRegex(ValueError, "arrow"):
+            encode(self.manifest, self.root / "demo.gif")
 
     def test_rejected_encoding_preserves_previous_output(self):
         output = self.root / "demo.gif"
@@ -52,7 +87,7 @@ class DemoGifTests(unittest.TestCase):
 
     def test_refuses_a_capture_outside_its_folder(self):
         self.scenes[0]["shot"] = "..\\unrelated.png"
-        self.manifest.write_text(json.dumps(self.scenes), encoding="utf-8")
+        self.write_scenes()
         with self.assertRaisesRegex(ValueError, "beside the manifest"):
             encode(self.manifest, self.root / "demo.gif")
 
@@ -72,7 +107,7 @@ class DemoGifTests(unittest.TestCase):
         with Image.open(output) as gif:
             gif.seek(0)
             mark = gif.convert("RGB").getpixel((160 + 508, 168 + 408))
-            gif.seek(20)
+            gif.seek(24)
             tray = greenest(gif.convert("RGB"), (24, 718, 48, 742))
         self.assertLessEqual(max(abs(a - b) for a, b in zip(mark, (16, 124, 16))), 16, mark)
         self.assertGreater(tray, 40)

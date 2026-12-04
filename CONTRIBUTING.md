@@ -276,7 +276,9 @@ request limit may be exhausted; that limit does not apply to this offline fixtur
 ### Remaking the README demo
 
 The demo needs Python 3.13, Pillow (development only), a release build, and a GitHub CLI sign-in with push access
-to `AngelosP/tiny-skill-sync-fixtures-public`. The script never installs tools for you:
+to `AngelosP/tiny-skill-sync-fixtures-public`. It also reads two public demo repositories from `main` and never
+changes them: `AngelosP/team-copilot-skills` (three skills) and `AngelosP/copilot-agents-and-rules` (two agents and
+two instruction files). Keep both public, since the demo depends on them. The script never installs tools for you:
 
 ```powershell
 python -m venv bench\out\demo-venv
@@ -284,14 +286,24 @@ bench\out\demo-venv\Scripts\python.exe -m pip install -r scripts\requirements-de
 scripts\dev.ps1 demo -Python bench\out\demo-venv\Scripts\python.exe
 ```
 
-It takes about five minutes plus GitHub's cache delays. It creates its own `e2e-demo-*` branch in that fixed public fixture, adds two small
-skills through the app's window, and proves they reached disk. It pushes an update and **really waits for the
+It takes about eight minutes plus GitHub's cache delays, and uses most of the 60 requests an hour GitHub allows
+without a token. Check `https://api.github.com/rate_limit` several times first, also with `curl.exe -4`: a PC with
+more than one network route has a separate allowance per route, and one may be spent while another reads 60. A
+spent allowance shows up as an update that never arrives. It creates its own `e2e-demo-*` branch in
+that fixed public fixture, adds the two demo repositories with `tss add` (checked once a day, so the scheduled wait
+reads only the fixture), then adds two small skills through the app's window and proves that every source reached
+disk. If the new branch is briefly missing from GitHub's answers without a token, it cancels any sign-in wizard and
+retries the preview. It pushes an update and **really waits for the
 five-minute scheduled check**, with no manual sync. Then it edits a managed file, pushes a conflicting change,
 uses **Sync now**, opens **Show changes**, and chooses **Keep my version**. Assertions check that the edit survives,
-the other skill is unchanged, and the window reports each result.
+the other skill is unchanged, and the window reports each result. Finally it closes the window, checks that the app
+is still running in the tray, and measures its working set and CPU time over 10 seconds without a job, as the bench
+does. It fails above the bench's 2 MiB closed-window budget or with any CPU use, and the last caption shows the
+measured memory.
 
-Every app process uses a throwaway `%TEMP%\tss-demo-*` install, with both `TSS_HOME` and `TSS_SKILLS_DIR` set and
-`TSS_NO_SAVED_TOKEN=1`. The child environment is checked before starting. The startup offer is declined.
+Every app process uses a throwaway `%TEMP%\tss-demo-*` install, with `TSS_HOME` and the skills, agents and
+instructions folders set, `TSS_NO_SAVED_TOKEN=1`, both sign-in tools pointed at a path that does not exist, and no
+`GH_TOKEN` or `GITHUB_TOKEN`. The child environment is checked before starting. The startup offer is declined.
 The branch and app install are removed in `finally`, including on failure. Cleanup failures are reported and make
 the script fail. There is no repository or branch override, so it cannot be pointed at a real skill repository.
 
@@ -300,12 +312,14 @@ can leave a blank band, captures are retried until the visible text controls hav
 captures whose controls contain a local absolute path or credential-shaped text. It uses the current Windows theme,
 does not move the mouse or use the clipboard, and never opens Settings or File Explorer.
 
-Pillow adds readable captions, pulsing highlights, a progress strip and a tray-icon illustration.
+Pillow adds readable captions, an orange arrow pointing at what each scene is about, a progress strip and a
+tray-icon illustration. The arrow slides in over its first three frames; `demo_gif.py` refuses an arrow that would
+leave the screenshot or cover the captions, and the side it comes from is set per scene in `demo.ps1`.
 That illustration is `assets\tray-ok-48.png` (the healthy tray icon), so it follows the logo after `scripts\dev.ps1 logo`.
 The window captures themselves pick up new app icons on the next run. No logo is required in the README.
 The five-minute wait is labelled as shortened; the later manual check is labelled too.
 
-The output is 960 by 760 pixels, 25 seconds, loops forever and must be strictly under 5,000,000 bytes.
+The output is 960 by 760 pixels, seven scenes, 30 seconds, loops forever and must be strictly under 5,000,000 bytes.
 The renderer checks the decoded frame count, duration and loop, exports every decoded frame for review, and runs
 twice on the same inputs to prove identical GIF bytes. A new live capture is not byte-identical: its branch,
 commit and relative times change.

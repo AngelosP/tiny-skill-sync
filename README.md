@@ -7,7 +7,7 @@ instructions and plugins there and shows them before anything is saved.
 This small Windows tray app checks on a schedule, updates unchanged copies and holds files with your edits.
 You decide what happens next.
 
-![Demo: add a repository, install skills, receive an update, inspect a held edit, and keep your version.](docs/demo.gif)
+![Demo: add a GitHub folder next to two other sources, install skills, receive an update, inspect a held edit, keep your version, and close the window while the app keeps working from the tray.](docs/demo.gif)
 
 *Real app, throwaway demo data. The five-minute scheduled wait is shortened.
 [Read the demo as text](#what-the-demo-shows).*
@@ -80,12 +80,16 @@ Skill downloads are copied, never run.
 
 ### What the demo shows
 
-1. Add a public repository's skills folder.
-2. Its skills appear in the app and are verified on disk in an isolated copy of the Copilot skills folder.
+1. Add a public repository's skills folder. Two other public sources are already set up: one with skills, one with
+   agents and instructions.
+2. Its skills appear in the app and are verified on disk in an isolated copy of the Copilot folders, next to the
+   other sources' skills, agents and instructions.
 3. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
 4. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
-5. Choose **Keep my version**. That skill stays yours and the other skills stay in sync. The solid green tray icon,
-   shown enlarged, means all is well.
+5. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
+6. Close the window. The app keeps working from the tray; the demo measures its memory and CPU there and fails if
+   they go over the [benchmark budget](docs/GUIDE.md#measured-cost). The solid green tray icon, shown enlarged,
+   means all is well.
 
 ## More
 

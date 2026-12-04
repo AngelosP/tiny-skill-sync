@@ -139,6 +139,28 @@ public static class TssLive {
         return r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom;
     }
 
+    // Where the window's close button is on the screen, "left,top,right,bottom", or "" when it has none. Asks the window
+    // what is at points of its title bar (WM_NCHITTEST), as Windows does for the mouse; nothing is clicked or moved.
+    public static string CloseButton(IntPtr hwnd) {
+        RECT r;
+        if (!GetWindowRect(hwnd, out r)) return "";
+        Func<int, int, bool> close = (x, y) =>
+            SendMessageW(hwnd, 0x0084, IntPtr.Zero, (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF))).ToInt64() == 20;
+        for (int y = r.Top + 2; y < Math.Min(r.Bottom, r.Top + 80); y += 3) {
+            for (int x = r.Right - 3; x > Math.Max(r.Left, r.Right - 240); x -= 3) {
+                if (!close(x, y)) continue;
+                int left = x, right = x, top = y, bottom = y;
+                while (left > r.Left && close(left - 1, y)) left--;
+                while (right < r.Right - 1 && close(right + 1, y)) right++;
+                int middle = (left + right) / 2;
+                while (top > r.Top && close(middle, top - 1)) top--;
+                while (bottom < r.Bottom - 1 && close(middle, bottom + 1)) bottom++;
+                return left + "," + top + "," + (right + 1) + "," + (bottom + 1);
+            }
+        }
+        return "";
+    }
+
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
 

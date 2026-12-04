@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 
@@ -11,6 +12,15 @@ SIZE = (960, 760)
 MAX_BYTES = 5_000_000
 # The healthy tray icon, written from src\logo.rs by `scripts\dev.ps1 logo`.
 LOGO = Path(__file__).resolve().parent.parent / "assets" / "tray-ok-48.png"
+# Where an arrow sits relative to what it points at. It points at that side's edge middle, or at that corner.
+ARROW_SIDES = {
+    "left": (-1, 0), "right": (1, 0), "above": (0, -1), "below": (0, 1),
+    "above-left": (-1, -1), "above-right": (1, -1), "below-left": (-1, 1), "below-right": (1, 1),
+}
+# How far the arrow stands back in a scene's first frames, as it moves in.
+ARROW_STEPS = (18, 10, 4, 0)
+# Between the caption and the footer, so an arrow never covers their words.
+ARROW_BAND = (104, 712)
 
 
 def font(size, bold=False):
@@ -24,7 +34,36 @@ def text(draw, xy, words, face, color, max_width=900):
     draw.text(xy, words, font=face, fill=color)
 
 
-def compose(scene, source, index, count, stroke):
+def arrow(image, box, side, back, length=84, head=30, head_width=36, shaft=14, gap=4, edge=3, scale=4):
+    """An orange arrow with a dark edge, `back` pixels further out than its resting place, drawn at `scale` times the
+    size and reduced so its slanted edges are smooth."""
+    if side not in ARROW_SIDES:
+        raise ValueError(f"Unknown arrow side: {side!r}")
+    dx, dy = ARROW_SIDES[side]
+    left, top, right, bottom = box
+    tip_x, tip_y = (left, (left + right) / 2, right)[dx + 1], (top, (top + bottom) / 2, bottom)[dy + 1]
+    norm = math.hypot(dx, dy)
+    out_x, out_y = dx / norm, dy / norm
+
+    def at(along, across):
+        along += gap + back
+        return tip_x + out_x * along - out_y * across, tip_y + out_y * along + out_x * across
+
+    points = [at(0, 0), at(head, head_width / 2), at(head, shaft / 2), at(length, shaft / 2),
+              at(length, -shaft / 2), at(head, -shaft / 2), at(head, -head_width / 2)]
+    xs, ys = [x for x, _ in points], [y for _, y in points]
+    x0, y0 = math.floor(min(xs)) - 2, math.floor(min(ys)) - 2
+    x1, y1 = math.ceil(max(xs)) + 2, math.ceil(max(ys)) + 2
+    if x0 < 0 or x1 > SIZE[0] or y0 < ARROW_BAND[0] or y1 > ARROW_BAND[1]:
+        raise ValueError("The arrow must stay on the screenshot, clear of the captions")
+    layer = Image.new("RGBA", ((x1 - x0) * scale, (y1 - y0) * scale), (0, 0, 0, 0))
+    big = [((x - x0) * scale, (y - y0) * scale) for x, y in points]
+    ImageDraw.Draw(layer).polygon(big, fill="#ffbd59", outline="#101820", width=edge * scale)
+    layer = layer.resize((x1 - x0, y1 - y0), Image.Resampling.BOX)
+    image.paste(layer, (x0, y0), layer)
+
+
+def compose(scene, source, index, count, back):
     image = Image.new("RGB", SIZE, "#101820")
     draw = ImageDraw.Draw(image)
     text(draw, (24, 10), f"TINY SKILL SYNC  /  {index + 1:02d}", font(14, True), "#83c7ff")
@@ -38,23 +77,24 @@ def compose(scene, source, index, count, stroke):
     scale = shot.width / source.width
     left, top, right, bottom = scene["focus"]
     if not (0 <= left < right <= source.width and 0 <= top < bottom <= source.height):
-        raise ValueError("The highlight is outside the captured window")
+        raise ValueError("The arrow's target is outside the captured window")
     box = (x + left * scale, y + top * scale, x + right * scale, y + bottom * scale)
-    draw.rounded_rectangle(box, radius=5, outline="#ffbd59", width=stroke)
+    arrow(image, box, scene["arrow"], back)
 
     if scene["tray"]:
         with Image.open(LOGO) as logo:
             icon = logo.convert("RGBA").resize((24, 24), Image.Resampling.LANCZOS)
         image.paste(icon, (24, 718), icon)
     text(draw, (58 if scene["tray"] else 24, 716), scene["footer"], font(16), "#e0e8ef", 875)
+    pitch = (SIZE[0] - 48 + 11) // count
     for step in range(count):
-        start = 24 + step * 154
-        draw.rectangle((start, 749, start + 143, 752), fill="#83c7ff" if step <= index else "#344453")
+        start = 24 + step * pitch
+        draw.rectangle((start, 749, start + pitch - 11, 752), fill="#83c7ff" if step <= index else "#344453")
     return image
 
 
 def shared_palette(firsts, general=224, reserved=32, min_pixels=64, min_chroma=64, min_gap=32):
-    """One palette for every frame, so the pulse frames do not flicker.
+    """One palette for every frame, so the arrow frames do not flicker.
 
     The general colours come from a downscaled sample, where a small status mark (a green tile, the green tray icon)
     is outvoted by large shades and ends up as a grey. The remaining entries go to the most common strongly coloured
@@ -86,8 +126,8 @@ def shared_palette(firsts, general=224, reserved=32, min_pixels=64, min_chroma=6
 
 def encode(manifest, output):
     scenes = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    if len(scenes) != 6:
-        raise ValueError("The demo needs six scenes")
+    if len(scenes) != 7:
+        raise ValueError("The demo needs seven scenes")
     frames, durations = [], []
     for index, scene in enumerate(scenes):
         shot_path = manifest.parent / scene["shot"]
@@ -96,8 +136,8 @@ def encode(manifest, output):
         with Image.open(shot_path) as source:
             if source.width > 2000 or source.height > 1500:
                 raise ValueError("Unexpected capture dimensions")
-            for stroke, duration in zip((6, 4, 2, 3), (150, 150, 150, scene["duration"] - 450)):
-                frames.append(compose(scene, source.convert("RGB"), index, len(scenes), stroke))
+            for back, duration in zip(ARROW_STEPS, (150, 150, 150, scene["duration"] - 450)):
+                frames.append(compose(scene, source.convert("RGB"), index, len(scenes), back))
                 durations.append(duration)
     if not 20_000 <= sum(durations) <= 30_000 or min(durations) <= 0:
         raise ValueError("The GIF must last 20-30 seconds")

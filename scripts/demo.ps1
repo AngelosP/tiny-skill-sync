@@ -3,8 +3,12 @@
   Make the README GIF from the real app and disposable public fixture data.
 .DESCRIPTION
   Needs a signed-in gh with push access to AngelosP/tiny-skill-sync-fixtures-public,
-  and Python with scripts\requirements-demo.txt installed. Takes about six minutes:
+  and Python with scripts\requirements-demo.txt installed. Takes about eight minutes:
   the automatic-update scene really waits for a five-minute scheduled check.
+  Two more public repositories, AngelosP/team-copilot-skills and
+  AngelosP/copilot-agents-and-rules, are only read (from main) so the window shows
+  several sources and kinds; the last scene measures the app's memory and CPU after
+  its window closes and fails above the bench budget.
   Only the app's own windows are captured (PrintWindow), never the desktop.
   Raw frames stay in bench\out for review; dev.ps1 clean removes them.
 .PARAMETER Python
@@ -18,6 +22,8 @@ param([string]$Python = 'python', [switch]$SkipBuild)
 . "$PSScriptRoot\e2e-lib.ps1"
 
 $fixture = 'AngelosP/tiny-skill-sync-fixtures-public'
+$teamSkills = 'AngelosP/team-copilot-skills'
+$agentsAndRules = 'AngelosP/copilot-agents-and-rules'
 $branch = 'e2e-demo-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $root = $null
 $tray = $null
@@ -43,6 +49,13 @@ function Close-WhatToSync([IntPtr]$Window) {
     }
 }
 
+# Every visible text of one panel, to explain a wait that gave up.
+function Read-Shown([IntPtr]$Window, [int]$Panel) {
+    $p = [TssLive]::GetDlgItem($Window, $Panel)
+    if ($p -eq [IntPtr]::Zero) { return '(no panel)' }
+    (@(Get-Layout $p | Where-Object { $_.Shown } | ForEach-Object { [TssLive]::Text($_.Handle) -replace '\r?\n', ' / ' }) | Where-Object { $_ }) -join ' | '
+}
+
 function Wait-PublicDemo([string]$Commit, [string]$Relative, [string]$Blob) {
     [void](Wait-Live {
         (Get-PublicCommit $fixture $branch) -eq $Commit -and
@@ -50,8 +63,27 @@ function Wait-PublicDemo([string]$Commit, [string]$Relative, [string]$Blob) {
     } 'the public commit and listing to agree' 150 15000)
 }
 
+# The fixture's own skills on disk equal its branch. The other demo sources' skills share the folder; they are
+# checked by Assert-DemoFolder.
+function Compare-DemoSkills {
+    $diff = Compare-WithUpstream $skills $fixture $branch 'demo-skills'
+    , @($diff | Where-Object { $_ -notmatch '^unexpected: (commit-messages|explain-errors|plan-small-changes)/' })
+}
+
+# Every file of a folder of a demo repository's main branch is in the throwaway folder, byte for byte.
+function Assert-DemoFolder([string]$Repo, [string]$Path, [string]$Dir) {
+    $want = Get-UpstreamFiles $Repo 'main' $Path
+    Assert-Demo ($want.Count -gt 0) "$Repo lists files in $Path"
+    foreach ($rel in $want.Keys) {
+        $file = Join-Path $Dir ($rel -replace '/', '\')
+        Assert-Demo ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-BlobId $file) -eq $want[$rel].Id) "$Repo $Path/$rel is installed"
+    }
+}
+
+# $Focus is a control, or screen bounds "left,top,right,bottom"; $Arrow is the side its arrow comes from (demo_gif.py,
+# ARROW_SIDES).
 function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [string]$Caption,
-                        [IntPtr]$Focus, [string]$Footer, [int]$Duration = 4000) {
+                        $Focus, [string]$Arrow, [string]$Footer, [int]$Duration = 4000) {
     Assert-Demo ([TssLive]::Ping($Window, 2000) -ge 0) 'the demo window responds'
     [void](Wait-Live { -not [TssLive]::Pending($Window) } 'the window to finish painting' 10 100)
     Start-Sleep -Milliseconds 400
@@ -81,11 +113,13 @@ function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [strin
         }
         $painted
     } 'a complete window-only capture' 15 300)
-    $b = @([TssLive]::Bounds($Focus) -split ',' | ForEach-Object { [int]$_ })
+    $target = if ($Focus -is [string]) { $Focus } else { [TssLive]::Bounds([IntPtr]$Focus) }
+    $b = @($target -split ',' | ForEach-Object { [int]$_ })
+    Assert-Demo ($b.Count -eq 4) "the arrow of $Name has a target"
     $scenes.Add([ordered]@{
         shot = "$Name.png"; heading = $Heading; caption = $Caption; footer = $Footer; duration = $Duration
         focus = @(($b[0] - $bounds[0]), ($b[1] - $bounds[1]), ($b[2] - $bounds[0]), ($b[3] - $bounds[1]))
-        tray = ($Name -eq '06-kept')
+        arrow = $Arrow; tray = ($Name -eq '07-tray')
     })
     Write-Host "Captured $Name."
 }
@@ -98,6 +132,8 @@ try {
     $root = New-LiveRoot 'demo'
     New-Item -ItemType Directory -Force $shots | Out-Null
     $skills = Join-Path $root 'skills'
+    $agents = Join-Path $root 'agents'
+    $instructions = Join-Path $root 'instructions'
     $homeDir = Join-Path $root 'home'
     $report = Join-Path $root 'out\marks.txt'
     New-RunBranch $fixture 'main' $branch
@@ -113,34 +149,88 @@ try {
     $up = Get-UpstreamFiles $fixture $commit 'demo-skills'
     Wait-PublicDemo $commit 'review-notes/SKILL.md' $up['review-notes/SKILL.md'].Id
     [IO.File]::WriteAllText((Join-Path $homeDir 'config.json'), '{"version":1,"default_interval":"5m","repos":[]}', $utf8)
-    $envMap = @{ TSS_BENCH_REPORT = $report; TSS_API_BASE = $null; TSS_RAW_BASE = $null; TSS_THEME = $null; TSS_ACCENT = $null }
+    # Every demo source is public. Sign-in tools point at a path that does not exist, which the app never replaces with
+    # the real ones, and no token variable reaches it.
+    $noTool = Join-Path $root 'no-sign-in-tool.exe'
+    Assert-Demo (-not (Test-Path -LiteralPath $noTool)) 'the path that disables sign-in tools does not exist'
+    $quiet = @{ TSS_API_BASE = $null; TSS_RAW_BASE = $null; TSS_GH_EXE = $noTool; TSS_GIT_EXE = $noTool; GH_TOKEN = $null; GITHUB_TOKEN = $null }
+    $envMap = @{ TSS_BENCH_REPORT = $report; TSS_THEME = $null; TSS_ACCENT = $null } + $quiet
     $child = Get-LiveChildEnv $root $envMap
-    Assert-Demo ($child.TSS_HOME -eq $homeDir -and $child.TSS_SKILLS_DIR -eq $skills -and $child.TSS_NO_SAVED_TOKEN -eq '1') 'the child uses only throwaway app data and skips the saved token'
+    Assert-Demo ($child.TSS_HOME -eq $homeDir -and $child.TSS_SKILLS_DIR -eq $skills -and $child.TSS_AGENTS_DIR -eq $agents -and
+        $child.TSS_INSTRUCTIONS_DIR -eq $instructions -and $child.TSS_NO_SAVED_TOKEN -eq '1' -and $child.TSS_GH_EXE -eq $noTool -and
+        $child.TSS_GIT_EXE -eq $noTool -and -not $child.ContainsKey('GH_TOKEN') -and -not $child.ContainsKey('GITHUB_TOKEN')) `
+        'the child uses only throwaway app data, skips the saved token and can start no sign-in tool'
+    # Saved only; the tray's first check installs them. Once a day, so the five-minute wait reads only the fixture.
+    foreach ($extra in $teamSkills, $agentsAndRules) {
+        $added = Invoke-LiveTss $root @('add', $extra, '--every', '1d', '--yes') $quiet
+        $why = if ($added.Code -ne 0) { " (exit $($added.Code): $($added.Text))" } else { '' }
+        Assert-Demo ($added.Code -eq 0) "tss add saved $extra$why"
+    }
     $tray = Start-LiveTray $root @() $envMap
     $win = Open-Window $tray
-    [void][TssLive]::SetWindowPos($win, [IntPtr]::Zero, 0, 0, 940, 620, 0x16)
-    Click-Ui $win $UiPanel.Nav $UiId.NavAdd
-    $ask = Wait-Live { $h = Find-Ask $tray; if ($h -ne [IntPtr]::Zero) { $h } } 'Add repository'
-    Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) "https://github.com/$fixture/tree/$branch/demo-skills"
-    Save-DemoScene $ask '01-add' 'Add a GitHub skills folder' 'One setup. No more copying each new version by hand.' `
-        (Get-Ui $ask $AskPanel $AskId.Ok) 'Public fixture data only. No sign-in needed by the app.'
-    Click-Ui $ask $AskPanel $AskId.Ok
-    [void](Wait-Live {
-        (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync'
-    } 'the shared source preview' 60)
-    Assert-Demo (-not (Get-Checked $win $UiPanel.Page $UiId.Enabled)) 'the preview starts with Keep in sync off'
-    Click-Ui $win $UiPanel.Page $UiId.ConfirmSource
+    # With sources already set up, the window offers once to start with Windows. The demo never turns it on.
     $offer = Wait-Live {
         $h = Find-Ask $tray
         if ($h -ne [IntPtr]::Zero -and (Read-Ui $h $AskPanel $AskId.Heading) -eq 'Start with Windows?') { $h }
     } 'the optional startup offer'
     Click-Ui $offer $AskPanel $AskId.Cancel
     [void](Wait-Live { (Find-Ask $tray) -eq [IntPtr]::Zero } 'Not now to close the offer')
-    [void](Wait-Live { (Read-Hero $win).Title -eq 'All skills are up to date' } 'the first install' 120)
-    [void](Open-Repo $win)
-    Assert-Demo ((Compare-WithUpstream $skills $fixture $branch 'demo-skills').Count -eq 0) 'every installed file equals the fixture'
-    Save-DemoScene $win '02-installed' 'Your skills are ready for Copilot' 'Installed on disk, in an isolated demo skills folder.' `
-        (Get-Ui $win $UiPanel.Page $UiId.Skill) 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
+    [void][TssLive]::SetWindowPos($win, [IntPtr]::Zero, 0, 0, 940, 620, 0x16)
+    Click-Ui $win $UiPanel.Nav $UiId.NavAdd
+    $ask = Wait-Live { $h = Find-Ask $tray; if ($h -ne [IntPtr]::Zero) { $h } } 'Add repository'
+    Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) "https://github.com/$fixture/tree/$branch/demo-skills"
+    Save-DemoScene $ask '01-add' 'Add GitHub folder' 'One setup. No more copying each new version by hand.' `
+        (Get-Ui $ask $AskPanel $AskId.Edit) 'left' 'Public demo data only. No sign-in needed by the app.'
+    Click-Ui $ask $AskPanel $AskId.Ok
+    # Without a token, GitHub can miss a branch this new for a little while (each of its servers keeps its own answer).
+    # Then the preview is unavailable and may open the sign-in wizard; the demo never signs in, so it closes the wizard
+    # and presses Retry.
+    $state = ''
+    $shown = ''
+    for ($try = 1; $try -le 6 -and $state -ne 'ready'; $try++) {
+        $state = Wait-Live {
+            if ((Find-TokenWizard $tray) -ne [IntPtr]::Zero) { 'wizard' }
+            elseif ((Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync') { 'ready' }
+            elseif ((Read-Ui $win $UiPanel.Page $UiId.RetrySource) -eq 'Retry') { 'unavailable' }
+        } 'the shared source preview' 60 -Explain {
+            $open = Find-Ask $tray
+            $dialog = if ($open -ne [IntPtr]::Zero) { Read-Shown $open $AskPanel } else { 'closed' }
+            "dialog: $dialog; page: $(Read-Shown $win $UiPanel.Page)"
+        }
+        if ($state -eq 'ready') { break }
+        $wizard = Find-TokenWizard $tray
+        if ($wizard -ne [IntPtr]::Zero) {
+            Click-Ui $wizard $AskPanel $WizardId.CANCEL
+            [void](Wait-Live { (Find-TokenWizard $tray) -eq [IntPtr]::Zero } 'the sign-in wizard to close' 10)
+        }
+        [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.RetrySource) -eq 'Retry' } 'Retry' 10)
+        $shown = Read-Ui $win $UiPanel.Page $UiId.InfoText
+        Write-Host "The preview was unavailable ($shown); retrying in 15 s."
+        Start-Sleep -Seconds 15
+        Click-Ui $win $UiPanel.Page $UiId.RetrySource
+        Start-Sleep -Milliseconds 1500
+    }
+    Assert-Demo ($state -eq 'ready') "the shared source preview is ready (last shown: '$shown')"
+    Assert-Demo (-not (Get-Checked $win $UiPanel.Page $UiId.Enabled)) 'the preview starts with Keep in sync off'
+    Click-Ui $win $UiPanel.Page $UiId.ConfirmSource
+    # The other sources may already be up to date, so wait for the new one to be listed and installed too.
+    [void](Wait-Live {
+        @(Read-Nav $win | Where-Object Repo -eq $fixture).Count -eq 1 -and
+        (Test-Path -LiteralPath (Join-Path $skills 'review-notes\SKILL.md')) -and
+        (Test-Path -LiteralPath (Join-Path $skills 'write-tests\SKILL.md')) -and
+        (Read-Hero $win).Title -eq 'All items are up to date'
+    } 'the first install' 120 -Explain { "headline: '$((Read-Hero $win).Title)'; page: '$(Read-Ui $win $UiPanel.Page $UiId.InfoText)'" })
+    $nav = @(Read-Nav $win)
+    Assert-Demo ($nav.Count -eq 3) 'the window lists the three sources'
+    $demoIndex = @($nav | Where-Object Repo -eq $fixture)[0].Index
+    $agentsIndex = @($nav | Where-Object Repo -eq $agentsAndRules)[0].Index
+    [void](Open-Repo $win $demoIndex)
+    Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'every installed file equals the fixture'
+    Assert-DemoFolder $teamSkills 'skills' $skills
+    Assert-DemoFolder $agentsAndRules 'agents' $agents
+    Assert-DemoFolder $agentsAndRules 'instructions' $instructions
+    Save-DemoScene $win '02-installed' 'Your skills are ready for Copilot' 'Installed on disk, next to agents and instructions from two more repos.' `
+        (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
 
     $updated = "# Review checklist`n`nCheck the happy path.`nCheck error messages too.`n"
     $polls = Get-MarkCount $report 'job-poll'
@@ -152,11 +242,14 @@ try {
     $localChecklist = Join-Path $skills 'review-notes\references\checklist.md'
     [void](Wait-Live {
         (Get-MarkCount $report 'job-poll') -gt $polls -and [IO.File]::ReadAllText($localChecklist) -eq $updated
-    } 'the automatic update to reach disk' 420 1000)
+    } 'the automatic update to reach disk' 420 1000 -Explain {
+        $hero = Read-Hero $win
+        "scheduled checks since the push: $((Get-MarkCount $report 'job-poll') - $polls); headline: '$($hero.Title)'; '$($hero.Sub)'"
+    })
     Assert-Demo ((Get-MarkCount $report 'job-check') -eq $checks) 'the update arrived without a manual check'
-    Assert-Demo ((Compare-WithUpstream $skills $fixture $branch 'demo-skills').Count -eq 0) 'the scheduled update matches GitHub on disk'
+    Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'the scheduled update matches GitHub on disk'
     Save-DemoScene $win '03-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
-        (Get-Ui $win $UiPanel.Page $UiId.Skill) '5-minute wait shortened. The usual default is once a day.'
+        (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' '5-minute wait shortened. The usual default is once a day.'
 
     $localReview = Join-Path $skills 'review-notes\SKILL.md'
     $mine = $review + "`nMy rule: keep feedback kind and specific.`n"
@@ -185,23 +278,53 @@ try {
     Assert-Demo ($null -ne $edited) $held
     Close-WhatToSync $win
     Save-DemoScene $win '04-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
-        (Get-Ui $win $UiPanel.Page $edited.Id) 'Sync now used here to show the conflict without another wait.'
+        (Get-Ui $win $UiPanel.Page $edited.Id) 'left' 'Sync now used here to show the conflict without another wait.'
     Click-Ui $win $UiPanel.Page ($edited.Id + 2)
     [void](Wait-Live { Read-Ui $win $UiPanel.Files $UiId.File } 'Show changes')
     Assert-Demo ((Read-Ui $win $UiPanel.Files $UiId.File) -match '^SKILL.md') 'Show changes compares the edited file'
-    Save-DemoScene $win '05-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
-        ([TssLive]::GetDlgItem($win, $UiPanel.Code)) 'Keep my version stops managing this skill; the others still sync.' 5000
     Assert-Demo ((Read-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) -eq 'Keep my version') 'the selected action keeps the local version'
+    Save-DemoScene $win '05-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
+        (Get-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) 'below-left' 'Keep my version stops managing this skill; the others still sync.' 5000
     Click-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)
-    [void](Wait-Live { (Read-Hero $win).Title -eq 'All skills are up to date' } 'the resolution to finish')
+    [void](Wait-Live { (Read-Hero $win).Title -eq 'All items are up to date' } 'the resolution to finish')
     if ([TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Head))) { Click-Ui $win $UiPanel.Head $UiId.Back }
-    [void](Wait-Live { @(Read-Skills $win | Where-Object Tag -eq 'Kept as yours').Count -eq 1 } 'the kept skill')
+    $kept = Wait-Live { @(Read-Skills $win | Where-Object Tag -eq 'Kept as yours') | Select-Object -First 1 } 'the kept skill'
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'Keep my version preserved the edit'
     Assert-Demo ([IO.File]::ReadAllText((Join-Path $skills 'write-tests\SKILL.md')) -eq $tests) 'the other skill is unchanged'
     Close-WhatToSync $win
     Save-DemoScene $win '06-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
-        (Get-Ui $win $UiPanel.Hero $UiId.HeroTitle) 'Green tray icon: all is well (enlarged illustration).'
+        (Get-Ui $win $UiPanel.Page $kept.Id) 'left' 'review-notes keeps your words; write-tests still follows GitHub.'
+
+    [void](Open-Repo $win $agentsIndex)
+    Close-WhatToSync $win
+    $close = [TssLive]::CloseButton($win)
+    Assert-Demo ($close -ne '') 'the window has a close button'
+    Save-DemoScene $win '07-tray' 'Close the window; it keeps working' 'It waits in the tray.' `
+        $close 'below' 'Measured in this recording.' 5000
     Close-Window $tray
+    [void](Wait-Live { (Find-LiveWindow $tray.Id $WINDOW_CLASS) -eq [IntPtr]::Zero } 'the window to close' 10 100)
+    Assert-Demo (-not $tray.HasExited -and (Find-LiveWindow $tray.Id $TRAY_CLASS) -ne [IntPtr]::Zero) 'the app keeps running in the tray'
+    # As the bench measures an idle app: no job for a few seconds, then CPU time over a stretch with no job (a due
+    # scheduled check would add some, so try again) and the trimmed working set.
+    $idle = $null
+    for ($try = 1; $try -le 3 -and -not $idle; $try++) {
+        Assert-Demo (Wait-Quiet $report) 'the app finished its work'
+        Start-Sleep -Seconds 1
+        $tray.Refresh()
+        $cpu = $tray.TotalProcessorTime
+        $memory = $tray.WorkingSet64
+        $marks = @(Read-Marks $report).Count
+        Start-Sleep -Seconds 10
+        $tray.Refresh()
+        if ($tray.TotalProcessorTime -eq $cpu -and @(Read-Marks $report).Count -eq $marks) {
+            $idle = [pscustomobject]@{ KiB = [int64]([math]::Max($memory, $tray.WorkingSet64) / 1KB) }
+        }
+    }
+    Assert-Demo ($null -ne $idle) 'the closed app used no CPU for 10 s'
+    Assert-Demo ($idle.KiB -le 2048) "the closed app's working set ($($idle.KiB) KiB) is within the 2 MiB bench budget"
+    $mib = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $idle.KiB / 1024)
+    $scenes[6]['caption'] = "In the tray it uses $mib MiB of memory and no CPU while it waits."
+    $scenes[6]['footer'] = 'Measured in this recording, 10 s after closing. Green tray icon: all is well (enlarged).'
     $manifest = Join-Path $shots 'story.json'
     [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject $scenes.ToArray() -Depth 5), $utf8)
     $first = Join-Path $shots 'demo.gif'
