@@ -9,18 +9,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 use crate::fsx;
 use crate::interval::{Interval, Unit};
 use crate::pathsafe;
+use crate::signin::{DEFAULT_TOKEN_ENV, validate_token_env};
 use crate::source::SourceKind;
 use crate::sources::{GlobalSettings, SourceConfig};
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const CONFIG_VERSION: u32 = crate::sources::CONFIG_VERSION;
 pub const DEFAULT_INTERVAL: Interval = Interval::new(1, Unit::Day);
+const TOKEN_ENV_FIELD: &str = "token_env";
 
 /// Hold through re-read, decision, and replacement. The directory must exist. Cooperating writers must see the
 /// *same filesystem directory*; independently synchronized cloud replicas do not share a lock. Readers need no lock.
@@ -68,6 +71,65 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(e) => Err(format!("cannot check {}: {e}", path.display())),
         Ok(_) => fs::read(path).map(Some).map_err(|e| format!("cannot read {}: {e}", path.display())),
     }
+}
+
+/// Reads the wizard's variable name directly from the machine's `config.json`, even in portable mode.
+/// A missing, unreadable or invalid local value gives `signin::DEFAULT_TOKEN_ENV`.
+pub fn load_token_env(local_config: &Path) -> String {
+    Config::load(local_config).ok().and_then(|cfg| cfg.token_env).unwrap_or_else(|| DEFAULT_TOKEN_ENV.to_owned())
+}
+
+/// Remembers the variable name in the machine's `config.json`. Call only after saving a verified credential.
+/// This preserves all other settings and does not touch the portable companions. If it fails, tell the user
+/// that the credential was saved but the variable name could not be remembered.
+pub fn save_token_env(local_config: &Path, name: &str) -> Result<(), String> {
+    validate_token_env(name)?;
+    let _lock = local_settings_lock(local_config)?;
+    let before = read_optional(local_config)?;
+    let invalid = || format!("cannot change the variable name because {CONFIG_FILE} could not be understood ({})", local_config.display());
+    let mut fields: Map<String, Value> = match before.as_deref() {
+        Some(bytes) => {
+            Config::parse(bytes).map_err(|_| invalid())?;
+            // An ordinary config save may migrate the file or discard fields this version doesn't know about.
+            // This edit owns only the name, so preserve the rest of the original JSON instead.
+            parse_json_object(bytes).map_err(|_| invalid())?
+        }
+        None => Map::from_iter([("version".into(), CONFIG_VERSION.into())]),
+    };
+    let value = nondefault_token_env(name).map(|name| Value::String(name.to_owned()));
+    if fields.get(TOKEN_ENV_FIELD) == value.as_ref() {
+        return Ok(());
+    }
+    match value {
+        Some(value) => fields.insert(TOKEN_ENV_FIELD.to_owned(), value),
+        None => fields.remove(TOKEN_ENV_FIELD),
+    };
+    save_if_unchanged(local_config, &before, read_optional, || {
+        let mut bytes = serde_json::to_vec_pretty(&fields).expect("settings JSON serializes");
+        bytes.push(b'\n');
+        write_json_atomic(local_config, &bytes).map_err(|e| format!("cannot save {}: {e}", local_config.display()))
+    })
+}
+
+fn nondefault_token_env(name: &str) -> Option<&str> {
+    (name != DEFAULT_TOKEN_ENV && validate_token_env(name).is_ok()).then_some(name)
+}
+
+fn read_token_env_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(nondefault_token_env).map(str::to_owned))
+}
+
+// The caller holds the settings lock when publishing an edit.
+fn save_if_unchanged<T: PartialEq>(
+    path: &Path,
+    before: &T,
+    read: impl FnOnce(&Path) -> Result<T, String>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if read(path)? != *before {
+        return Err(format!("{CONFIG_FILE} changed since it was loaded ({})", path.display()));
+    }
+    write()
 }
 
 pub(crate) fn write_json_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -205,6 +267,8 @@ pub struct Config {
     pub skills_dir: Option<String>,
     pub default_interval: Interval,
     pub app_update: UpdatePrefs,
+    /// Local only. Use [`load_token_env`] and [`save_token_env`] for the wizard, including in portable mode.
+    pub token_env: Option<String>,
     /// Private inside, so it can only change through the methods that rebuild the lane views.
     pub source_set: SourceSet,
 }
@@ -225,6 +289,8 @@ pub(crate) struct LegacyConfig {
     pub default_interval: Interval,
     #[serde(deserialize_with = "UpdatePrefs::read_object")]
     pub app_update: UpdatePrefs,
+    #[serde(deserialize_with = "read_token_env_field")]
+    token_env: Option<String>,
     pub repos: Vec<RepoConfig>,
     /// Format 3 fields. Present in an older-format file, they mean a missing or wrong `version`, not data to drop.
     sources: Option<serde::de::IgnoredAny>,
@@ -234,7 +300,7 @@ pub(crate) struct LegacyConfig {
 impl Default for LegacyConfig {
     fn default() -> Self {
         let Config { skills_dir, default_interval, app_update, .. } = Config::default();
-        LegacyConfig { skills_dir, default_interval, app_update, repos: Vec::new(), sources: None, global: None }
+        LegacyConfig { skills_dir, default_interval, app_update, token_env: None, repos: Vec::new(), sources: None, global: None }
     }
 }
 
@@ -247,6 +313,8 @@ struct Wire {
     default_interval: Interval,
     #[serde(deserialize_with = "UpdatePrefs::read_object", skip_serializing_if = "UpdatePrefs::is_default")]
     app_update: UpdatePrefs,
+    #[serde(deserialize_with = "read_token_env_field", skip_serializing_if = "Option::is_none")]
+    token_env: Option<String>,
     #[serde(skip_serializing_if = "is_default_global")]
     global: GlobalSettings,
     sources: Vec<SourceConfig>,
@@ -257,7 +325,16 @@ struct Wire {
 impl Default for Wire {
     fn default() -> Self {
         let Config { skills_dir, default_interval, app_update, .. } = Config::default();
-        Wire { version: CONFIG_VERSION, skills_dir, default_interval, app_update, global: GlobalSettings::default(), sources: Vec::new(), repos: None }
+        Wire {
+            version: CONFIG_VERSION,
+            skills_dir,
+            default_interval,
+            app_update,
+            token_env: None,
+            global: GlobalSettings::default(),
+            sources: Vec::new(),
+            repos: None,
+        }
     }
 }
 
@@ -267,7 +344,7 @@ fn is_default_global(g: &GlobalSettings) -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { skills_dir: None, default_interval: DEFAULT_INTERVAL, app_update: UpdatePrefs::default(), source_set: SourceSet::default() }
+        Config { skills_dir: None, default_interval: DEFAULT_INTERVAL, app_update: UpdatePrefs::default(), token_env: None, source_set: SourceSet::default() }
     }
 }
 
@@ -407,6 +484,12 @@ fn unique_id(repo: &str, taken: &HashSet<String>) -> String {
 pub const KINDS: [SourceKind; 4] = [SourceKind::Skills, SourceKind::Agents, SourceKind::Instructions, SourceKind::Plugins];
 
 impl Config {
+    /// A remembered sign-in variable name does not change the settings an in-flight check or preview runs with.
+    pub(crate) fn same_except_token_env(&self, other: &Self) -> bool {
+        let Self { skills_dir, default_interval, app_update, token_env: _, source_set } = self;
+        skills_dir == &other.skills_dir && *default_interval == other.default_interval && *app_update == other.app_update && source_set == &other.source_set
+    }
+
     pub fn wire_version(&self) -> u32 {
         CONFIG_VERSION
     }
@@ -419,20 +502,23 @@ impl Config {
         if version > CONFIG_VERSION {
             return Err(format!("config.json was written by a newer version (format {version}, this app understands {CONFIG_VERSION})"));
         }
-        let cfg = if version >= 3 {
+        let (mut cfg, token_env) = if version >= 3 {
             let wire: Wire = parse_json_object(bytes).map_err(invalid)?;
             if wire.repos.is_some() {
                 return Err(invalid("format 3 lists its repositories under \"sources\", not \"repos\"".into()));
             }
-            Config::from_parts(wire.skills_dir, wire.default_interval, wire.app_update, wire.global, wire.sources)?
+            let cfg = Config::from_parts(wire.skills_dir, wire.default_interval, wire.app_update, wire.global, wire.sources)?;
+            (cfg, wire.token_env)
         } else {
             let legacy: LegacyConfig = parse_json_object(bytes).map_err(invalid)?;
             if legacy.sources.is_some() || legacy.global.is_some() {
                 return Err(invalid("\"sources\" and \"global\" are format 3 settings, but the file does not say \"version\": 3".into()));
             }
             let sources = migrate_file(version, legacy.repos)?;
-            Config::from_parts(legacy.skills_dir, legacy.default_interval, legacy.app_update, GlobalSettings::default(), sources)?
+            let cfg = Config::from_parts(legacy.skills_dir, legacy.default_interval, legacy.app_update, GlobalSettings::default(), sources)?;
+            (cfg, legacy.token_env)
         };
+        cfg.token_env = token_env;
         // A relative folder would depend on the folder the app is started in, which at sign-in is Windows' own.
         if let Some(dir) = cfg.skills_dir.as_deref().map(str::trim).filter(|d| !d.is_empty() && !Path::new(d).is_absolute()) {
             return Err(format!("the skills folder in {CONFIG_FILE} must be a full path, such as D:\\skills; '{dir}' is not one"));
@@ -465,7 +551,7 @@ impl Config {
             crate::sources::complete_lanes(&mut sources, &mut taken);
         }
         check_ids(&sources)?;
-        let mut cfg = Config { skills_dir, default_interval, app_update, source_set: SourceSet { sources, global, ..SourceSet::default() } };
+        let mut cfg = Config { skills_dir, default_interval, app_update, token_env: None, source_set: SourceSet { sources, global, ..SourceSet::default() } };
         cfg.rebuild();
         Ok(cfg)
     }
@@ -501,6 +587,7 @@ impl Config {
             skills_dir: self.skills_dir.clone(),
             default_interval: self.default_interval,
             app_update: self.app_update,
+            token_env: self.token_env.as_deref().and_then(nondefault_token_env).map(str::to_owned),
             global: self.source_set.global.clone(),
             sources: self.source_set.sources.clone(),
             repos: None,
@@ -533,10 +620,7 @@ impl Config {
     /// when the settings window opens.
     pub fn save_if_unchanged(&self, path: &Path, before: &Config) -> Result<(), String> {
         let _lock = (self != before).then(|| local_settings_lock(path)).transpose()?;
-        if Config::load_sources(path)? != *before {
-            return Err(format!("{CONFIG_FILE} changed since it was loaded ({})", path.display()));
-        }
-        if self == before { Ok(()) } else { self.write(path) }
+        save_if_unchanged(path, before, Config::load_sources, || if self == before { Ok(()) } else { self.write(path) })
     }
 
     fn write(&self, path: &Path) -> Result<(), String> {
@@ -1105,6 +1189,96 @@ mod tests {
     fn temp_dir(label: &str) -> PathBuf {
         let base = std::env::var_os("TSS_TEST_ROOT").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         base.join(format!("tss-config-{label}-{}", fsx::unique_suffix()))
+    }
+
+    #[test]
+    fn signin_settings_keeps_the_local_name_during_an_unrelated_edit() {
+        let mut cfg = Config::parse(br#"{"version":3,"token_env":"BUILD.PAT-1"}"#).unwrap();
+        cfg.default_interval = Interval::new(6, Unit::Hour);
+        let json = cfg.to_json();
+        assert!(json.contains(r#""token_env": "BUILD.PAT-1""#), "a settings edit lost the local name");
+    }
+
+    #[test]
+    fn signin_settings_reads_only_valid_nondefault_names() {
+        let dir = temp_dir("signin-name");
+        let path = dir.join(CONFIG_FILE);
+        assert_eq!(load_token_env(&path), DEFAULT_TOKEN_ENV);
+        fs::create_dir_all(&dir).unwrap();
+        for (raw, expected) in [
+            (r#""build.Pat-1""#, "build.Pat-1"),
+            (r#""GITHUB_TOKEN""#, DEFAULT_TOKEN_ENV),
+            (r#""""#, DEFAULT_TOKEN_ENV),
+            (r#""name with spaces""#, DEFAULT_TOKEN_ENV),
+            (r#""a=b""#, DEFAULT_TOKEN_ENV),
+            (r#""abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ""#, DEFAULT_TOKEN_ENV),
+            (r#"{"name":"BUILD_PAT"}"#, DEFAULT_TOKEN_ENV),
+            ("false", DEFAULT_TOKEN_ENV),
+        ] {
+            fs::write(&path, format!(r#"{{"version":3,"token_env":{raw},"default_interval":"6h"}}"#)).unwrap();
+            assert_eq!(load_token_env(&path), expected);
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.default_interval, Interval::new(6, Unit::Hour));
+            assert_eq!(cfg.to_json().contains(TOKEN_ENV_FIELD), expected != DEFAULT_TOKEN_ENV);
+        }
+        fs::write(&path, b"{ malformed").unwrap();
+        assert_eq!(load_token_env(&path), DEFAULT_TOKEN_ENV);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signin_settings_changes_only_the_local_field_even_with_portable_companions() {
+        use crate::portable::{self, SETTINGS_FILE, SOURCES_FILE};
+
+        let dir = temp_dir("signin-portable");
+        let path = dir.join(CONFIG_FILE);
+        let shared = dir.join("exe");
+        fs::create_dir_all(&shared).unwrap();
+        let original = br#"{"version":2,"repos":[{"repo":"owner/local"}],"default_interval":"6h","other":{"keep":[1,true]}}"#;
+        fs::write(&path, original).unwrap();
+        portable::export(&shared, &Config::parse(br#"{"version":3,"token_env":"LOCAL_ONLY","default_interval":"12h"}"#).unwrap()).unwrap();
+        let companions = [SETTINGS_FILE, SOURCES_FILE].map(|file| fs::read(shared.join(file)).unwrap());
+        assert!(!companions.iter().any(|bytes| bytes.windows(TOKEN_ENV_FIELD.len()).any(|part| part == TOKEN_ENV_FIELD.as_bytes())));
+
+        save_token_env(&path, "MY_PAT").unwrap();
+        assert_eq!(load_token_env(&path), "MY_PAT");
+        let new_bytes = fs::read(&path).unwrap();
+        save_token_env(&path, "MY_PAT").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new_bytes, "remembering the same name does not rewrite the file");
+        let mut changed: Map<String, Value> = parse_json_object(&new_bytes).unwrap();
+        assert_eq!(changed.remove(TOKEN_ENV_FIELD), Some("MY_PAT".into()));
+        assert_eq!(changed, parse_json_object(original).unwrap());
+
+        save_token_env(&path, DEFAULT_TOKEN_ENV).unwrap();
+        assert_eq!(load_token_env(&path), DEFAULT_TOKEN_ENV);
+        assert_eq!(parse_json_object::<Map<String, Value>>(&fs::read(&path).unwrap()).unwrap(), changed);
+        assert_eq!([SETTINGS_FILE, SOURCES_FILE].map(|file| fs::read(shared.join(file)).unwrap()), companions);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signin_settings_does_not_replace_a_busy_or_invalid_config() {
+        let dir = temp_dir("signin-write");
+        let path = dir.join(CONFIG_FILE);
+        save_token_env(&path, DEFAULT_TOKEN_ENV).unwrap();
+        assert!(!path.exists());
+        assert_eq!(save_token_env(&path, "cannot=use").unwrap_err(), validate_token_env("cannot=use").unwrap_err());
+        assert!(!path.exists());
+        let held = settings_write_lock(&dir).unwrap();
+        assert!(save_token_env(&path, "CUSTOM").unwrap_err().contains("cannot lock settings"));
+        assert!(!path.exists());
+        drop(held);
+        save_token_env(&path, "CUSTOM").unwrap();
+        assert_eq!(load_token_env(&path), "CUSTOM");
+        let fields: Map<String, Value> = parse_json_object(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(fields, Map::from_iter([("version".into(), CONFIG_VERSION.into()), (TOKEN_ENV_FIELD.into(), "CUSTOM".into())]));
+
+        for invalid in [b"{ broken".as_slice(), br#"{"version":999,"token_env":"ORIGINAL"}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(save_token_env(&path, "CUSTOM").is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

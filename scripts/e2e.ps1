@@ -6,10 +6,13 @@
 .DESCRIPTION
   Each scenario makes its own folder in %TEMP% and, where it changes upstream, its own branch of a test repository
   (named e2e-STAMP-SCENARIO; nothing else is ever changed or deleted). Both are removed afterwards (-Keep leaves the
-  folders). Needs the network and a signed-in GitHub CLI (gh) that may push to the test repositories, except
-  for -Only portable: that scenario only reads the owner's public fixture, without credentials or a branch.
+  folders). Most scenarios need the network and a signed-in GitHub CLI (gh) that may push to the test repositories.
+  Live app copies can only ask a stand-in to read the existing GitHub CLI sign-in. They cannot change it or call Git.
+  The token-wizard scenario and the canned part of private use fake tools and a local API only. Places uses a
+  throwaway Windows profile and makes anonymous requests without either tool. Only portable, plugins and token-wizard
+  skip the shared GitHub CLI preflight.
 
-  Nothing here touches the real skills folder, the real settings, the saved GitHub token or Windows' startup apps (a
+  Nothing here touches the real skills folder, the real settings, the app's saved token or Windows' startup apps (a
   copy started with TSS_HOME keeps its Start with Windows entry in keys of its own, which the scenarios delete). While a
   scenario runs, its tray app shows an icon in the notification area, and the ui scenario opens and moves windows on
   screen.
@@ -27,13 +30,14 @@
     edit-stopped  edits made while the app was not running, including ones that keep the file's size and time
     holds         a skill deleted locally, a skill deleted upstream after being edited, every skill deleted upstream
     unmanaged     folders and files that were there before the app: left alone, or adopted only when identical
-    private       a private repository: found to need the token, without any sign-in, and the token never shows
+    private       a real private repository, with and without sign-in; an extra canned check scans for its canary
     hostile       a branch full of hostile shapes: nothing may be written outside the skills folder
     names         upstream names with control and direction characters are shown escaped
     failures      a bad network, bad answers, a bad token: the skills folder must not change
     stale         GitHub answering with a tree that is newer than its commit
     empty         a folder location with no skills in it: "No skills found"
     signin        Start with Windows: the entry, a start the way Windows starts it at sign-in, copies in long folders
+    token-wizard  Sign in to GitHub with local fakes and light and dark screenshots
     ui            the window, its questions and the tray menu, driven and read from outside, with screenshots (it moves
                   the mouse pointer and uses the clipboard, putting both back, and opens a skill's folder in File
                   Explorer once, closing it again)
@@ -45,7 +49,7 @@
   The names of the scenarios to run.
 
 .PARAMETER Shots
-  Where the ui and plugins scenarios save screenshots. Default: bench\out\shots-STAMP.
+  Where the ui, plugins and token-wizard scenarios save screenshots. Default: bench\out\shots-STAMP.
 
 .PARAMETER Keep
   Keep the throwaway folders, to look at them afterwards.
@@ -69,6 +73,7 @@ param(
 . "$PSScriptRoot\common.ps1"
 . "$PSScriptRoot\e2e-lib.ps1"
 . "$PSScriptRoot\e2e-proxy.ps1"
+. "$PSScriptRoot\e2e-signin-fixtures.ps1"
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $outDir = Join-Path $RepoRoot 'bench\out'
@@ -134,16 +139,60 @@ function Close-Env($c) {
     if ($Keep) { Note "kept: $($c.Root)" } else { Remove-LiveRoot $c.Root }
 }
 
+function Get-E2eAppEnv($c, [hashtable]$More = @{}) {
+    $envForApp = $More.Clone()
+    $bin = Join-Path $c.Root 'bin'
+    if ($c.Name -eq 'places') {
+        $envForApp = Get-AnonymousAppEnv $c.Root
+        foreach ($key in $More.Keys) { $envForApp[$key] = $More[$key] }
+        if ($envForApp.USERPROFILE -ne (Join-Path $c.Root 'user') -or $envForApp.LOCALAPPDATA -ne (Join-Path $c.Root 'local')) {
+            throw 'Places requires its own profile folders.'
+        }
+        foreach ($key in 'TSS_HOME', 'TSS_SKILLS_DIR', 'TSS_AGENTS_DIR', 'TSS_INSTRUCTIONS_DIR', 'TSS_TEST_ROOT') { $envForApp[$key] = $null }
+        $envForApp.PATH = $bin
+        $envForApp.TSS_LIVE_GH_EXE = $null
+        $envForApp.TSS_COPILOT_CLI = Join-Path $bin 'no-copilot.exe'
+        return $envForApp
+    }
+
+    foreach ($key in 'TSS_HOME', 'TSS_SKILLS_DIR') {
+        if ($envForApp.ContainsKey($key) -and -not $envForApp[$key]) { throw 'Only Places can remove the app folder overrides.' }
+    }
+    if ($c.Name -eq 'private-canned' -or $c.Name -like 'token-wizard*') {
+        if (-not $c.Proxy -or -not $c.Proxy.SignInOnly) { throw 'Sign-in fixtures require the non-forwarding proxy.' }
+        foreach ($settings in (Get-SignInFixtureToolEnv $c.Root $envForApp.TSS_SIGNIN_FIXTURE_TOKEN), (Get-ProxyEnv $c.Proxy)) {
+            foreach ($key in $settings.Keys) { $envForApp[$key] = $settings[$key] }
+        }
+    } else {
+        if (-not $script:E2eTokenTools) { throw 'The read-only GitHub CLI stand-in was not prepared.' }
+        $noGh = Join-Path $bin 'no-gh.exe'
+        $signedOut = $c.Name -eq 'private-anon' -and $envForApp.TSS_GH_EXE -eq $noGh
+        foreach ($key in $script:E2eTokenTools.Keys) { $envForApp[$key] = $script:E2eTokenTools[$key] }
+        if ($signedOut) {
+            if (Test-Path -LiteralPath $noGh) { throw 'The path used to disable gh unexpectedly contains a program.' }
+            $envForApp.TSS_GH_EXE = $noGh
+            $envForApp.TSS_LIVE_GH_EXE = $null
+        }
+    }
+    $envForApp
+}
+
+function Start-E2eTray($c, [string[]]$AppArgs = @(), [hashtable]$Env = @{}) {
+    Start-LiveTray $c.Root $AppArgs (Get-EnvOf $c $Env)
+}
+
 function Get-EnvOf($c, [hashtable]$More = @{}) {
-    $e = @{}
-    if ($c.Proxy) { foreach ($k in (Get-ProxyEnv $c.Proxy).Keys) { $e[$k] = (Get-ProxyEnv $c.Proxy)[$k] } }
+    $e = if ($c.Proxy) { Get-ProxyEnv $c.Proxy } else { @{} }
     foreach ($k in $More.Keys) { $e[$k] = $More[$k] }
-    $e
+    Get-E2eAppEnv $c $e
 }
 
 # Runs the command line on the scenario's folder and writes down what it printed. $Exe runs another copy of tss.exe.
 function Tss($c, [string[]]$TssArgs, [hashtable]$Env = @{}, [string]$Exe = '', [string]$InputLine = '') {
     $r = Invoke-LiveTss $c.Root $TssArgs (Get-EnvOf $c $Env) -Exe $Exe -InputLine $InputLine
+    if ([regex]::IsMatch($r.Text, 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}')) {
+        throw 'tss printed credential-shaped text. Its output was withheld.'
+    }
     if ($Exe) { Log "  tss at $Exe" 'DarkGray' }
     Log ('  > tss {0}   (exit {1})' -f ($TssArgs -join ' '), $r.Code) 'DarkGray'
     foreach ($line in ($r.Text -split "`r?`n")) { if ($line.Trim()) { Log "      $line" 'DarkGray' } }
@@ -162,7 +211,7 @@ function Add-Repo($c, [string[]]$Options = @('--use-token', '--every', '6h'), [s
 function Start-Tray($c, [hashtable]$Env = @{}) {
     $e = @{ TSS_BENCH_REPORT = $c.Report }
     foreach ($k in $Env.Keys) { $e[$k] = $Env[$k] }
-    $c.Tray = Start-LiveTray $c.Root @() (Get-EnvOf $c $e)
+    $c.Tray = Start-E2eTray $c @() $e
     $c.Tray
 }
 
@@ -261,7 +310,7 @@ function Test-Install {
 
 # Every other scenario names the app's folders with TSS_HOME and TSS_SKILLS_DIR. Here both are removed, so the app
 # works its folders out as on a real computer: from %USERPROFILE% and %LOCALAPPDATA%, which point into the throwaway
-# folder. A cmd.exe started with the same environment proves that before the app runs.
+# folder. Check the exact child launch settings before running the CLI or tray.
 function Test-Places {
     $c = New-Env 'places' -NoBranch
     try {
@@ -280,9 +329,10 @@ function Test-Places {
         $mine = Get-DiskStamp (Join-Path $skills 'my-own')
         $copilotFile = Get-BlobId (Join-Path $copilot 'config.json')
 
-        $seen = Get-LiveChildEnv $c.Root $real
+        $seen = (New-LiveStartInfo $c.Root 'tss.exe' @() (Get-EnvOf $c $real)).EnvironmentVariables
         $safe = $seen['USERPROFILE'] -eq $user -and $seen['LOCALAPPDATA'] -eq $local -and -not $seen.ContainsKey('TSS_HOME') -and -not $seen.ContainsKey('TSS_SKILLS_DIR') -and
-            -not $seen.ContainsKey('TSS_AGENTS_DIR') -and -not $seen.ContainsKey('TSS_INSTRUCTIONS_DIR')
+            -not $seen.ContainsKey('TSS_AGENTS_DIR') -and -not $seen.ContainsKey('TSS_INSTRUCTIONS_DIR') -and -not $seen.ContainsKey('TSS_TEST_ROOT') -and
+            $seen['PATH'] -eq (Join-Path $c.Root 'bin') -and $seen['TSS_NO_SAVED_TOKEN'] -eq '1'
         Check 'a program started this way sees the throwaway profile and no TSS_ folders' $safe "USERPROFILE=$($seen['USERPROFILE']); LOCALAPPDATA=$($seen['LOCALAPPDATA'])"
         if (-not $safe) { throw 'refusing to start the app: it could use the real folders' }
 
@@ -300,6 +350,7 @@ function Test-Places {
         [void](Wait-Live { (Get-MarkCount $c.Report 'job-poll') -ge 1 } 'the first poll to finish' 60)
         [void](Get-ChildItem -LiteralPath $skills -Recurse -Force -ErrorAction SilentlyContinue)
         [void](Wait-Quiet $c.Report 4)
+        Check 'the public source installs without opening the sign-in wizard' ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
 
         $diff = @(Compare-WithUpstream $skills $c.Repo $c.Ref 'skills' | Where-Object { $_ -notmatch ': my-own/' })
         Check 'the tray installed every skill in %USERPROFILE%\.copilot\skills, equal to upstream' ($diff.Count -eq 0) (($diff | Select-Object -First 4) -join '; ')
@@ -401,14 +452,14 @@ function Test-Portable {
         Copy-Item -LiteralPath $localConfig -Destination (Join-Path $secondHome 'config.json')
         $secondReport = Join-Path $c.Root 'out\machine-2-marks.txt'
         $anon.TSS_BENCH_REPORT = $c.Report
-        $c.Tray = Start-LiveTray $c.Root @() $anon
+        $c.Tray = Start-E2eTray $c @() $anon
         $other = $anon.Clone()
         $other.TSS_HOME = $secondHome
         $other.TSS_SKILLS_DIR = $secondSkills
         $other.TSS_AGENTS_DIR = Join-Path $c.Root 'machine-2\agents'
         $other.TSS_INSTRUCTIONS_DIR = Join-Path $c.Root 'machine-2\instructions'
         $other.TSS_BENCH_REPORT = $secondReport
-        $c.Tray2 = Start-LiveTray $c.Root @() $other
+        $c.Tray2 = Start-E2eTray $c @() $other
         $firstSkill = Join-Path $c.Skills 'alpha\scripts\hello.ps1'
         $secondSkill = Join-Path $secondSkills 'alpha\scripts\hello.ps1'
         [void](Wait-Live { Test-Path -LiteralPath $firstSkill } 'the first machine to install from shared sources' 120)
@@ -504,7 +555,7 @@ function Test-Mixed {
             (Get-BlobId $configFile) -eq $configHash -and (Get-BlobId $firstState) -eq $stateHash -and (Get-Entries $nested) -eq 'personal.agent.md,review.agent.md'
         )
         if ((Tss $c @('portable') $first).Code -ne 0) { throw 'could not export the Skills folder source' }
-        $c.Tray = Start-LiveTray $c.Root @() $second
+        $c.Tray = Start-E2eTray $c @() $second
         [void](Wait-Live { Test-Path -LiteralPath (Join-Path $second.TSS_SKILLS_DIR 'starter\SKILL.md') } 'the tray to install the shared skill' 90)
         $win = Open-Window $c.Tray
         [void](Wait-Quiet $second.TSS_BENCH_REPORT 4)
@@ -1043,7 +1094,7 @@ function Test-Unmanaged {
         Check 'a new process leaves the search paused' ($paused.Text -match 'search paused' -and (Read-Skill $c 'slow\SKILL.md') -eq "old slow fixture`n")
         [void](Start-Tray $c)
         [void](Wait-Live { (Get-MarkCount $c.Report 'job-startup') -ge 1 } 'the history startup' 60)
-        $second = Start-LiveTray $c.Root
+        $second = Start-E2eTray $c
         [void]$second.WaitForExit(5000)
         $win = Wait-Live { $w = Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible; if ($w -ne [IntPtr]::Zero) { $w } } 'the history window' 10
         [void][TssLive]::SetWindowPos($win, [IntPtr](-1), 0, 0, 0, 0, 0x13)
@@ -1099,8 +1150,7 @@ function Find-TokenLeaks([string]$Token, [object[]]$Envs, [string[]]$Printed) {
     , @($hits)
 }
 
-function Test-Private {
-    $token = (Invoke-Gh @('auth', 'token', '--hostname', 'github.com')).Trim()
+function Test-PrivateGitHub {
     $printed = New-Object System.Collections.Generic.List[string]
     $c = $null
     $d = $null
@@ -1128,11 +1178,9 @@ function Test-Private {
         $again = @($c.Proxy.Entries() | Select-Object -Skip $seen)
         Check 'a second check sends the token at once, and GitHub answered "not modified"' ($r.Code -eq 0 -and $again.Count -ge 1 -and @($again | Where-Object { $_ -notmatch 'auth=yes' }).Count -eq 0 -and @($again | Where-Object { $_ -match '-> 304 ' }).Count -ge 1) "exit $($r.Code); $($again.Count) request(s)"
 
-        # No sign-in anywhere: the app cannot find gh, whose token lives in the Windows keyring whatever its settings
-        # say. A token saved in Credential Manager is shared by every copy of the app and is never touched, so with one
-        # saved this half cannot run.
+        # Keep the PATH trick; explicitly disable the read-only stand-in for the signed-out checks too.
         $d = New-Env 'private-anon' $PrivateRepo -NoBranch -WithProxy
-        $noSignIn = @{ PATH = "$env:SystemRoot\System32;$env:SystemRoot"; GH_TOKEN = $null; GITHUB_TOKEN = $null }
+        $noSignIn = @{ PATH = "$env:SystemRoot\System32;$env:SystemRoot"; GH_TOKEN = $null; GITHUB_TOKEN = $null; TSS_GH_EXE = (Join-Path $d.Root 'bin\no-gh.exe') }
         Add-Repo $d @('--every', '6h')
         # The add's own preview requests are not part of what is checked here.
         $d.Proxy.Clear()
@@ -1150,9 +1198,66 @@ function Test-Private {
             Check 'and no request carried a token' ($anon.Count -gt 0 -and @($anon | Where-Object { $_ -match 'auth=yes' }).Count -eq 0) "$($anon.Count) request(s)"
         }
 
-        $leaks = Find-TokenLeaks $token @($c, $d) $printed.ToArray()
-        Check 'the token is nowhere: not in the settings, the saved state, the output, the proxy logs or this log' ($leaks.Count -eq 0) ($leaks -join '; ')
+        # Search for credential-shaped text without retrieving the developer's credential in PowerShell.
+        $leaks = Find-TokenLeaks '' @($c, $d) $printed.ToArray()
+        Check 'no credential-shaped text in settings, saved state, CLI output or logs' ($leaks.Count -eq 0) ($leaks -join '; ')
     } finally { Close-Env $c; Close-Env $d }
+}
+
+# A separate canned pass checks the exact canary as well, without access to the developer's gh.
+function Test-PrivateCanned {
+    $canary = New-SignInCanary
+    $c = New-Env 'private-canned' ([TssProxy]::SignInRepo) -NoBranch
+    $printed = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $c.Proxy = Start-ChaosProxy -SignInCanary $canary
+        Build-SignInFixtureTools $c.Root
+        $appEnv = Get-SignInFixtureToolEnv $c.Root $canary
+        $appEnv = Get-EnvOf $c $appEnv
+        $c.Id = 'private-skills'
+        $config = @{
+            version = 3; default_interval = '6h'; global = @{ types = @{ plugins = $false } }
+            sources = @(@{ id = $c.Id; repo = $c.Repo; branch = ''; path = '' })
+        }
+        [IO.File]::WriteAllText((Join-Path $c.Home 'config.json'), ($config | ConvertTo-Json -Depth 6))
+        $before = Get-DiskStamp $c.Skills
+        $r = Invoke-LiveTss $c.Root @('check') $appEnv
+        $printed.Add($r.Text)
+        $anon = $c.Proxy.Entries() -join ' | '
+        Check 'without sign-in the CLI says why, sends no token and installs nothing' (
+            $r.Code -ne 0 -and $r.Text -match 'could not find' -and $r.Text -match 'gh auth login' -and
+            $anon -match '-> 404 .*auth=no' -and $anon -notmatch 'auth=yes' -and (Get-DiskStamp $c.Skills) -eq $before) "exit $($r.Code)"
+
+        $first = $c.Proxy.Entries().Length
+        [IO.File]::WriteAllText((Join-Path $c.Root 'fixture\gh-signed-in'), '')
+        $r = Invoke-LiveTss $c.Root @('check') $appEnv
+        $printed.Add($r.Text)
+        $signed = @($c.Proxy.Entries() | Select-Object -Skip $first)
+        $skill = Join-Path $c.Skills 'wizard-skill\SKILL.md'
+        Check 'the private fixture installs through the fake gh without --use-token' (
+            $r.Code -eq 0 -and (Test-Path -LiteralPath $skill) -and $signed.Length -ge 2 -and
+            $signed[0] -match '-> 404 .*auth=no' -and ($signed -join ' ') -match 'file -> 200 .*auth=yes canary=yes') "exit $($r.Code)"
+        $r = Invoke-LiveTss $c.Root @('token', 'status') $appEnv
+        $printed.Add($r.Text)
+        Check 'the CLI remembers which repository needs sign-in' ($r.Text -match 'Repositories that send the token: private-skills') "exit $($r.Code)"
+        $seen = $c.Proxy.Entries().Length
+        $r = Invoke-LiveTss $c.Root @('check') $appEnv
+        $printed.Add($r.Text)
+        $again = @($c.Proxy.Entries() | Select-Object -Skip $seen)
+        Check 'an unchanged check sends the fake credential directly and receives 304' (
+            $r.Code -eq 0 -and ($again -join ' ') -match '-> 304 .*auth=yes canary=yes' -and ($again -join ' ') -notmatch 'auth=no') "exit $($r.Code)"
+    } finally {
+        try {
+            if ($c.Proxy) { $c.Proxy.Stop(); $printed.Add(($c.Proxy.Entries() -join "`n")) }
+            $leaks = Find-TokenLeaks $canary @($c) $printed.ToArray()
+            Assert-SignInCanaryAbsent -Canary $canary -Text ($printed.ToArray()) -Files $script:LogPath -Roots $c.Root
+            Check 'no canary in CLI output, fixture files, report or proxy log' ($leaks.Count -eq 0) ($leaks -join '; ')
+        } finally { Close-Env $c }
+    }
+}
+
+function Test-Private {
+    try { Test-PrivateGitHub } finally { Test-PrivateCanned }
 }
 
 # ---------------------------------------------------------------- hostile
@@ -2077,12 +2182,12 @@ function Test-Ui {
         Check 'Settings shows the skills folder the app was given' ($folder -eq $c.Skills) $folder
         $default = Read-Ui $win $UiPanel.Page $UiId.DefaultEvery
         Check 'the default Sync every interval is 1 day' ($default -match '^Sync every\r?\n1 day$') $default
-        # The saved token is shared by every copy of the app, so either way is right; what is shown must agree with it.
+        # Inspect the isolated copy's sign-in row without changing its credential.
         $token = Read-Ui $win $UiPanel.Page $UiId.TokenText
-        $save = Read-Ui $win $UiPanel.Page 323
-        $delete = Read-Ui $win $UiPanel.Page 324
-        $agrees = ($token -match 'No token is saved, so your GitHub CLI sign-in is used' -and $save -like 'Save a token*' -and $null -eq $delete) -or ($token -match 'Your token is saved' -and $save -like 'Replace token*' -and $delete -eq 'Delete token')
-        Check 'it says the token is used by itself, and offers to save, replace or delete one as fits' $agrees "$token / $save / $delete"
+        $signIn = Read-Ui $win $UiPanel.Page $UiId.SignInSettings
+        $delete = Read-Ui $win $UiPanel.Page $UiId.DeleteToken
+        $agrees = ($token -match 'No token is saved, so your GitHub CLI sign-in is used' -and $null -eq $delete) -or ($token -match 'Your token is saved' -and $delete -eq 'Delete token')
+        Check 'it offers sign-in and only offers deletion for a saved token' ($signIn -eq "Sign in$([char]0x2026)" -and $agrees) "$token / $signIn / $delete"
         $switch = Find-Ui $win $UiPanel.Page $UiId.Startup
         $startNote = Read-Ui $win $UiPanel.Page $UiId.StartupText
         $offSwitch = $switch -ne [IntPtr]::Zero -and [TssLive]::IsWindowEnabled($switch) -and -not (Get-Checked $win $UiPanel.Page $UiId.Startup)
@@ -2110,9 +2215,9 @@ function Test-Ui {
         $pic = Save-Shot $win '02b-settings-sources'
         Test-Painted $pic $win 'Settings, its Sources group' @(@($UiPanel.Page, ($UiId.GlobalType + 3)), @($UiPanel.Page, $UiId.GlobalRepoItems), @($UiPanel.Page, $UiId.IgnoredEdit))
         Test-Layout $win 'Settings, its Sources group'
-        Show-PageControl $win 323
+        Show-PageControl $win $UiId.SignInSettings
         $pic = Save-Shot $win '02c-settings-startup-token'
-        Test-Painted $pic $win 'Settings, Start with Windows and the token' @(@($UiPanel.Page, $UiId.Startup), @($UiPanel.Page, $UiId.SkillsDir), @($UiPanel.Page, 323))
+        Test-Painted $pic $win 'Settings, Start with Windows and the token' @(@($UiPanel.Page, $UiId.Startup), @($UiPanel.Page, $UiId.SkillsDir), @($UiPanel.Page, $UiId.SignInSettings))
         [void][TssLive]::SendMessageW($pagePane, 0x115, [IntPtr]6, [IntPtr]::Zero) # SB_TOP
         Start-Sleep -Milliseconds 300
         Test-Layout $win 'Settings'
@@ -2127,7 +2232,9 @@ function Test-Ui {
         $said = Read-Panel $ask $AskPanel
         Note "the question: $said"
         $note = Read-Ui $ask $AskPanel $AskId.Note
-        Check 'it has no box for a token; a note says private repositories work by themselves' ($note -like 'Private repositories work automatically*' -and $said -notmatch 'Use my token|Private repository$') $note
+        Check 'it has no box for a token; a note says private repositories work by themselves' (
+            $note -ceq 'Private repositories work automatically once you are signed in to GitHub. Settings shows the ways to sign in.' -and
+            $said -notmatch 'Use my token|Private repository$') $note
         Check 'it asks for the location only: no type picker, as the app finds every type' ($null -eq (Read-Ui $ask $AskPanel $AskId.Choice) -and (Read-Ui $ask $AskPanel $AskId.Label) -eq 'GitHub repository, branch or folder') (Read-Ui $ask $AskPanel $AskId.Label)
         Check 'the Add question names the schedule and its current value' (
             (Read-Ui $ask $AskPanel $AskId.ComboLabel) -ceq 'Sync every' -and
@@ -2655,11 +2762,24 @@ function Test-Ui {
         Test-Layout $win 'a failed check'
         Test-TabOrder $win 'a failed check'
         foreach ($case in @(@('404', 'Not found'), @('redirect', 'Repository moved'))) {
+            $before = $c.Proxy.Entries().Length
             $c.Proxy.SetMode('api', $case[0])
             $status = $case[1]
             Click-Ui $win $UiPanel.Page $UiId.Retry
             $nav = Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -ge 1 -and $n[0].Sub -eq $status) { $n[0] } } 30
             Check "when GitHub answers $($case[0]), Try again ends with the list saying `"$status`"" ($null -ne $nav) (Show-Nav $win)
+            if ($case[0] -eq '404') {
+                $wizard = Wait-Maybe { $d = Find-TokenWizard $c.Tray; if ($d -ne [IntPtr]::Zero) { $d } } 2
+                $authenticated = @($c.Proxy.Entries() | Select-Object -Skip $before | Where-Object { $_ -match '\[404\] -> 404 .*\bauth=yes\b' }).Count -gt 0
+                $evidence = if (-not $authenticated) { 'The proxy did not see an authenticated 404.' }
+                    elseif ($wizard) { 'The sign-in window opened for an authenticated 404.' }
+                    else { 'The proxy saw an authenticated 404 and no sign-in window opened.' }
+                Check 'a 404 while a token is in use does not open the sign-in window' ($authenticated -and -not $wizard) $evidence
+                if ($wizard) {
+                    Click-Ui $wizard $AskPanel $WizardId.CANCEL
+                    Wait-WizardClosed $c
+                }
+            }
             Start-Sleep -Milliseconds 400
             Note ("the page ($status): " + (Read-Ui $win $UiPanel.Page $UiId.InfoLead) + ' ' + ((Read-Ui $win $UiPanel.Page $UiId.InfoText) -replace '\s+', ' '))
         }
@@ -2700,7 +2820,7 @@ function Test-Ui {
         Send-Key (Get-Ui $win $UiPanel.Nav $UiId.NavAdd) $VK_ESCAPE
         $closed = Wait-Maybe { if ((Find-LiveWindow $tray.Id $WINDOW_CLASS) -eq [IntPtr]::Zero) { $true } } 5
         Check 'Esc closes the window, and the app keeps running' ($closed -and -not $tray.HasExited)
-        $second = Start-LiveTray $c.Root @() (Get-EnvOf $c @{ TSS_BENCH_REPORT = $c.Report })
+        $second = Start-E2eTray $c @() @{ TSS_BENCH_REPORT = $c.Report }
         $ended = $second.WaitForExit(8000)
         if (-not $ended) { Stop-Process -Id $second.Id -Force }
         $win = Wait-Maybe { $w = Find-LiveWindow $tray.Id $WINDOW_CLASS -Visible; if ($w -ne [IntPtr]::Zero) { $w } } 8
@@ -2970,7 +3090,7 @@ function Test-Signin {
         $real = Get-RealStartup
         $mainTray = [TssLive]::LongPath((Join-Path $c.Root 'bin\tiny-skill-sync.exe'))
         $entry = "`"$mainTray`" --background"
-        $quiet = @{ TSS_HOME = $c.Home; TSS_SKILLS_DIR = $c.Skills; TSS_AGENTS_DIR = (Join-Path $c.Root 'agents'); TSS_INSTRUCTIONS_DIR = (Join-Path $c.Root 'instructions'); TSS_BENCH_REPORT = $null }
+        $quiet = Get-EnvOf $c @{ TSS_HOME = $c.Home; TSS_SKILLS_DIR = $c.Skills; TSS_AGENTS_DIR = (Join-Path $c.Root 'agents'); TSS_INSTRUCTIONS_DIR = (Join-Path $c.Root 'instructions'); TSS_BENCH_REPORT = $null }
         $plain = 'Starts in the tray when you sign in to Windows, without opening its window.'
         $other = { param([string]$Path) "Windows starts another copy when you sign in: $Path. Run 'tss startup on' to start this copy instead." }
         # What tss startup printed: exit 0, the state in a few words, then the note.
@@ -3039,7 +3159,7 @@ function Test-Signin {
         Check 'started from the entry again while it runs, the second copy ends at once with 0 and shows nothing' ($code -eq 0 -and (Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible) -eq [IntPtr]::Zero) "exit code $code"
 
         # ---- started by hand while it runs: the running copy opens its window
-        $byHand = Start-LiveTray $c.Root
+        $byHand = Start-E2eTray $c
         $running.Add($byHand)
         $ended = $byHand.WaitForExit(8000)
         $win = Wait-Maybe { $w = Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible; if ($w -ne [IntPtr]::Zero) { $w } } 10
@@ -3053,7 +3173,7 @@ function Test-Signin {
         Remove-Item -LiteralPath $c.Report -Force -ErrorAction SilentlyContinue
         $c.Tray = Get-EntryProcess (Start-Entry $entry $withReport)
         [void](& $inTray $c.Tray)
-        $byHand = Start-LiveTray $c.Root
+        $byHand = Start-E2eTray $c
         $running.Add($byHand)
         $ended = $byHand.WaitForExit(8000)
         $win = Wait-Maybe { $w = Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible; if ($w -ne [IntPtr]::Zero) { $w } } 10
@@ -3491,6 +3611,812 @@ function Test-Autodetect {
     }
 }
 
+# ---------------------------------------------------------------- token-wizard
+
+function Wait-WizardPage($c, [string]$Heading) {
+    Wait-Live {
+        $w = Find-TokenWizard $c.Tray
+        if ($w -ne [IntPtr]::Zero -and (Read-Ui $w $AskPanel $WizardId.HEADING) -ceq $Heading) { $w }
+    } "the wizard page '$Heading'" 10 80
+}
+
+function Wait-WizardStatus([IntPtr]$Wizard, [string]$Prefix) {
+    Wait-Live {
+        $status = Read-Ui $Wizard $AskPanel $WizardId.STATUS
+        if ($status -like "$Prefix*") { $status }
+    } "the wizard status '$Prefix'" 10 80
+}
+
+function Wait-WizardClosed($c) {
+    [void](Wait-Live { (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero } 'the sign-in wizard to close' 5 80)
+}
+
+function Focus-WizardControl([IntPtr]$Wizard, [int]$Id) {
+    $target = Get-Ui $Wizard $AskPanel $Id
+    if (-not [TssLive]::Foreground($Wizard)) { throw 'Could not bring the fixture wizard to the front for keyboard input.' }
+    for ($i = 0; $i -lt 16; $i++) {
+        $focus = [TssLive]::Focused($Wizard)
+        if ($focus -eq $target) { return $target }
+        Send-FocusedKeys $Wizard $focus '{TAB}'
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Tab did not reach wizard control $Id."
+}
+
+function Send-WizardKey([IntPtr]$Wizard, [int]$Id, [string]$Key) {
+    Send-FocusedKeys $Wizard (Focus-WizardControl $Wizard $Id) $Key
+}
+
+function Read-WizardLabel([IntPtr]$Wizard, [int]$Id) { Read-Ui $Wizard $AskPanel $Id }
+
+function Save-WizardProof($c, [IntPtr]$Wizard, [string]$Page) {
+    $panel = [TssLive]::GetDlgItem($Wizard, $AskPanel)
+    $labels = @(foreach ($control in (Get-Layout $panel | Where-Object { $_.Shown })) {
+        if ($control.Id -eq $WizardId.TOKEN) {
+            if (-not ($control.Style -band 0x20)) { throw 'The token edit is not password-masked; no screenshot taken.' }
+        } else { [TssLive]::Text($control.Handle) }
+    })
+    $c.Printed.Add(($labels -join "`n"))
+    Assert-SignInCanaryAbsent -Canary $c.Canary -Text $labels
+    Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $labels
+    $shot = Save-Shot $Wizard "token-wizard-$($c.Theme)-$Page"
+    $height = [TssLive]::VisibleHeight($Wizard)
+    $dpi = [TssLive]::GetDpiForWindow($Wizard)
+    $checkHeight = $dpi -eq 96 -and (Read-WizardLabel $Wizard $WizardId.STEP) -cne 'Step 1 of 2'
+    $limit = if ($checkHeight) { '; limit: 520 px' } else { '; report only' }
+    Check "$($c.Label): screenshot $Page" ($null -ne $shot -and $height -gt 0 -and $dpi -gt 0 -and (-not $checkHeight -or $height -le 520)) (
+        "$($shot.Path); visible height: $height px at $dpi DPI$limit")
+}
+
+function Save-WizardContextProof($c, [IntPtr]$Window, [int]$Panel, [int]$Id, [string]$Expected, [string]$Page) {
+    $labels = Read-Panel $Window $Panel
+    Assert-SignInCanaryAbsent -Canary $c.Canary -Text $labels
+    Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $labels
+    $c.Printed.Add($labels)
+    $h = Get-Ui $Window $Panel $Id
+    $bounds = [int[]]([TssLive]::Bounds($h) -split ',')
+    $pane = [int[]]([TssLive]::Bounds([TssLive]::GetDlgItem($Window, $Panel)) -split ',')
+    $visible = [TssLive]::Shown($h) -and $bounds[0] -ge $pane[0] -and $bounds[1] -ge $pane[1] -and $bounds[2] -le $pane[2] -and $bounds[3] -le $pane[3]
+    $shot = Save-Shot $Window "token-wizard-$($c.Theme)-$Page"
+    Check "$($c.Label): screenshot $Page shows the sign-in entry or note" ($null -ne $shot -and $visible -and [TssLive]::Text($h) -ceq $Expected) $shot.Path
+}
+
+function Wizard-Flag($c, [string]$Name, [string]$Value = '') {
+    [IO.File]::WriteAllText((Join-Path $c.Fixture $Name), $Value)
+}
+
+function Clear-WizardFlag($c, [string]$Name) {
+    Remove-Item -LiteralPath (Join-Path $c.Fixture $Name) -ErrorAction SilentlyContinue
+}
+
+function Read-WizardChild($c, [string]$Command, [string]$Exe) {
+    $file = Join-Path $c.Fixture "$Command.pid"
+    $pidText = Wait-Live { if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } } "the fake $Command child to start" 5 50
+    $p = [Diagnostics.Process]::GetProcessById([int]$pidText)
+    if ($p.MainModule.FileName -ne (Join-Path $c.Root "bin\$Exe.exe")) { throw 'The fixture child did not run from the isolated bin folder.' }
+    $c.Children.Add($p)
+    $p
+}
+
+function Check-WizardCredential($c, [bool]$Saved, [string]$When) {
+    Check "$($c.Label): $When" (($c.Credential -cin [TssScripts.TestCredential]::Names()) -eq $Saved)
+}
+
+function Check-WizardSettings($c, [IntPtr]$Window, [bool]$Saved) {
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    $text = Wait-Live { Read-Ui $Window $UiPanel.Page $UiId.TokenText } 'the Settings sign-in row' 8 80
+    $delete = Read-Ui $Window $UiPanel.Page $UiId.DeleteToken
+    $c.Printed.Add($text)
+    Assert-SignInCanaryAbsent -Canary $c.Canary -Text $text
+    Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $text
+    $expected = if ($Saved) { 'Your token is saved in Windows Credential Manager on this PC.' } else { 'No token is saved, so your GitHub CLI sign-in is used if you have one.' }
+    $buttonOK = if ($Saved) { $delete -eq 'Delete token' } else { $null -eq $delete }
+    Check "$($c.Label): Settings reports the expected sign-in" ($text.Contains($expected) -and $buttonOK) (($text -replace [char]0x2019, "'") + "; Delete token: $($null -ne $delete)")
+}
+
+function Open-WizardButton($c, [IntPtr]$Window, [int]$Button) {
+    if ($Button -eq $UiId.SignInSettings) { Show-PageControl $Window $Button }
+    Click-Ui $Window $UiPanel.Page $Button
+    $w = Wait-WizardPage $c 'Sign in to GitHub'
+    Check "$($c.Label): button opens Step 1 with Cancel" ((Read-WizardLabel $w $WizardId.STEP) -eq 'Step 1 of 2' -and (Read-WizardLabel $w $WizardId.CANCEL) -eq 'Cancel')
+    $w
+}
+
+function Choose-WizardWay($c, [IntPtr]$Wizard, [int]$Way, [string]$Heading) {
+    [void](Wait-Live { [TssLive]::IsWindowEnabled((Get-Ui $Wizard $AskPanel $Way)) } 'the sign-in way to be detected' 8 80)
+    Click-Ui $Wizard $AskPanel $Way
+    [void](Wait-Live { Get-Checked $Wizard $AskPanel $Way } 'the selected sign-in way' 5 80)
+    Send-WizardKey $Wizard $Way '{ENTER}'
+    Wait-WizardPage $c $Heading
+}
+
+function Finish-TokenWizard($c, [bool]$Saved, [string]$Name, [switch]$GitHubCli) {
+    $w = Wait-WizardPage $c 'Signed in as octocat'
+    $note = Read-WizardLabel $w $WizardId.NOTE
+    Assert-SignInCanaryAbsent -Canary $c.Canary -Text $note
+    Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $note
+    $expected = if ($Saved -and $GitHubCli) { 'The GitHub CLI keeps this sign-in. Tiny Skill Sync still uses the saved token first.' }
+        elseif ($Saved) { 'Saved in Windows Credential Manager.' }
+        else { 'The GitHub CLI keeps this sign-in. Tiny Skill Sync saved nothing.' }
+    Check "$($c.Label): Finish says where sign-in is kept" ($note -ceq $expected) $note
+    if ($Name) { Save-WizardProof $c $w "$Name-finish" }
+    Send-WizardKey $w $WizardId.PRIMARY '{ENTER}'
+    Wait-WizardClosed $c
+    Check-WizardCredential $c $Saved 'credential state matches the chosen way'
+}
+
+function Submit-WizardPreview($c, [IntPtr]$Window, [switch]$CaptureAdd) {
+    if (-not [TssLive]::Foreground($Window)) { throw 'Could not bring the fixture window to the front for Preview.' }
+    Click-Ui $Window $UiPanel.Nav $UiId.NavAdd
+    $add = Wait-Live { $a = Find-Ask $c.Tray; if ($a -ne [IntPtr]::Zero) { $a } } 'the Add source question' 10 80
+    Set-UiText (Get-Ui $add $AskPanel $AskId.Edit) $c.Repo
+    [void](Wait-Live { [TssLive]::GetForegroundWindow() -eq $add } 'the Add source question to be in front' 5 80)
+    if ($CaptureAdd) {
+        Save-WizardContextProof $c $add $AskPanel $AskId.Note `
+            'Private repositories work automatically once you are signed in to GitHub. Settings shows the ways to sign in.' '03-add'
+    }
+    Click-Ui $add $AskPanel $AskId.Ok
+}
+
+function Start-WizardPreview($c, [IntPtr]$Window, [switch]$CaptureAdd) {
+    Submit-WizardPreview $c $Window -CaptureAdd:$CaptureAdd
+    try { Wait-WizardPage $c 'Sign in to GitHub' } catch {
+        $shown = Read-Panel $Window $UiPanel.Page
+        $evidence = "main window in front: $([TssLive]::GetForegroundWindow() -eq $Window); $shown; $($c.Proxy.Entries() -join ' | ')"
+        Assert-SignInCanaryAbsent -Canary $c.Canary -Text $evidence
+        Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $evidence
+        Check "$($c.Label): foreground Preview opens the wizard on page 1" $false $evidence
+        $shot = Save-Shot $Window "token-wizard-$($c.Theme)-$($c.Method)-no-wizard"
+        if ($shot) { Note "Evidence: $($shot.Path)" }
+        throw
+    }
+}
+
+function Wait-WizardInstall($c) {
+    $file = Join-Path $c.Skills 'wizard-skill\SKILL.md'
+    [void](Wait-Live { Test-Path -LiteralPath $file } 'the pinned fixture skill to install' 15 100)
+    $expected = "---`nname: wizard-skill`ndescription: A sign-in fixture.`n---`nUse this fixture to check sign-in.`n"
+    Check "$($c.Label): installed the pinned fixture without reopening the wizard" (([IO.File]::ReadAllText($file) -ceq $expected) -and (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+}
+
+function Release-WizardDevice($c, [IntPtr]$Wizard) {
+    $w = Choose-WizardWay $c $Wizard $WizardId.WAY_GH 'Sign in with the GitHub CLI'
+    [void](Wait-Live { (Read-WizardLabel $w $WizardId.CODE) -eq 'ABCD-1234' } 'the fake device code' 8 80)
+    Wizard-Flag $c 'gh-release' 'ok'
+}
+
+function Test-WizardComparison($c, [IntPtr]$Window) {
+    Open-Repo $Window
+    $file = Join-Path $c.Skills 'wizard-skill\SKILL.md'
+    [IO.File]::AppendAllText($file, "`nLocal words for the sign-in comparison.`n")
+    $edited = Get-DiskStamp $c.Skills
+    $show = Wait-Live {
+        Read-Skills $Window | ForEach-Object { $_.Buttons } | Where-Object { $_.Text -eq 'Show changes' } | Select-Object -First 1
+    } 'Show changes on the edited fixture skill' 12 100
+
+    Clear-WizardFlag $c 'gh-signed-in'
+    if (-not [TssLive]::Foreground($Window)) { throw 'Could not bring the fixture comparison window to the front.' }
+    Click-Ui $Window $UiPanel.Page $show.Id
+    $w = Wait-WizardPage $c 'Sign in to GitHub'
+    Release-WizardDevice $c $w
+    Finish-TokenWizard $c $false ''
+    $diff = Wait-Live {
+        $change = Read-Ui $Window $UiPanel.Files $UiId.File
+        if ($change -like '*SKILL.md*') { $change }
+    } 'the interrupted comparison to show SKILL.md after Finish' 12 100
+    Check "$($c.Label): Finish retries the comparison without opening the wizard again" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero) (($diff -replace [char]0x00b7, '/') -replace "`n", ' / ')
+
+    Clear-WizardFlag $c 'gh-signed-in'
+    $resolve = Get-MarkCount $c.Report 'job-resolve'
+    $replace = @(Get-Layout ([TssLive]::GetDlgItem($Window, $UiPanel.Head)) | Where-Object {
+        $_.Shown -and $_.Id -ge $UiId.DiffAction -and [TssLive]::Text($_.Handle) -eq 'Use the GitHub version'
+    }) | Select-Object -First 1
+    if (-not $replace) { throw 'The verified comparison did not offer Use the GitHub version.' }
+    Click-Ui $Window $UiPanel.Head $replace.Id
+    $w = Wait-WizardPage $c 'Sign in to GitHub'
+    Release-WizardDevice $c $w
+    Finish-TokenWizard $c $false ''
+    [void](Wait-Quiet $c.Report 2 10)
+    Check "$($c.Label): Finish never replays the failed Resolve" (
+        (Get-MarkCount $c.Report 'job-resolve') -eq ($resolve + 1) -and (Get-DiskStamp $c.Skills) -eq $edited -and (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+}
+
+function Test-OldWizardGh($c, [IntPtr]$Window) {
+    Clear-WizardFlag $c 'gh-signed-in'
+    Wizard-Flag $c 'gh-old'
+    $argsFile = Join-Path $c.Fixture 'gh-login-args.txt'
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    $w = Open-WizardButton $c $Window $UiId.SignInSettings
+    $w = Choose-WizardWay $c $w $WizardId.WAY_GH 'Sign in with the GitHub CLI'
+    $result = Wait-Live {
+        if ((Read-WizardLabel $w $WizardId.CODE) -eq 'ABCD-1234') { 'code' }
+        elseif ((Read-WizardLabel $w $WizardId.STATUS) -like '*closed before a sign-in finished*') { 'rejected' }
+    } 'the old gh device code or failure' 8 80
+    if ($result -eq 'code') {
+        Wizard-Flag $c 'gh-release' 'ok'
+        Finish-TokenWizard $c $false ''
+        Check "$($c.Label): old gh still reaches the device code and finishes" $true ([IO.File]::ReadAllLines($argsFile) -join ' | ')
+        return
+    }
+    $first = [IO.File]::ReadAllLines($argsFile)
+    $status = Read-WizardLabel $w $WizardId.STATUS
+    $primary = Read-WizardLabel $w $WizardId.PRIMARY
+    Save-WizardProof $c $w 'old-gh'
+    if ($primary -eq 'Try again') {
+        Click-Ui $w $AskPanel $WizardId.PRIMARY
+        [void](Wait-Live { [IO.File]::ReadAllLines($argsFile).Length -gt $first.Length } 'the Try again invocation of old gh' 6 80)
+    }
+    $all = [IO.File]::ReadAllLines($argsFile)
+    Check "$($c.Label): old gh still reaches the device code and finishes" $false (
+        "$status [$primary]; automatic attempts: $($first.Length); argv including Try again: $($all -join ' | ')")
+    Click-Ui $w $AskPanel $WizardId.CANCEL
+    Wait-WizardClosed $c
+}
+
+function Test-WizardChooseKeys($c, [IntPtr]$Wizard) {
+    [void](Wait-Live {
+        [TssLive]::IsWindowEnabled((Get-Ui $Wizard $AskPanel $WizardId.WAY_GIT)) -and
+            [TssLive]::IsWindowEnabled((Get-Ui $Wizard $AskPanel $WizardId.WAY_GH))
+    } 'the button-opened wizard to find both sign-in tools' 8 80)
+    $gh = Get-Ui $Wizard $AskPanel $WizardId.WAY_GH
+    Check "$($c.Label): opening with a button focuses the selected GitHub CLI row" (
+        (Get-Checked $Wizard $AskPanel $WizardId.WAY_GH) -and [TssLive]::Focused($Wizard) -eq $gh)
+
+    $git = Focus-WizardControl $Wizard $WizardId.WAY_GIT
+    $stillGh = (Get-Checked $Wizard $AskPanel $WizardId.WAY_GH) -and -not (Get-Checked $Wizard $AskPanel $WizardId.WAY_GIT)
+    Send-FocusedKeys $Wizard $git ' '
+    $selected = Wait-Maybe {
+        (Read-WizardLabel $Wizard $WizardId.STEP) -ceq 'Step 1 of 2' -and (Get-Checked $Wizard $AskPanel $WizardId.WAY_GIT)
+    } 3 80
+    Check "$($c.Label): Space selects the focused Git row without leaving Step 1" ($stillGh -and $selected)
+    if ((Read-WizardLabel $Wizard $WizardId.STEP) -eq 'Step 2 of 2') {
+        Send-WizardKey $Wizard $WizardId.BACK '{ENTER}'
+        [void](Wait-WizardPage $c 'Sign in to GitHub')
+    }
+
+    Click-Ui $Wizard $AskPanel $WizardId.WAY_GH
+    [void](Wait-Live { Get-Checked $Wizard $AskPanel $WizardId.WAY_GH } 'the GitHub CLI row to be selected again' 5 80)
+    $git = Focus-WizardControl $Wizard $WizardId.WAY_GIT
+    $stillGh = (Get-Checked $Wizard $AskPanel $WizardId.WAY_GH) -and -not (Get-Checked $Wizard $AskPanel $WizardId.WAY_GIT)
+    Send-FocusedKeys $Wizard $git '{ENTER}'
+    $heading = Wait-Maybe {
+        if ((Read-WizardLabel $Wizard $WizardId.STEP) -ceq 'Step 2 of 2') { Read-WizardLabel $Wizard $WizardId.HEADING }
+    } 5 80
+    Assert-SignInCanaryAbsent -Canary $c.Canary -Text $heading
+    Assert-SignInCanaryAbsent -Canary $c.Wrong -Text $heading
+    Check "$($c.Label): Enter opens the focused Git row, not the selected GitHub CLI row" (
+        $stillGh -and $heading -ceq 'Sign in through Git') $heading
+    if ($heading) {
+        Send-WizardKey $Wizard $WizardId.BACK '{ENTER}'
+        [void](Wait-WizardPage $c 'Sign in to GitHub')
+    }
+}
+
+function Check-WizardPrimaryFocus($c, [IntPtr]$Wizard, [string]$Page) {
+    $focus = [TssLive]::Focused($Wizard)
+    $primary = Get-Ui $Wizard $AskPanel $WizardId.PRIMARY
+    $back = Get-Ui $Wizard $AskPanel $WizardId.BACK
+    Check "$($c.Label): the $Page primary gets focus when it becomes enabled" (
+        $focus -eq $primary -and $focus -ne $back -and [TssLive]::IsWindowEnabled($primary))
+}
+
+function Test-WizardCli($c, [IntPtr]$Window) {
+    $w = Start-WizardPreview $c $Window -CaptureAdd
+    [void](Wait-Live { (Read-WizardLabel $w $WizardId.WAY_GH) -like '*Found on this PC.*' } 'both fake tools to be detected' 8 80)
+    Check "$($c.Label): foreground Preview opens once with Not now, gh selected and Git offered" (
+        (Read-WizardLabel $w $WizardId.CANCEL) -eq 'Not now' -and (Get-Checked $w $AskPanel $WizardId.WAY_GH) -and
+        (Read-WizardLabel $w $WizardId.WAY_GIT) -like '*Git Credential Manager found*')
+    $focused = $false
+    if ($c.Theme -eq 'light') {
+        $link = Get-Ui $w $AskPanel $WizardId.CHECK_AGAIN
+        $focused = [TssLive]::Focused($w) -eq $link
+        Check "$($c.Label): automatic opening leaves focus on Check again" $focused
+    }
+    Save-WizardProof $c $w 'choose'
+    if ($c.Theme -eq 'light') {
+        if ($focused) {
+            Wizard-Flag $c 'git-no-helper'
+            try {
+                Send-FocusedKeys $w $link '{ENTER}'
+                $redetected = Wait-Maybe { (Read-WizardLabel $w $WizardId.WAY_GIT) -like '*Git has no sign-in helper on this PC.*' } 8 80
+                Check "$($c.Label): Enter after automatic opening only checks again, without starting GitHub CLI sign-in" (
+                    $redetected -and (Read-WizardLabel $w $WizardId.STEP) -ceq 'Step 1 of 2' -and
+                    -not (Test-Path -LiteralPath (Join-Path $c.Fixture 'gh-login.pid')))
+            } finally { Clear-WizardFlag $c 'git-no-helper' }
+        }
+    }
+    Send-WizardKey $w $WizardId.CANCEL '{ENTER}'
+    Wait-WizardClosed $c
+    Check-WizardCredential $c $false 'Enter on Not now closed without saving'
+    [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) -ceq "Sign in$([char]0x2026)" } 'the failed Preview sign-in button to be visible' 5 80)
+    Show-PageControl $Window $UiId.SignInPreview
+    Save-WizardContextProof $c $Window $UiPanel.Page $UiId.SignInPreview "Sign in$([char]0x2026)" 'preview-failure'
+
+    $before = $c.Proxy.Entries().Length
+    Click-Ui $Window $UiPanel.Page $UiId.RetrySource
+    [void](Wait-Live { $c.Proxy.Entries().Length -gt $before -and (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) -eq "Sign in$([char]0x2026)" } 'the same Preview to fail again' 10 80)
+    Check "$($c.Label): the same foreground failure does not auto-open twice" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+
+    $w = Open-WizardButton $c $Window $UiId.SignInPreview
+    if ($c.Theme -eq 'light') { Test-WizardChooseKeys $c $w }
+    Wizard-Flag $c 'git-no-helper'
+    Send-WizardKey $w $WizardId.CHECK_AGAIN '{ENTER}'
+    [void](Wait-Live {
+        (Read-WizardLabel $w $WizardId.WAY_GIT) -like '*Git has no sign-in helper on this PC.*' -and
+            -not [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.WAY_GIT))
+    } 'Check again to disable Git with no helper' 8 80)
+    Clear-WizardFlag $c 'git-no-helper'
+    Send-WizardKey $w $WizardId.CHECK_AGAIN '{ENTER}'
+    [void](Wait-Live { [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.WAY_GIT)) } 'Check again to restore Git' 8 80)
+    Check "$($c.Label): Enter on Check again re-detects without leaving Step 1" ((Read-WizardLabel $w $WizardId.STEP) -eq 'Step 1 of 2')
+
+    $w = Choose-WizardWay $c $w $WizardId.WAY_GH 'Sign in with the GitHub CLI'
+    [void](Wait-Live {
+        (Read-WizardLabel $w $WizardId.CODE) -eq 'ABCD-1234' -and [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.PRIMARY))
+    } 'the fake device code and its enabled primary button' 8 80)
+    if ($c.Theme -eq 'light') { Check-WizardPrimaryFocus $c $w 'device code' }
+    $child = Read-WizardChild $c 'gh-login' 'gh'
+    Save-WizardProof $c $w 'gh-device'
+    Send-WizardKey $w $WizardId.BACK '{ENTER}'
+    $w = Wait-WizardPage $c 'Sign in to GitHub'
+    Check "$($c.Label): Enter on Back leaves the device page and stops gh" ($child.WaitForExit(5000))
+    Check-WizardCredential $c $false 'Back from the device page saves nothing'
+
+    $w = Choose-WizardWay $c $w $WizardId.WAY_GH 'Sign in with the GitHub CLI'
+    [void](Wait-Live { (Read-WizardLabel $w $WizardId.CODE) -eq 'ABCD-1234' } 'the fake device code to return' 8 80)
+    Wizard-Flag $c 'gh-release' 'fail'
+    [void](Wait-WizardStatus $w 'The GitHub CLI closed before a sign-in finished.')
+    Check-WizardCredential $c $false 'failed gh login saves nothing'
+    Click-Ui $w $AskPanel $WizardId.PRIMARY
+    [void](Wait-Live { (Read-WizardLabel $w $WizardId.CODE) -eq 'ABCD-1234' } 'the device code after Try again' 8 80)
+    Wizard-Flag $c 'gh-release' 'ok'
+    [void](Wait-WizardPage $c 'Signed in as octocat')
+    # Lose the fake sign-in after the successful probe but before the wizard's own Preview retry.
+    Clear-WizardFlag $c 'gh-signed-in'
+    $previewCount = Get-MarkCount $c.Report 'job-source-preview'
+    Finish-TokenWizard $c $false 'gh'
+    [void](Wait-Live {
+        (Get-MarkCount $c.Report 'job-source-preview') -gt $previewCount -and (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) -eq "Sign in$([char]0x2026)"
+    } 'the wizard retry to fail after gh lost its sign-in' 12 100)
+    $quiet = (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero
+    Check "$($c.Label): the wizard does not reopen for its own failed retry" $quiet
+    if (-not $quiet) { throw 'The wizard reopened for its own retry.' }
+
+    Wizard-Flag $c 'gh-signed-in'
+    $w = Open-WizardButton $c $Window $UiId.SignInPreview
+    $w = Choose-WizardWay $c $w $WizardId.WAY_GH "Use the GitHub CLI's sign-in"
+    [void](Wait-Live {
+        (Read-WizardLabel $w $WizardId.PRIMARY) -eq "Use octocat's sign-in" -and [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.PRIMARY))
+    } 'the account verified by the fake GitHub API' 8 80)
+    if ($c.Theme -eq 'light') { Check-WizardPrimaryFocus $c $w 'GitHub CLI account' }
+    Save-WizardProof $c $w 'gh-account'
+    if (-not [TssLive]::Foreground($w) -or -not [TssLive]::FocusFrame($w)) { throw 'Could not focus the foreground wizard frame.' }
+    Send-FocusedKeys $w $w '{ENTER}'
+    Finish-TokenWizard $c $false ''
+    Check "$($c.Label): Enter on the wizard frame invokes the primary action" $true
+    [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'the interrupted Preview to succeed' 12 100)
+    Check "$($c.Label): Finish re-tries Preview without another wizard" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+    Click-Ui $Window $UiPanel.Page $UiId.ConfirmSource
+    Wait-WizardInstall $c
+    Check-WizardSettings $c $Window $false
+    $log = $c.Proxy.Entries() -join "`n"
+    Check "$($c.Label): anonymous 404, then authenticated viewer and repository probes" (
+        $log -match '(tree|repository) -> 404 .*auth=no canary=no' -and $log -match 'viewer -> 200 .*auth=yes canary=yes' -and $log -match 'repository -> 200 .*auth=yes canary=yes')
+    Test-WizardComparison $c $Window
+    if ($c.Theme -eq 'light') { Test-OldWizardGh $c $Window }
+}
+
+function Test-WizardGit($c, [IntPtr]$Window) {
+    Open-Repo $Window
+    [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.SignInSource) -eq "Sign in$([char]0x2026)" } 'the saved source sign-in button' 10 80)
+    Show-PageControl $Window $UiId.SignInSource
+    Save-WizardContextProof $c $Window $UiPanel.Page $UiId.SignInSource "Sign in$([char]0x2026)" 'saved-source-error'
+    $w = Open-WizardButton $c $Window $UiId.SignInSource
+    Wizard-Flag $c 'git-hold'
+    foreach ($action in 'Back', 'Cancel') {
+        Clear-WizardFlag $c 'git-fill.pid'
+        $w = Choose-WizardWay $c $w $WizardId.WAY_GIT 'Sign in through Git'
+        Click-Ui $w $AskPanel $WizardId.PRIMARY
+        [void](Wait-WizardStatus $w 'Waiting for you to sign in in the Git Credential Manager window')
+        $child = Read-WizardChild $c 'git-fill' 'git'
+        if ($action -eq 'Back') {
+            Save-WizardProof $c $w 'git'
+            Send-WizardKey $w $WizardId.BACK '{ENTER}'
+            $w = Wait-WizardPage $c 'Sign in to GitHub'
+        } else {
+            Send-WizardKey $w $WizardId.CANCEL '{ENTER}'
+            Wait-WizardClosed $c
+        }
+        Check "$($c.Label): Enter on $action stops the exact fake Git child" ($child.WaitForExit(5000))
+        Check-WizardCredential $c $false "$action from the Git page saves nothing"
+    }
+    Clear-WizardFlag $c 'git-hold'
+    Wizard-Flag $c 'git-fail'
+    $w = Open-WizardButton $c $Window $UiId.SignInSource
+    $w = Choose-WizardWay $c $w $WizardId.WAY_GIT 'Sign in through Git'
+    Click-Ui $w $AskPanel $WizardId.PRIMARY
+    [void](Wait-WizardStatus $w 'Git Credential Manager closed before a sign-in finished.')
+    Check-WizardCredential $c $false 'failed Git sign-in saves nothing'
+    Clear-WizardFlag $c 'git-fail'
+    Click-Ui $w $AskPanel $WizardId.PRIMARY
+    Finish-TokenWizard $c $true 'git'
+    Wait-WizardInstall $c
+    Check-WizardSettings $c $Window $true
+}
+
+function Test-WizardEnvironment($c, [IntPtr]$Window) {
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    $w = Open-WizardButton $c $Window $UiId.SignInSettings
+    [void](Wait-Live { (Read-WizardLabel $w $WizardId.WAY_ENV) -like '*You can use another environment variable.*' } 'the alternative variable option' 8 80)
+    if ((Find-Ui $w $AskPanel $WizardId.ENV_LINK) -ne [IntPtr]::Zero) {
+        Send-WizardKey $w $WizardId.ENV_LINK '{ENTER}'
+        $w = Wait-WizardPage $c 'Use an environment variable'
+    } else { $w = Choose-WizardWay $c $w $WizardId.WAY_ENV 'Use an environment variable' }
+    $edit = Get-Ui $w $AskPanel $WizardId.NAME
+    $before = $c.Proxy.Entries().Length
+    $cleared = $null
+    try {
+        # Send one edit change; do not use the clipboard or photograph the field until the canary is gone.
+        Set-UiText $edit $c.Wrong
+        $cleared = Wait-Maybe {
+            $empty = [TssLive]::SendMessageW($edit, 0xE, [IntPtr]::Zero, [IntPtr]::Zero) -eq [IntPtr]::Zero # WM_GETTEXTLENGTH
+            $empty -and (Read-WizardLabel $w $WizardId.STATUS) -ceq 'That looks like a GitHub token. Use Paste a token instead.'
+        } 5 80
+    } finally {
+        if (-not $cleared) { Set-UiText $edit '' }
+    }
+    Check "$($c.Label): a token entered as a variable name is refused, cleared and not sent" (
+        $cleared -and $c.Proxy.Entries().Length -eq $before)
+    Send-WizardKey $w $WizardId.NAME '^a'
+    $typed = ''
+    foreach ($letter in $c.Variable.ToCharArray()) {
+        Send-FocusedKeys $w $edit ([string]$letter)
+        $typed += $letter
+        $position = $typed.Length
+        [void](Wait-Live {
+            $caret = Edit-Selection $edit
+            ([TssLive]::Focused($w) -eq $edit) -and [TssLive]::Text($edit) -ceq $typed -and
+                ($caret -band 0xffff) -eq $position -and (($caret -shr 16) -band 0xffff) -eq $position
+        } "the variable edit to retain the text and caret at character $position" 2 50)
+    }
+    Check "$($c.Label): typed the complete variable name without a focus or caret jump" $true "$($typed.Length) characters"
+    [void](Wait-WizardStatus $w 'Found a token in ')
+    Save-WizardProof $c $w 'environment'
+    Check "$($c.Label): entering the name does not save it" (-not (Get-Config $c).token_env)
+    Send-FocusedKeys $w $edit '{ENTER}'
+    Finish-TokenWizard $c $true 'environment'
+    Check "$($c.Label): the local settings remember the name only after success" ((Get-Config $c).token_env -ceq $c.Variable)
+    Wait-WizardInstall $c
+    Check-WizardSettings $c $Window $true
+}
+
+function Test-WizardPaste($c, [IntPtr]$Window) {
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    foreach ($dismiss in '{ESC}', '%{F4}', '') {
+        $w = Open-WizardButton $c $Window $UiId.SignInSettings
+        $w = Choose-WizardWay $c $w $WizardId.WAY_PASTE 'Paste a token'
+        if (-not $dismiss) { break }
+        Send-WizardKey $w $WizardId.TOKEN $dismiss
+        Wait-WizardClosed $c
+        Check-WizardCredential $c $false 'Esc or closing the window saves nothing'
+    }
+    $edit = Get-Ui $w $AskPanel $WizardId.TOKEN
+    $before = $c.Proxy.Entries().Length
+    Set-UiText $edit 'not-a-token'
+    Send-WizardKey $w $WizardId.TOKEN '{ENTER}'
+    [void](Wait-WizardStatus $w 'That does not look like a GitHub token.')
+    Check "$($c.Label): invalid shape is rejected locally" ($c.Proxy.Entries().Length -eq $before)
+    Set-UiText $edit $c.Wrong
+    Save-WizardProof $c $w 'paste-masked'
+    Send-WizardKey $w $WizardId.TOKEN '{ENTER}'
+    [void](Wait-WizardStatus $w 'GitHub did not accept that token.')
+    Check-WizardCredential $c $false 'a rejected token is not saved'
+    $focus = [TssLive]::Focused($w)
+    $focused = if ($focus -eq $edit) { 'Token edit' }
+        elseif ($focus -eq (Get-Ui $w $AskPanel $WizardId.TOKEN_LINK)) { 'Open the token page on GitHub' }
+        elseif ($focus -eq (Get-Ui $w $AskPanel $WizardId.PRIMARY)) { 'Save and check' }
+        else { 'another control' }
+    Check "$($c.Label): rejected token returns focus to the edit" ($focus -eq $edit) $focused
+    Save-WizardProof $c $w 'paste-rejected'
+    Set-UiText $edit $c.Canary
+    Send-WizardKey $w $WizardId.TOKEN '{ENTER}'
+    Finish-TokenWizard $c $true 'paste'
+    Check-WizardSettings $c $Window $true
+}
+
+function Test-WizardSavedToken($c, [IntPtr]$Window) {
+    # Use different credentials for the saved entry and fake gh, so keeping the entry cannot look like replacing it.
+    $savedCanary = $c.Wrong
+    $c.Proxy.SetSignInAlternateCanary($savedCanary)
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    $w = Open-WizardButton $c $Window $UiId.SignInSettings
+    $w = Choose-WizardWay $c $w $WizardId.WAY_PASTE 'Paste a token'
+    Set-UiText (Get-Ui $w $AskPanel $WizardId.TOKEN) $savedCanary
+    Send-WizardKey $w $WizardId.TOKEN '{ENTER}'
+    Finish-TokenWizard $c $true ''
+    Wizard-Flag $c 'gh-signed-in'
+
+    foreach ($acceptAgain in $true, $false) {
+        $c.Proxy.SetSignInAlternateCanary('')
+        $w = Start-WizardPreview $c $Window
+        $w = Choose-WizardWay $c $w $WizardId.WAY_GH "Use the GitHub CLI's sign-in"
+        [void](Wait-Live { (Read-WizardLabel $w $WizardId.PRIMARY) -eq "Use octocat's sign-in" } 'the fake gh account to be verified' 8 80)
+        Check-WizardCredential $c $true 'the saved token is still present before consent'
+
+        # Replay the same 401 with and without a still-valid reason to remove the credential.
+        if ($acceptAgain) { $c.Proxy.SetSignInAlternateCanary($savedCanary) }
+        $before = $c.Proxy.Entries().Length
+        Send-WizardKey $w $WizardId.PRIMARY '{ENTER}'
+        Finish-TokenWizard $c $acceptAgain '' -GitHubCli
+        [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'the interrupted Preview to succeed' 12 100)
+        $expectedStatus = if ($acceptAgain) { 200 } else { 401 }
+        $probe = ($c.Proxy.Entries() | Select-Object -Skip $before) -match "viewer -> $expectedStatus .*auth=yes canary=no"
+        Check "$($c.Label): continuing with GitHub CLI rechecks the saved token (HTTP $expectedStatus)" ([bool]$probe)
+        $label = if ($acceptAgain) { 'a saved token GitHub accepts is kept' } else { 'a saved token GitHub still refuses is removed after consent' }
+        Check-WizardCredential $c $acceptAgain $label
+        Check-WizardSettings $c $Window $acceptAgain
+    }
+}
+
+function Test-WizardWindowGates($c, [IntPtr]$Window) {
+    $findWizard = { $w = Find-TokenWizard $c.Tray; if ($w -ne [IntPtr]::Zero) { $w } }
+    foreach ($position in 'minimized', 'behind another window') {
+        $cover = $null
+        try {
+            Clear-WizardFlag $c 'gh-token.pid'
+            Wizard-Flag $c 'gh-token-hold'
+            $before = Get-MarkCount $c.Report 'job-source-preview'
+            Submit-WizardPreview $c $Window
+            $probe = Read-WizardChild $c 'gh-token' 'gh'
+            [void](Wait-Live {
+                [TssLive]::GetForegroundWindow() -eq $Window -and (Find-Ask $c.Tray) -eq [IntPtr]::Zero
+            } 'the foreground Preview to return to the main window' 3 50)
+
+            if ($position -eq 'minimized') {
+                [void][TssLive]::ShowWindowAsync($Window, $SW_MINIMIZE)
+                $inPosition = { [TssLive]::IsIconic($Window) }
+            } else {
+                $cover = New-Object System.Windows.Forms.Form
+                $cover.Text = 'Sign-in fixture foreground window'
+                $cover.ShowInTaskbar = $false
+                $cover.Show()
+                [void][TssLive]::Foreground($cover.Handle)
+                $inPosition = { [TssLive]::GetForegroundWindow() -eq $cover.Handle -and [TssLive]::Shown($Window) -and -not [TssLive]::IsIconic($Window) }
+            }
+            [void](Wait-Live $inPosition "the main window to be $position" 3 50)
+            if ($probe.HasExited -or (Get-MarkCount $c.Report 'job-source-preview') -ne $before) {
+                throw 'The held Preview completed before the window changed position.'
+            }
+            Wizard-Flag $c 'gh-token-release' 'fail'
+            [void](Wait-Live {
+                $probe.HasExited -and (Get-MarkCount $c.Report 'job-source-preview') -gt $before -and [TssLive]::Ping($Window, 500) -ge 0
+            } "the Preview job to finish while the main window is $position" 10 80)
+            # A minimized window does not lay out the failure card until it is restored.
+            if ($position -ne 'minimized') {
+                [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) -ceq "Sign in$([char]0x2026)" } 'the failed Preview card behind the other window' 5 80)
+            }
+            $opened = Wait-Maybe $findWizard 1 50
+            Check "$($c.Label): a failed Preview does not open the wizard while the window is $position" ((& $inPosition) -and -not $opened)
+            if ($opened) { Click-Ui $opened $AskPanel $WizardId.CANCEL; Wait-WizardClosed $c }
+
+            if ($cover) { $cover.Hide() }
+            if ([TssLive]::IsIconic($Window)) { [void][TssLive]::ShowWindowAsync($Window, $SW_RESTORE) }
+            [void](Wait-Live {
+                -not [TssLive]::IsIconic($Window) -and (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) -ceq "Sign in$([char]0x2026)" -and
+                    ((Find-TokenWizard $c.Tray) -ne [IntPtr]::Zero -or [TssLive]::Foreground($Window))
+            } 'the failed Preview card to return to the foreground' 5 80)
+            $opened = Wait-Maybe $findWizard 1 50
+            Check "$($c.Label): bringing the window back from $position does not open a deferred wizard" (-not $opened)
+            if ($opened) { Click-Ui $opened $AskPanel $WizardId.CANCEL; Wait-WizardClosed $c }
+
+            Clear-WizardFlag $c 'gh-token-hold'
+            $w = Open-WizardButton $c $Window $UiId.SignInPreview
+            Click-Ui $w $AskPanel $WizardId.CANCEL
+            Wait-WizardClosed $c
+            Click-Ui $Window $UiPanel.Page $UiId.CancelSource
+            [void](Wait-Live { -not (Read-Ui $Window $UiPanel.Page $UiId.SignInPreview) } 'the failed Preview card to close' 5 80)
+        } finally {
+            if ($cover) { $cover.Dispose() }
+            if ([TssLive]::IsIconic($Window)) { [void][TssLive]::ShowWindowAsync($Window, $SW_RESTORE) }
+            Clear-WizardFlag $c 'gh-token-hold'
+        }
+    }
+}
+
+function Test-WizardNothingFound($c, [IntPtr]$Window) {
+    Click-Ui $Window $UiPanel.Nav $UiId.NavSettings
+    [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.SignInSettings) -ceq "Sign in$([char]0x2026)" } 'the Settings sign-in button' 5 80)
+    Show-PageControl $Window $UiId.SignInSettings
+    Save-WizardContextProof $c $Window $UiPanel.Page $UiId.SignInSettings "Sign in$([char]0x2026)" '02c-settings-startup-token'
+    $w = Open-WizardButton $c $Window $UiId.SignInSettings
+    [void](Wait-Live {
+        $text = Read-WizardLabel $w $WizardId.WAY_ENV
+        $text -and $text -notlike '*Checking this PC*'
+    } 'the wizard to finish looking for sign-in methods' 8 80)
+    $rows = @(
+        @{ Id = $WizardId.WAY_GH; Title = 'Sign in with the GitHub CLI'; Caption = 'Not found on this PC.'; Enabled = $false },
+        @{ Id = $WizardId.WAY_GIT; Title = 'Sign in through Git'; Caption = 'Git is not installed on this PC.'; Enabled = $false },
+        @{ Id = $WizardId.WAY_ENV; Title = 'Use the token in GITHUB_TOKEN'; Caption = 'Not set on this PC. You can use another environment variable.'; Enabled = $true },
+        @{ Id = $WizardId.WAY_PASTE; Title = 'Paste a token'; Caption = 'Create one on GitHub and paste it here.'; Enabled = $true }
+    )
+    foreach ($row in $rows) {
+        $text = (Read-WizardLabel $w $row.Id) -replace "`r", ''
+        $enabled = [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $row.Id))
+        $selected = Get-Checked $w $AskPanel $row.Id
+        Check "$($c.Label): $($row.Title) shows the expected text and state" (
+            $text -ceq "$($row.Title)`n$($row.Caption)" -and $enabled -eq $row.Enabled -and $selected -eq ($row.Id -eq $WizardId.WAY_PASTE))
+    }
+    Save-WizardProof $c $w 'choose-nothing-found'
+
+    # Keep both pinned overrides; only the fake gh now exists at its specified path.
+    Copy-Item -LiteralPath $c.FakeGh -Destination (Join-Path $c.Root 'bin\gh.exe')
+    Send-WizardKey $w $WizardId.CHECK_AGAIN '{ENTER}'
+    [void](Wait-Live { [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.WAY_GH)) } 'Check again to find the newly available fake GitHub CLI' 8 80)
+    Check "$($c.Label): Check again finds the GitHub CLI, leaves Git disabled and keeps Paste selected" (
+        ((Read-WizardLabel $w $WizardId.WAY_GH) -replace "`r", '') -ceq "Sign in with the GitHub CLI`nFound on this PC. You approve on GitHub with a code." -and
+        -not [TssLive]::IsWindowEnabled((Get-Ui $w $AskPanel $WizardId.WAY_GIT)) -and
+        (Get-Checked $w $AskPanel $WizardId.WAY_PASTE) -and (Read-WizardLabel $w $WizardId.STEP) -ceq 'Step 1 of 2')
+    Click-Ui $w $AskPanel $WizardId.CANCEL
+    Wait-WizardClosed $c
+}
+
+function Test-WizardModalPriority($c, [IntPtr]$Window) {
+    Wizard-Flag $c 'gh-token-hold'
+    if (-not [TssLive]::Foreground($Window)) { throw 'Could not bring the fixture window to the front for Preview.' }
+    Click-Ui $Window $UiPanel.Nav $UiId.NavAdd
+    $add = Wait-Live { $a = Find-Ask $c.Tray; if ($a -ne [IntPtr]::Zero) { $a } } 'the Add source question' 8 50
+    Set-UiText (Get-Ui $add $AskPanel $AskId.Edit) $c.Repo
+    Click-Ui $add $AskPanel $AskId.Ok
+    $probe = Read-WizardChild $c 'gh-token' 'gh'
+    Click-Ui $Window $UiPanel.Nav $UiId.NavAdd
+    $another = Wait-Live {
+        $a = Find-Ask $c.Tray
+        if ($a -ne [IntPtr]::Zero -and (Read-Ui $a $AskPanel $AskId.Heading) -eq 'Add source') { $a }
+    } 'the other Add source dialog' 3 50
+    Wizard-Flag $c 'gh-token-release' 'fail'
+    [void](Wait-Live { (Get-MarkCount $c.Report 'job-source-preview') -gt 0 } 'the first Preview to finish behind the Add source dialog' 6 80)
+    Check "$($c.Label): failing foreground Preview does not take over another dialog" (
+        $probe.HasExited -and (Find-Ask $c.Tray) -eq $another -and (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+    Click-Ui $another $AskPanel $AskId.Cancel
+    [void](Wait-Live { (Find-Ask $c.Tray) -eq [IntPtr]::Zero } 'the second Add source question to close' 5 80)
+    Check "$($c.Label): closing the other dialog did not queue a sign-in prompt" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+    Clear-WizardFlag $c 'gh-token-hold'
+
+    Wizard-Flag $c 'gh-signed-in'
+    Click-Ui $Window $UiPanel.Page $UiId.RetrySource
+    [void](Wait-Live { (Read-Ui $Window $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'a successful private preview before adding the first source' 10 80)
+    Click-Ui $Window $UiPanel.Page $UiId.ConfirmSource
+    $offer = Wait-Live {
+        $a = Find-Ask $c.Tray
+        if ($a -ne [IntPtr]::Zero -and (Read-Ui $a $AskPanel $AskId.Heading) -eq 'Start with Windows?') { $a }
+    } 'the Start with Windows offer after adding the first source' 10 80
+    Clear-WizardFlag $c 'gh-signed-in'
+    $before = $c.Proxy.Entries().Length
+    [void](Invoke-TrayCheck $c.Tray $c.Report 12)
+    $new = ($c.Proxy.Entries() | Select-Object -Skip $before) -join ' | '
+    Check "$($c.Label): Start with Windows stays on top through a failed tray check" (
+        $new -match '-> 404 .*auth=no' -and (Find-Ask $c.Tray) -eq $offer -and (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero) $new
+    Click-Ui $offer $AskPanel $AskId.Cancel
+    [void](Wait-Live { (Find-Ask $c.Tray) -eq [IntPtr]::Zero } 'the startup offer to close' 5 80)
+    Check "$($c.Label): declining the startup offer does not open a deferred wizard" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+}
+
+function Test-TokenWizard {
+    Add-Type -AssemblyName System.Windows.Forms
+    Use-TestCredentialApi
+    $canary = New-SignInCanary
+    $wrong = New-SignInCanary
+    $variable = New-SignInFixtureVariableName
+    $repo = [TssProxy]::SignInRepo
+    $tools = New-Env 'token-wizard-tools' $repo -NoBranch
+    $methods = [ordered]@{ gh = 'Test-WizardCli'; git = 'Test-WizardGit'; environment = 'Test-WizardEnvironment'; paste = 'Test-WizardPaste' }
+    $methods['saved-token'] = 'Test-WizardSavedToken'
+    $methods['modal'] = 'Test-WizardModalPriority'
+    $methods['window-gates'] = 'Test-WizardWindowGates'
+    $methods['nothing-found'] = 'Test-WizardNothingFound'
+    try {
+        Build-SignInFixtureTools $tools.Root
+        foreach ($theme in 'light', 'dark') {
+            foreach ($method in $methods.Keys) {
+                if ($method -in 'modal', 'saved-token', 'window-gates' -and $theme -eq 'dark') { continue }
+                $c = New-Env "token-wizard-$method" $repo -NoBranch
+                $c | Add-Member -NotePropertyMembers @{
+                    Method = $method; Theme = $theme; Label = "$theme / $method"
+                    Canary = $canary; Wrong = $wrong; Variable = $variable
+                    Fixture = (Join-Path $c.Root 'fixture')
+                    FakeGh = (Join-Path $tools.Root 'bin\gh.exe')
+                    Credential = "tiny-skill-sync-test:github-token-$([TssLive]::InstanceTag($c.Home))"
+                    Printed = (New-Object 'System.Collections.Generic.List[string]')
+                    Children = (New-Object 'System.Collections.Generic.List[Diagnostics.Process]')
+                }
+                $stdout = $stderr = $null
+                try {
+                    $c.Proxy = Start-ChaosProxy -SignInCanary $canary
+                    New-Item -ItemType Directory -Path $c.Fixture | Out-Null
+                    if ($method -ne 'nothing-found') {
+                        foreach ($exe in 'gh.exe', 'git.exe') {
+                            Copy-Item -LiteralPath (Join-Path $tools.Root "bin\$exe") -Destination (Join-Path $c.Root "bin\$exe")
+                        }
+                    }
+                    if ($method -ne 'modal') {
+                        [IO.File]::WriteAllText((Join-Path $c.Home 'startup-offer-seen'), "seen`n")
+                    }
+                    $savedSource = $method -in 'git', 'environment'
+                    if ($savedSource) {
+                        $config = @{
+                            version = 3; default_interval = '6h'; global = @{ types = @{ plugins = $false } }
+                            sources = @(@{ id = 'private-skills'; repo = $repo; branch = ''; path = '' })
+                        }
+                        [IO.File]::WriteAllText((Join-Path $c.Home 'config.json'), ($config | ConvertTo-Json -Depth 6))
+                    }
+                    [void][TssScripts.TestCredential]::Delete($c.Credential)
+                    $psi = New-SignInFixtureLaunch $c.Root $c.Proxy $canary $variable $theme $c.Report
+                    Assert-LiveCopilotEnv $c.Root $psi.EnvironmentVariables
+                    if ($psi.EnvironmentVariables['TSS_HOME'] -ne $c.Home -or $psi.EnvironmentVariables['TSS_SKILLS_DIR'] -ne $c.Skills) {
+                        throw 'Refusing wizard launch without the isolated credential and skills folders.'
+                    }
+                    if ($method -eq 'nothing-found') {
+                        $psi.EnvironmentVariables.Remove($variable)
+                        if ($psi.EnvironmentVariables.ContainsKey('GITHUB_TOKEN') -or $psi.EnvironmentVariables['TSS_NO_SAVED_TOKEN'] -ne '1') {
+                            throw 'Nothing found requires an unset default variable and no saved-token lookup.'
+                        }
+                        foreach ($tool in 'gh', 'git') {
+                            $toolPath = Join-Path $c.Root "bin\$tool.exe"
+                            if ($psi.EnvironmentVariables["TSS_$($tool.ToUpperInvariant())_EXE"] -ne $toolPath -or (Test-Path -LiteralPath $toolPath)) {
+                                throw 'Nothing found requires explicit missing GitHub CLI and Git paths.'
+                            }
+                        }
+                    } else { $psi.EnvironmentVariables.Remove('TSS_NO_SAVED_TOKEN') }
+                    $c.Tray = [Diagnostics.Process]::Start($psi)
+                    $stdout = $c.Tray.StandardOutput.ReadToEndAsync()
+                    $stderr = $c.Tray.StandardError.ReadToEndAsync()
+                    if ($savedSource) {
+                        [void](Wait-Live { (Get-MarkCount $c.Report 'job-poll') -gt 0 } 'the automatic saved-source poll to fail' 20 100)
+                        Check "$($c.Label): an automatic poll fails without opening the wizard" (
+                            (Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero -and ($c.Proxy.Entries() -join ' ') -match 'tree -> 404 ')
+                        [void](Invoke-TrayCheck $c.Tray $c.Report 12)
+                        Check "$($c.Label): tray-only Sync now does not open the wizard" ((Find-TokenWizard $c.Tray) -eq [IntPtr]::Zero)
+                    }
+                    $win = Open-Window $c.Tray
+                    [void](Wait-Live { (Get-MarkCount $c.Report 'job-settings') -gt 0 } 'the starting settings to load' 10 80)
+                    [void](Wait-Quiet $c.Report 1 8)
+                    & $methods[$method] $c $win
+                } catch {
+                    $message = $_.Exception.Message
+                    Assert-SignInCanaryAbsent -Canary $canary -Text $message
+                    Assert-SignInCanaryAbsent -Canary $wrong -Text $message
+                    Check "$($c.Label): the sign-in flow ran to the end" $false "$message (line $($_.InvocationInfo.ScriptLineNumber))"
+                } finally {
+                    try {
+                        if ($c.Tray) {
+                            $window = Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible
+                            if ($window -ne [IntPtr]::Zero) {
+                                foreach ($panel in 'Hero', 'Nav', 'Page', 'Head', 'Files', 'Code') { $c.Printed.Add((Read-Panel $window $UiPanel[$panel])) }
+                            }
+                            Stop-LiveTray $c.Tray
+                            if (-not $c.Tray.WaitForExit(5000)) { throw 'The sign-in fixture app did not stop.' }
+                            foreach ($capture in $stdout, $stderr) { if ($capture) { $c.Printed.Add($capture.Result) } }
+                            $c.Tray.Dispose()
+                            $c.Tray = $null
+                        }
+                        foreach ($child in $c.Children) {
+                            if (-not $child.HasExited) { Stop-Process -Id $child.Id -Force; [void]$child.WaitForExit(5000) }
+                            $child.Dispose()
+                        }
+                        if ($c.Proxy) { $c.Proxy.Stop(); $c.Printed.Add(($c.Proxy.Entries() -join "`n")); $c.Proxy = $null }
+                        foreach ($secret in $canary, $wrong) {
+                            Assert-SignInCanaryAbsent -Canary $secret -Text ($c.Printed.ToArray()) -Files $script:LogPath -Roots $c.Root
+                        }
+                        Check "$($c.Label): no canary in app text, scenario files, report or proxy log" $true
+                    } finally {
+                        try { [void][TssScripts.TestCredential]::Delete($c.Credential) } finally { Close-Env $c }
+                    }
+                }
+            }
+        }
+    } finally { Close-Env $tools }
+}
+
 # ---- more scenarios go above this line
 
 # ---------------------------------------------------------------- run
@@ -3515,20 +4441,31 @@ $scenarios = [ordered]@{
     'stale'        = 'Test-Stale'
     'empty'        = 'Test-Empty'
     'signin'       = 'Test-Signin'
+    'token-wizard' = 'Test-TokenWizard'
     'ui'           = 'Test-Ui'
 }
 
 $names = if ($Only.Count) { @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @($scenarios.Keys) }
 foreach ($name in $names) { if (-not $scenarios.Contains($name)) { throw "Unknown scenario '$name'. The scenarios are: $($scenarios.Keys -join ', ')" } }
 if (-not $SkipBuild) { & "$PSScriptRoot\build.ps1" | Out-Host }
-if (@($names | Where-Object { $_ -notin 'portable', 'plugins' }).Count -gt 0) { [void](Invoke-Gh @('api', 'user', '--jq', '.login')) }
+if (@($names | Where-Object { $_ -notin 'portable', 'plugins', 'token-wizard' }).Count -gt 0) { [void](Invoke-Gh @('api', 'user', '--jq', '.login')) }
 
-Log "e2e ${stamp}: $($names -join ', ')" 'Cyan'
-foreach ($name in $names) {
-    $script:Scenario = $name
-    Log ''
-    Log "== $name" 'Cyan'
-    try { & $scenarios[$name] } catch { Check 'the scenario ran to the end' $false ("$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))") }
+$tokenToolsRoot = $null
+try {
+    if (@($names | Where-Object { $_ -notin 'places', 'token-wizard' }).Count -gt 0) {
+        $tokenToolsRoot = Join-Path $TempRoot ('tss-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $tokenToolsRoot | Out-Null
+        $script:E2eTokenTools = New-LiveTokenToolEnv $tokenToolsRoot
+    }
+    Log "e2e ${stamp}: $($names -join ', ')" 'Cyan'
+    foreach ($name in $names) {
+        $script:Scenario = $name
+        Log ''
+        Log "== $name" 'Cyan'
+        try { & $scenarios[$name] } catch { Check 'the scenario ran to the end' $false ("$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))") }
+    }
+} finally {
+    if ($Keep -and $tokenToolsRoot) { Note "kept: $tokenToolsRoot" } else { Remove-LiveRoot $tokenToolsRoot }
 }
 
 Log ''

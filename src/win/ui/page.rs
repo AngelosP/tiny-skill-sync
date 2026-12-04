@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
-use super::control::{Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, two_lines};
+use super::control::{Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, radio_detail_parts, two_lines};
 use super::paint::{BandArt, Font, Rect, Tone, glyph};
 use super::sentence;
-use super::theme::Role;
+use super::theme::{self, Role};
 use crate::app::{DraftStage, SourceDraft, duplicate_source_message, preview_syncs_for_settings};
 use crate::autostart::{Startup, Via};
 use crate::board::{self, Action, Board, KindView, Level, Row, SourceView, ago, repo_name};
@@ -22,6 +22,7 @@ use crate::engine::DiffReport;
 use crate::interval::{Interval, UnixSecs};
 use crate::location::{Location, Target};
 use crate::pathsafe::{printable, printable_lines};
+use crate::signin::{Opened, Way};
 use crate::source::SourceKind;
 use crate::sources::{GlobalSettings, SourceConfig, validate_ignore_names};
 use crate::updater::Action as AppAction;
@@ -68,6 +69,12 @@ pub mod id {
     pub const WELCOME_ADD: i32 = 305;
     /// Sync now, for the source shown.
     pub const SYNC_SOURCE: i32 = 306;
+    /// Open the sign-in wizard for a draft whose preview failed with a sign-in need.
+    pub const SIGN_IN_PREVIEW: i32 = 307;
+    /// Open the sign-in wizard for the saved source shown in the failure box.
+    pub const SIGN_IN_SOURCE: i32 = 308;
+    /// Open the sign-in wizard from Settings, whether or not an app token is saved.
+    pub const SIGN_IN_SETTINGS: i32 = 309;
     pub const MORE: i32 = 310;
     pub const EVERY: i32 = 311;
     pub const ENABLED: i32 = 312;
@@ -81,7 +88,6 @@ pub mod id {
     pub const DEFAULT_EVERY: i32 = 320;
     pub const OPEN_SKILLS: i32 = 321;
     pub const OPEN_BACKUPS: i32 = 322;
-    pub const SAVE_TOKEN: i32 = 323;
     pub const DELETE_TOKEN: i32 = 324;
     pub const STARTUP: i32 = 325;
     /// Plus the index of the type (skills, agents, instructions, plugins): a source's "What to sync" choice.
@@ -799,6 +805,7 @@ pub fn source_preview(p: &PreviewPage, w: i32, fit: Fit) -> Surface {
         level: Level::Ok,
         last_check: None,
         private: source.use_token,
+        need: None,
         detected: None,
         kinds: Vec::new(),
         notes: Vec::new(),
@@ -1145,7 +1152,9 @@ fn infobar(o: &mut Out, view: &SourceView, detail: &str, x: i32, y: i32, cw: i32
     o.label(id::INFO_LEAD, [tx, y + 12, tw, 20], lead, Font::Strong, Role::Text);
     let h = o.para(id::INFO_TEXT, [tx, y + 32, tw], printable_lines(detail), Font::Body, Role::Text);
     let mut buttons = Vec::new();
-    if error {
+    if view.need.is_some() {
+        buttons.push(btn(id::SIGN_IN_SOURCE, "Sign in…", Kind::Standard, None));
+    } else if error {
         buttons.push(btn(id::OPEN_SETTINGS, "Open Settings", Kind::Standard, Some(glyph::SETTINGS)));
     }
     buttons.push(btn(id::RETRY, "Try again", Kind::Standard, Some(glyph::REFRESH)));
@@ -1257,19 +1266,19 @@ fn preview_banner(o: &mut Out, draft: &SourceDraft, global: &GlobalSettings, x: 
             duplicate_source_message(id),
             vec![btn(id::EDIT_SOURCE, "Edit location", Kind::Accent, None), btn(id::CANCEL_SOURCE, "Cancel", Kind::Standard, None)],
         ),
-        DraftStage::Failed(why) => (
-            "Preview unavailable",
-            if draft.previous_preview.is_some() {
+        DraftStage::Failed { message: why, need } => {
+            let detail = if draft.previous_preview.is_some() {
                 format!("The previous preview is shown below. The updated source could not be read: {}", printable(why))
             } else {
                 format!("The source could not be read: {}", printable(why))
-            },
-            vec![
-                btn(id::RETRY_SOURCE, "Retry", Kind::Accent, None),
-                btn(id::EDIT_SOURCE, "Edit location", Kind::Standard, None),
-                btn(id::CANCEL_SOURCE, "Cancel", Kind::Standard, None),
-            ],
-        ),
+            };
+            let mut actions = vec![btn(id::RETRY_SOURCE, "Retry", Kind::Accent, None)];
+            if need.is_some() {
+                actions.push(btn(id::SIGN_IN_PREVIEW, "Sign in…", Kind::Standard, None));
+            }
+            actions.extend([btn(id::EDIT_SOURCE, "Edit location", Kind::Standard, None), btn(id::CANCEL_SOURCE, "Cancel", Kind::Standard, None)]);
+            ("Preview unavailable", detail, actions)
+        }
         DraftStage::Saving => ("Adding source", "Checking the preview again and saving the source…".to_string(), Vec::new()),
         DraftStage::Reviewed(preview) => {
             let syncs = KINDS.iter().any(|&kind| preview_syncs_for_settings(preview, &draft.settings, global, kind));
@@ -1742,11 +1751,10 @@ pub fn settings_page(p: &SettingsPage, w: i32, fit: Fit) -> Surface {
     y = setting(&mut o, x, y, cw, glyph::FOLDER, "Skills folder", desc, vec![open(id::OPEN_SKILLS)]) + GAP;
     let desc = Desc::Text(0, "Copies the app set aside instead of deleting them. The app never deletes them.".to_string());
     y = setting(&mut o, x, y, cw, glyph::HISTORY, "Backups", desc, vec![open(id::OPEN_BACKUPS)]) + GAP;
-    let tokens = if p.token_saved {
-        vec![Ctl::Button(btn(id::SAVE_TOKEN, "Replace token…", Kind::Standard, None)), Ctl::Button(btn(id::DELETE_TOKEN, "Delete token", Kind::Standard, None))]
-    } else {
-        vec![Ctl::Button(btn(id::SAVE_TOKEN, "Save a token…", Kind::Standard, None))]
-    };
+    let mut tokens = vec![Ctl::Button(btn(id::SIGN_IN_SETTINGS, "Sign in…", Kind::Standard, None))];
+    if p.token_saved {
+        tokens.push(Ctl::Button(btn(id::DELETE_TOKEN, "Delete token", Kind::Standard, None)));
+    }
     let desc = Desc::Text(id::TOKEN_TEXT, token_text(p.token_saved).to_string());
     y = setting(&mut o, x, y, cw, glyph::KEY, "GitHub sign-in for private repositories", desc, tokens) + GAP;
     let about = format!("Tiny Skill Sync {} is running in the notification area. tss.exe is the command line.", p.running_version);
@@ -2364,6 +2372,44 @@ pub mod ask_id {
     pub const CHOICE: i32 = 20;
 }
 
+/// Wizard controls occupy 500 through 524, inclusive. The native edits are also in this range.
+pub mod wizard_id {
+    use super::Way;
+
+    pub const STEP: i32 = 500;
+    pub const HEADING: i32 = 501;
+    pub const TEXT: i32 = 502;
+    pub const WAYS_LABEL: i32 = 503;
+    pub const CHECK_AGAIN: i32 = 504;
+    pub const WAY_GH: i32 = 505;
+    pub const WAY_GIT: i32 = 506;
+    pub const WAY_ENV: i32 = 507;
+    pub const WAY_PASTE: i32 = 508;
+    pub const ENV_CAPTION: i32 = 509;
+    pub const ENV_LINK: i32 = 510;
+    pub const CAPTION: i32 = 511;
+    pub const CODE: i32 = 512;
+    pub const TOKEN_LINK: i32 = 513;
+    pub const TOKEN_LINK_CAPTION: i32 = 514;
+    pub const TOKEN_REPOSITORY: i32 = 515;
+    pub const TOKEN_PASTE: i32 = 516;
+    pub const FIELD_LABEL: i32 = 517;
+    pub const NAME: i32 = 518;
+    pub const TOKEN: i32 = 519;
+    pub const STATUS: i32 = 520;
+    pub const NOTE: i32 = 521;
+    pub const PRIMARY: i32 = 522;
+    pub const BACK: i32 = 523;
+    pub const CANCEL: i32 = 524;
+
+    pub(super) const ROWS: [(Way, i32); 4] = [(Way::GitHubCli, WAY_GH), (Way::Git, WAY_GIT), (Way::Environment, WAY_ENV), (Way::Paste, WAY_PASTE)];
+
+    /// What a click on one of the four rows means. The renderer does not choose a way for the caller.
+    pub fn way(id: i32) -> Option<Way> {
+        ROWS.iter().find_map(|&(way, row)| (row == id).then_some(way))
+    }
+}
+
 /// The width of a question, in DIPs.
 pub const ASK_W: i32 = 468;
 const FOOT_H: i32 = 72;
@@ -2379,7 +2425,33 @@ pub enum Hint {
 }
 
 /// A question: a heading, some text, and optionally a text box, a list, choices and a note.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// For the sign-in wizard, set `heading`, `text`, and optional `note` (glyph and caption; usually `LOCK` or `INFO`).
+/// Pass the typed page to [`Self::wizard`] and give its surface to [`super::control::set`]. The other fields are for
+/// ordinary questions, except `ok` (the details page's primary label) and `focused` (whether its native edit has focus).
+///
+/// - [`WizardPage::Ways`]: four `WizardRadio`s in `Way` order, and a separate selected way. `enabled` controls both
+///   the dim look and keyboard/click access; leave the environment row enabled but unselected if its variable is unset.
+///   `CHECK_AGAIN` is an accent link, `way(id)` identifies a row, and `PRIMARY` is Next. `CANCEL` says Not now or Cancel
+///   according to `Opened`. An optional `status` goes under the rows. `alternate_env_link`, when offered, opens the
+///   name editor directly from a disabled environment row.
+/// - [`WizardPage::Details`]: the optional path caption, one-time code, numbered token instructions (`TOKEN_LINK`),
+///   native `NAME` or `TOKEN` edit, and glyph/status line go in that order. The footer is 204/100/100 DIPs: `PRIMARY`,
+///   `BACK`, `CANCEL`. `NAME` takes its initial value only when made; a refresh keeps the user's text. `TOKEN` is
+///   always made empty and masked. Set `edit_enabled` from the view's `editable` field. Never put a credential in
+///   this question or surface; read it only on the primary action using `dialogs::take_secret`. The code box is
+///   for the short GitHub approval code, not a credential.
+/// - [`WizardPage::Finish`]: optional status and the note, then a single full-width `PRIMARY` (Finish).
+///
+/// Map status tones Hint, Busy, Good and Error to `WizardStatus::Plain`, `Waiting`, `Ok` and `Err`, respectively.
+/// Use `Info` for instructions such as manual device approval; a lock or information note uses `note` instead.
+///
+/// IDs are in [`wizard_id`]; the three entry buttons are `id::SIGN_IN_PREVIEW`, `id::SIGN_IN_SOURCE` and
+/// `id::SIGN_IN_SETTINGS`. Use `dialogs::make_frame`, `fit_frame`, `fit_panel` and `edit_color` for the common frame
+/// and the native edit brush (`WM_CTLCOLOREDIT`, or `WM_CTLCOLORSTATIC` when disabled). The modal owner handles
+/// Enter/Escape (`IDOK`/`IDCANCEL`), focus and all actions. Use `dialogs::set_active` to register the HWND with
+/// the message pump; clear it and call `release_edit_brush` after closing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Question {
     pub heading: String,
     pub text: String,
@@ -2397,6 +2469,222 @@ pub struct Question {
     pub cancel: String,
 }
 
+pub struct WizardRadio {
+    pub title: String,
+    pub caption: String,
+    pub enabled: bool,
+}
+
+pub enum WizardPage {
+    Ways {
+        opened: Opened,
+        rows: [WizardRadio; 4],
+        selected: Option<Way>,
+        check_again_enabled: bool,
+        next_enabled: bool,
+        alternate_env_link: bool,
+        status: Option<WizardStatus>,
+    },
+    Details(WizardDetails),
+    Finish {
+        status: Option<WizardStatus>,
+    },
+}
+
+#[derive(Default)]
+pub struct WizardDetails {
+    pub caption: Option<String>,
+    pub code: Option<String>,
+    pub steps: Option<WizardSteps>,
+    pub field: Option<WizardField>,
+    pub edit_enabled: bool,
+    pub status: Option<WizardStatus>,
+    pub primary_enabled: bool,
+}
+
+/// Step 1 is the link and its caption; the rest are numbered in the order shown here.
+pub struct WizardSteps {
+    pub link: String,
+    pub caption: String,
+    pub repository: Option<String>,
+    pub paste: String,
+}
+
+pub enum WizardField {
+    Name { initial: String },
+    Token,
+}
+
+pub enum WizardStatus {
+    Plain(String),
+    Ok(String),
+    Err(String),
+    Waiting(String),
+    Info(String),
+}
+
+impl Question {
+    /// Lays out a wizard page on the same frame as an ordinary question, including its native edit when present.
+    pub fn wizard(&self, page: &WizardPage, fit: Fit) -> Surface {
+        use wizard_id as w;
+
+        let mut o = Out::new(fit);
+        let (x, cw) = (PAD_X, ASK_W - 2 * PAD_X);
+        let step = if matches!(page, WizardPage::Ways { .. }) { "Step 1 of 2" } else { "Step 2 of 2" };
+        o.label(w::STEP, [x, PAD_X, cw, 16], step, Font::Caption, Role::Text2);
+        let mut y = PAD_X + 18;
+        y += o.para(w::HEADING, [x, y, cw], printable(&self.heading), Font::Title, Role::Text);
+        if !self.text.is_empty() {
+            y += 4 + o.para(w::TEXT, [x, y + 4, cw], printable_lines(&self.text), Font::Body, Role::Text2);
+        }
+        let mut footer_gap = 20;
+        let (primary, enabled) = match page {
+            WizardPage::Ways { rows, selected, check_again_enabled, next_enabled, alternate_env_link, status, .. } => {
+                y = wizard_ways(&mut o, [x, y, cw], rows, *selected, *check_again_enabled, *alternate_env_link);
+                if let Some(status) = status {
+                    y = wizard_status(&mut o, [x, y + 4, cw], status);
+                    footer_gap = 8;
+                }
+                let ready = wizard_id::ROWS.iter().zip(rows).any(|(&(way, _), row)| row.enabled && Some(way) == *selected);
+                ("Next", ready && *next_enabled)
+            }
+            WizardPage::Details(d) => {
+                y = wizard_details(&mut o, [x, y, cw], d, self.focused);
+                (self.ok.as_str(), d.primary_enabled)
+            }
+            WizardPage::Finish { status } => {
+                if let Some(status) = status {
+                    y = wizard_status(&mut o, [x, y + 8, cw], status);
+                }
+                ("Finish", true)
+            }
+        };
+        if let Some((ch, text)) = &self.note {
+            y = question_note(&mut o, w::NOTE, [x, y, cw], *ch, &printable_lines(text));
+        }
+        y += footer_gap;
+        question_footer(&mut o, y);
+        let button_y = y + 20;
+        let cancel = |o: &mut Out, x, width, text| question_button(o, w::CANCEL, [x, button_y, width, 32], text, Kind::Standard, true);
+        let bw = match page {
+            WizardPage::Ways { .. } => (cw - 8) / 2,
+            WizardPage::Details(_) => 204,
+            WizardPage::Finish { .. } => cw,
+        };
+        question_button(&mut o, w::PRIMARY, [x, button_y, bw, 32], &printable(primary), Kind::Accent, enabled);
+        match page {
+            WizardPage::Ways { opened, .. } => {
+                cancel(&mut o, x + bw + 8, bw, if *opened == Opened::ByItself { "Not now" } else { "Cancel" });
+            }
+            WizardPage::Details(_) => {
+                question_button(&mut o, w::BACK, [x + bw + 8, button_y, 100, 32], "Back", Kind::Standard, true);
+                cancel(&mut o, x + bw + 8 + 100 + 8, 100, "Cancel");
+            }
+            WizardPage::Finish { .. } => {}
+        }
+        o.done(y + FOOT_H)
+    }
+}
+
+fn wizard_ways(o: &mut Out, [x, mut y, cw]: [i32; 3], rows: &[WizardRadio; 4], selected: Option<Way>, check_again: bool, alternate: bool) -> i32 {
+    use wizard_id as w;
+
+    y += 16;
+    let check = "Check again";
+    let check_w = o.width(check, Font::Caption) + 8;
+    o.label(w::WAYS_LABEL, [x, y, cw - check_w - 8, LINE_H], "How do you want to sign in?", Font::Body, Role::Text);
+    o.item(w::CHECK_AGAIN, [x + cw - check_w, y, check_w, LINE_H], check, Look::Button { kind: Kind::Link, glyph: None }, check_again);
+    y += LINE_H + 6;
+    for (&(way, id), row) in w::ROWS.iter().zip(rows) {
+        let title = printable(&row.title);
+        let caption = printable(&row.caption);
+        let mut at = [x - 6, y, cw + 12, 32];
+        let (_, _, [cx, cy, width, _]) = radio_detail_parts(at);
+        let look = Look::RadioDetail { on: row.enabled && Some(way) == selected };
+        if alternate && way == Way::Environment && !row.enabled {
+            at[3] = cy - y;
+            o.item(id, at, title, look, false);
+            let link = "Use another environment variable";
+            let lw = o.width(link, Font::Caption) + 8;
+            let tw = o.width(&caption, Font::Caption).min(width - lw).max(0);
+            o.label(w::ENV_CAPTION, [cx, cy, tw, 16], caption, Font::Caption, Role::Text2);
+            o.item(w::ENV_LINK, [cx + tw, cy, lw, 16], link, Look::Button { kind: Kind::Link, glyph: None }, true);
+            y += 48 + 4;
+        } else {
+            at[3] += (o.fit)(&caption, Font::Caption, width).1.max(16);
+            o.item(id, at, two_lines(&title, &caption), look, row.enabled);
+            y += at[3] + 4;
+        }
+    }
+    y - 4
+}
+
+fn wizard_details(o: &mut Out, [x, mut y, cw]: [i32; 3], d: &WizardDetails, focused: bool) -> i32 {
+    use wizard_id as w;
+
+    if let Some(caption) = &d.caption {
+        y += 4 + o.para(w::CAPTION, [x, y + 4, cw], printable(caption), Font::Caption, Role::Text2);
+    }
+    if let Some(code) = &d.code {
+        o.item(w::CODE, [x, y + 12, cw, 40], printable(code), Look::Code, true);
+        y += 12 + 40;
+    }
+    if let Some(steps) = &d.steps {
+        y = wizard_steps(o, [x, y + 12, cw], steps);
+    }
+    if let Some(field) = &d.field {
+        let (id, label, initial, secret) = match field {
+            WizardField::Name { initial } => (w::NAME, "Variable name", initial.as_str(), false),
+            WizardField::Token => (w::TOKEN, "Token", "", true),
+        };
+        o.label(w::FIELD_LABEL, [x, y + 16, cw, LINE_H], label, Font::Body, Role::Text);
+        y += 16 + LINE_H + 6;
+        let edit = question_edit(o, [x, y, cw], focused && d.edit_enabled);
+        o.item(id, edit, initial, Look::Edit { secret }, d.edit_enabled);
+        y += 32;
+    }
+    if let Some(status) = &d.status {
+        y = wizard_status(o, [x, y + 8, cw], status);
+    }
+    y
+}
+
+fn wizard_steps(o: &mut Out, [x, mut y, cw]: [i32; 3], s: &WizardSteps) -> i32 {
+    use wizard_id as w;
+
+    let (tx, tw) = (x + 30, cw - 30);
+    let number = |o: &mut Out, y, n| o.text([x, y, 20, LINE_H], n, Font::Body, Role::Text2, ONE_LINE | DT_CENTER);
+    number(o, y, "1");
+    let link = printable(&s.link);
+    let lw = o.width(&link, Font::Caption) + 20 + 8;
+    o.item(w::TOKEN_LINK, [tx - 4, y, lw, LINE_H], link, Look::Button { kind: Kind::Link, glyph: Some(glyph::OPEN) }, true);
+    y += LINE_H;
+    if !s.caption.is_empty() {
+        y += o.para(w::TOKEN_LINK_CAPTION, [tx, y, tw], printable(&s.caption), Font::Caption, Role::Text2);
+    }
+    let mut last = "2";
+    if let Some(repo) = &s.repository {
+        y += 8;
+        number(o, y, "2");
+        y += o.para(w::TOKEN_REPOSITORY, [tx, y, tw], printable(repo), Font::Body, Role::Text);
+        last = "3";
+    }
+    y += 8;
+    number(o, y, last);
+    y + o.para(w::TOKEN_PASTE, [tx, y, tw], printable(&s.paste), Font::Body, Role::Text)
+}
+
+fn wizard_status(o: &mut Out, at: [i32; 3], status: &WizardStatus) -> i32 {
+    let (text, glyph, ink) = match status {
+        WizardStatus::Plain(t) => (t, None, Role::Text2),
+        WizardStatus::Ok(t) => (t, Some((glyph::OK, Role::Ok)), Role::Text2),
+        WizardStatus::Err(t) => (t, Some((glyph::ERROR_BADGE, Role::Err)), Role::Err),
+        WizardStatus::Waiting(t) => (t, Some((glyph::SYNC, Role::AccentText)), Role::Text2),
+        WizardStatus::Info(t) => (t, Some((glyph::INFO, Role::Text2)), Role::Text2),
+    };
+    at[1] + question_status(o, wizard_id::STATUS, at, &printable_lines(text), glyph, ink)
+}
+
 /// Lays out a question [`ASK_W`] wide. Also returns where the text box's edit control goes.
 pub fn ask(q: &Question, fit: Fit) -> (Surface, Option<Rect>) {
     let mut o = Out::new(fit);
@@ -2410,25 +2698,14 @@ pub fn ask(q: &Question, fit: Fit) -> (Surface, Option<Rect>) {
     if let Some((label, hint)) = &q.field {
         o.label(ask_id::LABEL, [x, y + 16, cw, LINE_H], label.as_str(), Font::Body, Role::Text);
         y += 16 + LINE_H + 6;
-        if q.focused {
-            o.fill([x, y, cw, 32], 4, Role::Card, Role::CtlBorder);
-            o.fill([x + 1, y + 30, cw - 2, 2], 0, Role::Accent, Role::None);
-        } else {
-            o.fill([x, y, cw, 32], 4, Role::Ctl, Role::CtlBorder);
-            o.fill([x + 3, y + 31, cw - 6, 1], 0, Role::CtlBottom, Role::None);
-        }
-        edit = Some([x + 11, y + 6, cw - 22, 20]);
+        edit = Some(question_edit(&mut o, [x, y, cw], q.focused));
         y += 32 + 8;
         let (mark, text, ink) = match hint {
             Hint::Plain(t) => (None, t, Role::Text2),
             Hint::Ok(t) => (Some((glyph::OK, Role::Ok)), t, Role::Text2),
             Hint::Err(t) => (Some((glyph::ERROR_BADGE, Role::Err)), t, Role::Err),
         };
-        let tx = if mark.is_some() { x + 20 } else { x };
-        if let Some((ch, ink)) = mark {
-            o.glyph([x, y, 12, 16], ch, 12, ink);
-        }
-        y += o.para(ask_id::HINT, [tx, y, x + cw - tx], text.as_str(), Font::Caption, ink);
+        y += question_status(&mut o, ask_id::HINT, [x, y, cw], text, mark, ink);
     }
     if let Some((label, items, shown)) = &q.combo {
         o.label(ask_id::COMBO_LABEL, [x, y + 16, cw, LINE_H], label.as_str(), Font::Body, Role::Text);
@@ -2445,22 +2722,54 @@ pub fn ask(q: &Question, fit: Fit) -> (Surface, Option<Rect>) {
         y -= 4;
     }
     if let Some((ch, text)) = &q.note {
-        y += 18;
-        let tw = cw - 24 - 24;
-        let h = (o.fit)(text, Font::Caption, tw).1.max(line_height(Font::Caption));
-        o.fill([x, y, cw, h + 20], 6, Role::OffBg, Role::None);
-        o.glyph([x + 12, y + 10, 14, 16], *ch, 14, Role::Text);
-        o.para(ask_id::NOTE, [x + 36, y + 10, tw], text.as_str(), Font::Caption, Role::Text2);
-        y += h + 20;
+        y = question_note(&mut o, ask_id::NOTE, [x, y, cw], *ch, text);
     }
     y += 20;
+    question_footer(&mut o, y);
+    let bw = (cw - 8) / 2;
+    question_button(&mut o, ask_id::OK, [x, y + 20, bw, 32], &q.ok, Kind::Accent, true);
+    let cancel = if q.cancel.is_empty() { "Cancel" } else { q.cancel.as_str() };
+    question_button(&mut o, ask_id::CANCEL, [x + bw + 8, y + 20, cw - bw - 8, 32], cancel, Kind::Standard, true);
+    (o.done(y + FOOT_H), edit)
+}
+
+fn question_edit(o: &mut Out, [x, y, cw]: [i32; 3], focused: bool) -> Rect {
+    o.fill([x, y, cw, 32], 4, theme::edit_fill(focused), Role::CtlBorder);
+    if focused {
+        o.fill([x + 1, y + 30, cw - 2, 2], 0, Role::Accent, Role::None);
+    } else {
+        o.fill([x + 3, y + 31, cw - 6, 1], 0, Role::CtlBottom, Role::None);
+    }
+    [x + 11, y + 6, cw - 22, 20]
+}
+
+fn question_status(o: &mut Out, id: i32, [x, y, cw]: [i32; 3], text: &str, mark: Option<(char, Role)>, ink: Role) -> i32 {
+    let inset = if let Some((ch, ink)) = mark {
+        o.glyph([x, y, 12, 16], ch, 12, ink);
+        20
+    } else {
+        0
+    };
+    o.para(id, [x + inset, y, cw - inset], text, Font::Caption, ink)
+}
+
+fn question_note(o: &mut Out, id: i32, [x, y, cw]: [i32; 3], ch: char, text: &str) -> i32 {
+    let y = y + 18;
+    let tw = cw - 36 - 12;
+    let h = (o.fit)(text, Font::Caption, tw).1.max(line_height(Font::Caption));
+    o.fill([x, y, cw, h + 20], 6, Role::OffBg, Role::None);
+    o.glyph([x + 12, y + 10, 14, 16], ch, 14, Role::Text);
+    o.para(id, [x + 36, y + 10, tw], text, Font::Caption, Role::Text2);
+    y + h + 20
+}
+
+fn question_footer(o: &mut Out, y: i32) {
     o.fill([0, y, ASK_W, FOOT_H], 0, Role::DialogFoot, Role::None);
     o.fill([0, y, ASK_W, 1], 0, Role::Divider, Role::None);
-    let bw = (cw - 8) / 2;
-    o.item(ask_id::OK, [x, y + 20, bw, 32], q.ok.as_str(), Look::Button { kind: Kind::Accent, glyph: None }, true);
-    let cancel = if q.cancel.is_empty() { "Cancel" } else { q.cancel.as_str() };
-    o.item(ask_id::CANCEL, [x + bw + 8, y + 20, cw - bw - 8, 32], cancel, Look::Button { kind: Kind::Standard, glyph: None }, true);
-    (o.done(y + FOOT_H), edit)
+}
+
+fn question_button(o: &mut Out, id: i32, at: Rect, text: &str, kind: Kind, enabled: bool) {
+    o.item(id, at, text, Look::Button { kind, glyph: None }, enabled);
 }
 
 #[cfg(test)]
@@ -2538,6 +2847,7 @@ pub(super) mod tests {
             level,
             last_check: Some(NOW - 120),
             private: false,
+            need: None,
             detected: None,
             kinds,
             notes: Vec::new(),
@@ -2774,7 +3084,7 @@ pub(super) mod tests {
     #[test]
     fn issue8_the_hero_counts_one_source_that_cannot_be_read_as_one_source() {
         let cfg = fixtures_cfg();
-        let failure = crate::engine::Failure { kind: crate::github::FailureKind::Network, message: "no network".to_string(), retry_at: None };
+        let failure = crate::engine::Failure { kind: crate::github::FailureKind::Network, message: "no network".to_string(), retry_at: None, need: None };
         let board = fixtures_board(&cfg, crate::engine::Outcome::Failed(failure), &[], &[]);
         let got = hero_of(&board.source_views(&cfg, NOW), None, "Next check in 1 hour", false, NOW);
         assert_eq!((got.tone, got.title.as_str()), (Tone::Err, "1 source can’t be read"), "{got:?}");
@@ -4429,15 +4739,67 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_settings_page_offers_to_replace_a_saved_token_and_to_save_one_otherwise() {
+    fn wizard_sign_in_is_always_offered_in_settings_and_delete_token_stays_conditional() {
         let p = |token_saved| SettingsPage { token_saved, ..settings(Ok(&Startup::Off)) };
         let saved = settings_page(&p(true), 700, &fit);
-        assert_eq!(item(&saved, id::SAVE_TOKEN).text, "Replace token…");
+        assert_eq!(item(&saved, id::SIGN_IN_SETTINGS).text, "Sign in…");
         assert_eq!(item(&saved, id::DELETE_TOKEN).text, "Delete token");
         assert_eq!(item(&saved, id::DEFAULT_EVERY).text, "Sync every\n1 day");
         let none = settings_page(&p(false), 700, &fit);
-        assert_eq!(item(&none, id::SAVE_TOKEN).text, "Save a token…");
+        assert_eq!(item(&none, id::SIGN_IN_SETTINGS).text, "Sign in…");
         assert!(!none.items.iter().any(|i| i.id == id::DELETE_TOKEN));
+        for surface in [saved, none] {
+            assert!(item(&surface, id::SIGN_IN_SETTINGS).focusable());
+            no_overlaps(&surface);
+        }
+    }
+
+    #[test]
+    fn wizard_sign_in_on_failures_uses_typed_needs_not_the_error_text() {
+        use crate::app::DraftInput;
+        use crate::signin::{Need, NeedKind};
+
+        let settings = source_cfg("o/a");
+        let input = std::sync::Arc::new(DraftInput { ticket: 1, request: 1, text: "o/a".into(), settings: settings.clone() });
+        let message = "GitHub could not find o/a.".to_string();
+        for kind in [
+            None,
+            Some(NeedKind::NotFoundWithoutToken),
+            Some(NeedKind::NotFoundWithToken),
+            Some(NeedKind::TokenRefused),
+            Some(NeedKind::AccessDenied),
+            Some(NeedKind::RateLimited { authenticated: false }),
+            Some(NeedKind::RateLimited { authenticated: true }),
+        ] {
+            let need = kind.map(|kind| Need { kind, repo: Some("o/a".into()) });
+            let draft = SourceDraft {
+                input: input.clone(),
+                settings: settings.clone(),
+                previous_preview: None,
+                stage: DraftStage::Failed { message: message.clone(), need: need.clone() },
+            };
+            let view = SourceView { detail: Some(message.clone()), need, level: Level::Error, ..skills_view("o/a", vec![]) };
+            for w in [360, 700] {
+                let preview = preview_page(&draft, w, &fit);
+                assert_eq!(item(&preview, id::RETRY_SOURCE).text, "Retry");
+                no_overlaps(&preview);
+                let saved = page_of(&view, &settings, &HashSet::new(), w);
+                assert_eq!(item(&saved, id::RETRY).text, "Try again");
+                assert_eq!(saved.items.iter().any(|i| i.id == id::OPEN_SETTINGS), kind.is_none());
+                no_overlaps(&saved);
+                for (s, id) in [(&preview, id::SIGN_IN_PREVIEW), (&saved, id::SIGN_IN_SOURCE)] {
+                    let sign_in = s.items.iter().filter(|i| i.text == "Sign in…").collect::<Vec<_>>();
+                    assert_eq!(sign_in.len(), usize::from(kind.is_some()), "{id}: {kind:?}");
+                    if let Some(button) = sign_in.first() {
+                        assert_eq!(button.id, id);
+                        assert!(button.focusable());
+                        assert_eq!(hit(button.id), Hit::Other(id));
+                    }
+                }
+            }
+        }
+        let draft = SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Loading };
+        assert!(!preview_page(&draft, 700, &fit).items.iter().any(|i| i.id == id::SIGN_IN_PREVIEW));
     }
 
     #[test]
@@ -4866,7 +5228,7 @@ pub(super) mod tests {
         nothing.inventory.skills.clear();
         for (stage, can_add, can_approve, cancel) in [
             (DraftStage::Loading, false, false, true),
-            (DraftStage::Failed("Cannot read the listing.".into()), false, false, true),
+            (DraftStage::Failed { message: "Cannot read the listing.".into(), need: None }, false, false, true),
             (DraftStage::Reviewed(preview_snapshot(nothing)), false, false, true),
             (DraftStage::Reviewed(preview_snapshot(location_preview(false))), true, false, true),
             (DraftStage::Reviewed(preview_snapshot(location_preview(true))), true, true, true),
@@ -4933,7 +5295,8 @@ pub(super) mod tests {
         assert!(plugin_surface.items.iter().any(|item| item.id == id::CONFIRM_SOURCE));
         assert!(!plugin_surface.items.iter().any(|item| item.id == id::APPROVE_SOURCE));
 
-        let failed = SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Failed("Cannot read the listing.".into()) };
+        let failed =
+            SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Failed { message: "Cannot read the listing.".into(), need: None } };
         let failed_surface = preview_page(&failed, 720, &fit);
         assert!(item(&failed_surface, id::INFO_TEXT).text.contains("The source could not be read"));
         assert!(!item(&failed_surface, id::INFO_TEXT).text.contains("No syncable items"));
@@ -5039,7 +5402,7 @@ pub(super) mod tests {
         use crate::app::DraftInput;
         let mut nothing = location_preview(false);
         nothing.inventory.skills.clear();
-        for stage in [DraftStage::Reviewed(preview_snapshot(nothing)), DraftStage::Failed("No such branch.".into())] {
+        for stage in [DraftStage::Reviewed(preview_snapshot(nothing)), DraftStage::Failed { message: "No such branch.".into(), need: None }] {
             let settings = SourceConfig { enabled: false, ..SourceConfig::default() };
             let draft = SourceDraft {
                 input: std::sync::Arc::new(DraftInput { ticket: 1, request: 1, text: "team/tools".into(), settings: settings.clone() }),
@@ -5057,7 +5420,7 @@ pub(super) mod tests {
         let settings = SourceConfig { enabled: false, ..SourceConfig::default() };
         let input = std::sync::Arc::new(DraftInput { ticket: 1, request: 2, text: "team/tools".into(), settings: settings.clone() });
         let previous_preview = preview_snapshot(location_preview(false));
-        for stage in [DraftStage::Loading, DraftStage::Failed("No network.".into())] {
+        for stage in [DraftStage::Loading, DraftStage::Failed { message: "No network.".into(), need: None }] {
             let draft = SourceDraft { input: input.clone(), settings: settings.clone(), previous_preview: Some(previous_preview.clone()), stage };
             let surface = preview_page(&draft, 360, &fit);
             assert!(surface.items.iter().any(|i| i.id == id::SECTION_KIND && i.text == "Skills (1), collapsed."));
@@ -5081,7 +5444,7 @@ pub(super) mod tests {
         let (accent, standard) = (Look::Button { kind: Kind::Accent, glyph: None }, Look::Button { kind: Kind::Standard, glyph: None });
         let cases = [
             (DraftStage::Reviewed(preview_snapshot(nothing)), id::EDIT_SOURCE, id::RETRY_SOURCE),
-            (DraftStage::Failed("No network.".into()), id::RETRY_SOURCE, id::EDIT_SOURCE),
+            (DraftStage::Failed { message: "No network.".into(), need: None }, id::RETRY_SOURCE, id::EDIT_SOURCE),
         ];
         for (stage, lead, other) in cases {
             let draft = SourceDraft { input: input.clone(), settings: settings.clone(), previous_preview: None, stage };
@@ -5132,5 +5495,373 @@ pub(super) mod tests {
 
         let offer = Question { ok: "Turn on".to_string(), cancel: "Not now".to_string(), ..typed };
         assert_eq!(item(&ask(&offer, &fit).0, ask_id::CANCEL).text, "Not now");
+    }
+
+    fn wizard_fits(s: &Surface, step: &str, fit: Fit) {
+        use wizard_id as w;
+
+        fits_in(s, ASK_W);
+        no_overlaps(s);
+        let mut ids = HashSet::new();
+        for i in &s.items {
+            assert!(ids.insert(i.id) && (500..=524).contains(&i.id), "duplicate or unreserved id: {}", i.id);
+            assert_eq!(hit(i.id), Hit::Other(i.id), "wizard id clashes with a main-window range");
+            assert!(![id::SIGN_IN_PREVIEW, id::SIGN_IN_SOURCE, id::SIGN_IN_SETTINGS, ask_id::OK, ask_id::CANCEL, ask_id::EDIT].contains(&i.id));
+            assert!(i.at[1] >= 0 && i.at[2] > 0 && i.at[3] > 0 && i.at[1] + i.at[3] <= s.height, "{} is out of bounds", i.id);
+            if let Look::Button { kind, glyph } = i.look {
+                let font = if kind == Kind::Link { Font::Caption } else { Font::Body };
+                assert!(fit(&i.text, font, 0).0 + glyph.map_or(0, |_| 20) < i.at[2], "button doesn't fit: {}", i.text);
+            }
+        }
+        for d in &s.decos {
+            if let Deco::Glyph { at, .. } = d {
+                assert!(s.items.iter().all(|i| !overlaps(*at, i.at)), "a leading glyph overlaps a child control");
+            }
+        }
+        let caption = item(s, w::STEP);
+        assert_eq!(caption.text, step);
+        assert_eq!(caption.look, Look::Text { font: Font::Caption, ink: Role::Text2, flags: ONE_LINE });
+        assert!(caption.at[1] + caption.at[3] <= item(s, w::HEADING).at[1]);
+        assert!(!caption.focusable());
+        assert!(s.decos.iter().any(|d| matches!(d, Deco::Fill { at, fill: Role::DialogFoot, .. } if *at == [0, s.height - FOOT_H, ASK_W, FOOT_H])));
+    }
+
+    #[test]
+    fn wizard_choose_page_supports_dim_rows_and_lit_unselected_rows() {
+        use wizard_id as w;
+
+        let gh_found = "Found on this PC. You approve on GitHub with a code.";
+        let gh_signed_in = "Found on this PC. Already signed in.";
+        let git_found = "Git Credential Manager found. It keeps GitHub sign-ins for Git.";
+        let env_found = "Found on this PC. The app checks it with GitHub first.";
+        let env_unset = "Not set on this PC. You can use another environment variable.";
+        let rate_limit = "GitHub is limiting how often this PC can check. Signing in raises the limit.";
+        let choices = |gh, git, name: &str, env, enabled: [bool; 4]| {
+            [
+                WizardRadio { title: "Sign in with the GitHub CLI".into(), caption: gh, enabled: enabled[0] },
+                WizardRadio { title: "Sign in through Git".into(), caption: git, enabled: enabled[1] },
+                WizardRadio { title: format!("Use the token in {name}"), caption: env, enabled: enabled[2] },
+                WizardRadio { title: "Paste a token".into(), caption: "Create one on GitHub and paste it here.".into(), enabled: enabled[3] },
+            ]
+        };
+        let unavailable = |env, enabled| choices("Not found on this PC.".into(), "Git is not installed on this PC.".into(), "GITHUB_TOKEN", env, enabled);
+        let pages = [
+            (
+                "GitHub could not find octocat/private-skills. If it is private, sign in so the app can read it.",
+                choices(gh_found.into(), git_found.into(), "GITHUB_TOKEN", env_found.into(), [true; 4]),
+                Way::GitHubCli,
+                Opened::ByItself,
+                false,
+            ),
+            (rate_limit, unavailable(env_unset.into(), [false, false, true, true]), Way::Paste, Opened::ByButton, false),
+            (
+                "GitHub no longer accepts the token saved on this PC. It may have expired or been revoked.",
+                choices(gh_signed_in.into(), git_found.into(), "MY_PAT", env_found.into(), [true; 4]),
+                Way::GitHubCli,
+                Opened::ByItself,
+                false,
+            ),
+            (rate_limit, unavailable("Not set on this PC.".into(), [false, false, false, true]), Way::Paste, Opened::ByButton, true),
+        ];
+        for (text, rows, selected, opened, alternate_env_link) in pages {
+            let q = Question { heading: "Sign in to GitHub".into(), text: text.into(), ..Question::default() };
+            let p =
+                WizardPage::Ways { opened, rows, selected: Some(selected), check_again_enabled: true, next_enabled: true, alternate_env_link, status: None };
+            for dpi in [96, 120, 144, 192] {
+                let fit = |t: &str, f, width| super::super::paint::measure(t, f, width, dpi);
+                let s = q.wizard(&p, &fit);
+                wizard_fits(&s, "Step 1 of 2", &fit);
+                let WizardPage::Ways { rows, .. } = &p else { unreachable!() };
+                for ((way, id), row) in w::ROWS.into_iter().zip(rows) {
+                    let i = item(&s, id);
+                    assert_eq!(w::way(id), Some(way));
+                    assert_eq!(i.look, Look::RadioDetail { on: way == selected });
+                    assert_eq!(i.focusable(), row.enabled);
+                    let (ring, title, caption) = radio_detail_parts(i.at);
+                    assert!(!overlaps(ring, title) && !overlaps(ring, caption) && !overlaps(title, caption));
+                    if !alternate_env_link || way != Way::Environment {
+                        assert_eq!(i.text, two_lines(&row.title, &row.caption));
+                        assert!(fit(&row.caption, Font::Caption, caption[2]).1 <= caption[3]);
+                    }
+                }
+                let check = item(&s, w::CHECK_AGAIN);
+                assert_eq!(check.text, "Check again");
+                assert_eq!(check.look, Look::Button { kind: Kind::Link, glyph: None });
+                assert!(check.focusable());
+                assert_eq!(s.items.iter().any(|i| i.id == w::ENV_LINK), alternate_env_link);
+                if alternate_env_link {
+                    assert!(matches!(item(&s, w::ENV_CAPTION).look, Look::Text { ink: Role::Text2, .. }));
+                }
+                assert_eq!(w::way(w::CHECK_AGAIN), None);
+                let next = item(&s, w::PRIMARY);
+                let cancel = item(&s, w::CANCEL);
+                assert_eq!(next.text, "Next");
+                assert!(next.focusable());
+                assert_eq!(cancel.text, if opened == Opened::ByItself { "Not now" } else { "Cancel" });
+                assert_eq!(next.at[2], cancel.at[2]);
+                assert!(!s.items.iter().any(|i| i.id == w::BACK));
+                assert!(s.height < 480, "step one at {dpi} DPI: {} DIP", s.height);
+            }
+        }
+
+        let q = Question { heading: "Sign in to GitHub".into(), ..Question::default() };
+        let p = WizardPage::Ways {
+            opened: Opened::ByButton,
+            rows: unavailable(env_unset.into(), [false, false, true, true]),
+            selected: Some(Way::GitHubCli),
+            check_again_enabled: false,
+            next_enabled: true,
+            alternate_env_link: false,
+            status: Some(WizardStatus::Waiting("Checking this PC…".into())),
+        };
+        let s = q.wizard(&p, &fit);
+        assert_eq!(item(&s, w::WAY_GH).look, Look::RadioDetail { on: false });
+        assert_eq!(item(&s, w::WAY_ENV).look, Look::RadioDetail { on: false });
+        assert!(item(&s, w::WAY_ENV).focusable());
+        assert!(!item(&s, w::CHECK_AGAIN).focusable() && !item(&s, w::PRIMARY).focusable());
+        assert_eq!(item(&s, w::STATUS).text, "Checking this PC…");
+        wizard_fits(&s, "Step 1 of 2", &fit);
+    }
+
+    #[test]
+    fn wizard_a_wrapped_radio_caption_stays_inside_its_click_target() {
+        use wizard_id as w;
+
+        let caption = "The app checks the selected environment variable with GitHub first. An accepted token is saved in Windows Credential Manager.";
+        let rows = std::array::from_fn(|i| WizardRadio {
+            title: format!("Choice {}", i + 1),
+            caption: if i == 2 { caption } else { "A description." }.into(),
+            enabled: true,
+        });
+        let p = WizardPage::Ways {
+            opened: Opened::ByButton,
+            rows,
+            selected: Some(Way::Environment),
+            check_again_enabled: true,
+            next_enabled: false,
+            alternate_env_link: false,
+            status: None,
+        };
+        let s = Question { heading: "Sign in to GitHub".into(), ..Question::default() }.wizard(&p, &caption_fit);
+        let row = item(&s, w::WAY_ENV);
+        let (_, _, caption_at) = radio_detail_parts(row.at);
+        assert_eq!(caption_at[3], 32);
+        assert!(caption_at[1] + caption_at[3] < item(&s, w::WAY_PASTE).at[1]);
+        assert_eq!(row.text, two_lines("Choice 3", caption));
+        assert!(row.focusable() && !item(&s, w::PRIMARY).focusable());
+        wizard_fits(&s, "Step 1 of 2", &caption_fit);
+    }
+
+    #[test]
+    fn wizard_details_and_finish_pages_fit_with_edits_status_links_and_notes() {
+        use wizard_id as w;
+
+        let owned_copy = |text: &str| Some((glyph::LOCK, text.into()));
+        let note_info = |text: &str| Some((glyph::INFO, text.into()));
+        let question = |heading: &str, text: &str, ok: &str, note, focused| Question {
+            heading: heading.into(),
+            text: text.into(),
+            ok: ok.into(),
+            note,
+            focused,
+            ..Question::default()
+        };
+        let git = |status, primary: &str, primary_enabled| {
+            (
+                question(
+                    "Sign in through Git",
+                    "Git Credential Manager keeps your GitHub sign-in for Git. If it has none yet, it opens its own window so you can sign in.",
+                    primary,
+                    owned_copy("The app saves its own copy in Windows Credential Manager. Git's copy is not changed."),
+                    false,
+                ),
+                WizardPage::Details(WizardDetails { status, primary_enabled, ..WizardDetails::default() }),
+            )
+        };
+        let env = |name: &str, status, primary_enabled| {
+            (
+                question(
+                    "Use an environment variable",
+                    "Name the variable that holds your token. The app checks it with GitHub and uses it if GitHub accepts it. The token is never shown.",
+                    "Check and use it",
+                    owned_copy("The app saves its own copy in Windows Credential Manager and remembers the name. The variable itself is not changed."),
+                    true,
+                ),
+                WizardPage::Details(WizardDetails {
+                    field: Some(WizardField::Name { initial: name.into() }),
+                    edit_enabled: true,
+                    status,
+                    primary_enabled,
+                    ..WizardDetails::default()
+                }),
+            )
+        };
+        let paste = |status, primary_enabled| {
+            (
+                question(
+                    "Paste a token",
+                    "It is kept in Windows Credential Manager and used automatically when a repository can't be read without it, or when GitHub limits app update checks. Read access to contents is enough.",
+                    "Save and check",
+                    None,
+                    true,
+                ),
+                WizardPage::Details(WizardDetails {
+                    steps: Some(WizardSteps {
+                        link: "Open the token page on GitHub".into(),
+                        caption: "Name, owner and read-only access are filled in for you.".into(),
+                        repository: Some("Under Repository access, choose octocat/private-skills.".into()),
+                        paste: "Choose Generate token, copy it, and paste it below.".into(),
+                    }),
+                    field: Some(WizardField::Token),
+                    edit_enabled: true,
+                    status,
+                    primary_enabled,
+                    ..WizardDetails::default()
+                }),
+            )
+        };
+        let cases = [
+            (
+                question(
+                    "Sign in with the GitHub CLI",
+                    "Approve the sign-in on GitHub with this code. The GitHub CLI keeps the sign-in; this app saves nothing.",
+                    "Copy code and open GitHub",
+                    note_info(
+                        "GitHub will say the GitHub CLI wants access to your repositories and organizations. That is the GitHub CLI's own request; this app only reads.",
+                    ),
+                    false,
+                ),
+                WizardPage::Details(WizardDetails {
+                    caption: Some(r"Using C:\Program Files\GitHub CLI\gh.exe".into()),
+                    code: Some("A1B2-C3D4".into()),
+                    status: Some(WizardStatus::Waiting("Waiting for you to approve on GitHub…".into())),
+                    primary_enabled: true,
+                    ..WizardDetails::default()
+                }),
+            ),
+            (
+                question(
+                    "Use the GitHub CLI's sign-in",
+                    "The GitHub CLI on this PC is signed in as octocat. The app can use that sign-in whenever it needs one.",
+                    "Use octocat's sign-in",
+                    note_info("GitHub no longer accepts the token saved on this PC, so it will be removed. The GitHub CLI keeps its own sign-in."),
+                    false,
+                ),
+                WizardPage::Details(WizardDetails { primary_enabled: true, ..WizardDetails::default() }),
+            ),
+            git(Some(WizardStatus::Waiting("Waiting for you to sign in in the Git Credential Manager window…".into())), "Use Git's sign-in", false),
+            env("GITHUB_TOKEN", Some(WizardStatus::Ok("Found a token in GITHUB_TOKEN on this PC.".into())), true),
+            env("GH_TOKEN", Some(WizardStatus::Plain("Nothing in GH_TOKEN on this PC.".into())), false),
+            env("BUILD_KEY", Some(WizardStatus::Err("Found BUILD_KEY, but it does not look like a GitHub token. Nothing was sent to GitHub.".into())), false),
+            paste(Some(WizardStatus::Plain("Paste a personal access token. It is hidden as you type.".into())), false),
+            (
+                question(
+                    "Signed in as octocat",
+                    "Tiny Skill Sync is checking octocat/private-skills again now.",
+                    "",
+                    owned_copy("The GitHub CLI keeps this sign-in. Tiny Skill Sync saved nothing."),
+                    false,
+                ),
+                WizardPage::Finish { status: Some(WizardStatus::Ok("GitHub confirmed this sign-in can read octocat/private-skills.".into())) },
+            ),
+            paste(Some(WizardStatus::Err("GitHub did not accept that token. Check that you copied all of it and that it has not expired.".into())), true),
+            paste(
+                Some(WizardStatus::Err(
+                    "This token works, but octocat can't see octocat/private-skills. Give the token access to it, or ask the organization to approve it."
+                        .into(),
+                )),
+                true,
+            ),
+            git(Some(WizardStatus::Err("Git Credential Manager closed before a sign-in finished.".into())), "Try again", true),
+            (
+                question("Use the GitHub CLI's sign-in", "", "Use sign-in", None, false),
+                WizardPage::Details(WizardDetails {
+                    status: Some(WizardStatus::Info("Checking the GitHub CLI's sign-in…".into())),
+                    ..WizardDetails::default()
+                }),
+            ),
+            (
+                question("Sign in with the GitHub CLI", "Approve the sign-in on GitHub with this code.", "Try again", None, false),
+                WizardPage::Details(WizardDetails {
+                    status: Some(WizardStatus::Err("The code expired.".into())),
+                    primary_enabled: true,
+                    ..WizardDetails::default()
+                }),
+            ),
+        ];
+        let mut max_height = 0;
+        for dpi in [96, 120, 144, 192] {
+            let fit = |t: &str, f, width| super::super::paint::measure(t, f, width, dpi);
+            for (q, p) in &cases {
+                let s = q.wizard(p, &fit);
+                wizard_fits(&s, "Step 2 of 2", &fit);
+                let primary = item(&s, w::PRIMARY);
+                assert_eq!(primary.at[1], s.height - FOOT_H + 20);
+                max_height = max_height.max(s.height);
+                let status = match p {
+                    WizardPage::Details(d) => {
+                        let back = item(&s, w::BACK);
+                        let cancel = item(&s, w::CANCEL);
+                        assert_eq!((primary.at[2], back.at[2], cancel.at[2]), (204, 100, 100));
+                        assert_eq!((primary.text.as_str(), back.text.as_str(), cancel.text.as_str()), (q.ok.as_str(), "Back", "Cancel"));
+                        assert_eq!((back.at[0], cancel.at[0]), (primary.at[0] + 204 + 8, back.at[0] + 100 + 8));
+                        assert!(back.focusable() && cancel.focusable());
+                        assert_eq!(primary.focusable(), d.primary_enabled);
+                        if let Some(field) = &d.field {
+                            let (id, secret, initial) = match field {
+                                WizardField::Name { initial } => (w::NAME, false, initial.as_str()),
+                                WizardField::Token => (w::TOKEN, true, ""),
+                            };
+                            let edit = item(&s, id);
+                            assert_eq!((&edit.look, edit.text.as_str()), (&Look::Edit { secret }, initial));
+                            assert!(edit.focusable());
+                            assert!(item(&s, w::FIELD_LABEL).at[1] + LINE_H <= edit.at[1]);
+                        }
+                        if d.code.is_some() {
+                            let code = item(&s, w::CODE);
+                            assert!(matches!(code.look, Look::Code) && !code.focusable());
+                            assert_eq!(code.text, "A1B2-C3D4");
+                        }
+                        if d.steps.is_some() {
+                            assert_eq!(item(&s, w::TOKEN_LINK).look, Look::Button { kind: Kind::Link, glyph: Some(glyph::OPEN) });
+                            assert!(item(&s, w::TOKEN_LINK).focusable());
+                        }
+                        d.status.as_ref()
+                    }
+                    WizardPage::Finish { status } => {
+                        assert_eq!(primary.text, "Finish");
+                        assert_eq!(primary.at[2], ASK_W - 2 * PAD_X);
+                        assert_eq!(s.items.iter().filter(|i| i.focusable()).map(|i| i.id).collect::<Vec<_>>(), [w::PRIMARY]);
+                        status.as_ref()
+                    }
+                    WizardPage::Ways { .. } => unreachable!(),
+                };
+                if let Some(status) = status {
+                    let (text, mark, ink) = match status {
+                        WizardStatus::Plain(t) => (t, None, Role::Text2),
+                        WizardStatus::Ok(t) => (t, Some((glyph::OK, Role::Ok)), Role::Text2),
+                        WizardStatus::Err(t) => (t, Some((glyph::ERROR_BADGE, Role::Err)), Role::Err),
+                        WizardStatus::Waiting(t) => (t, Some((glyph::SYNC, Role::AccentText)), Role::Text2),
+                        WizardStatus::Info(t) => (t, Some((glyph::INFO, Role::Text2)), Role::Text2),
+                    };
+                    let line = item(&s, w::STATUS);
+                    assert_eq!(&line.text, text);
+                    assert_eq!(line.look, Look::Text { font: Font::Caption, ink, flags: WRAP });
+                    let expected = mark.map(|(ch, ink)| (ch, ink, [PAD_X, line.at[1], 12, 16]));
+                    let actual = s.decos.iter().find_map(|d| match d {
+                        Deco::Glyph { ch, ink, at, .. } if at[1] == line.at[1] => Some((*ch, *ink, *at)),
+                        _ => None,
+                    });
+                    assert_eq!(actual, expected);
+                }
+                if let Some((ch, text)) = &q.note {
+                    let note = item(&s, w::NOTE);
+                    assert_eq!(&note.text, text);
+                    assert!(s.decos.iter().any(|d| matches!(d, Deco::Glyph { ch: c, at, ink: Role::Text, .. } if c == ch && at[1] == note.at[1])));
+                }
+            }
+        }
+        println!("Tallest step-two or finish client: {max_height} DIP");
+        assert!((400..=472).contains(&max_height), "not close to a 480 px dialog: {max_height} DIP before the frame");
     }
 }

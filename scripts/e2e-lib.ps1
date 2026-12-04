@@ -1,9 +1,10 @@
 # Shared by the live scripts (e2e.ps1, soak.ps1): a throwaway install of the app, driving its windows, and a GitHub
 # fixture repository to push changes to. Dot-source it after common.ps1: . "$PSScriptRoot\e2e-lib.ps1"
-# Works in Windows PowerShell 5.1 and PowerShell 7. Needs the network and a signed-in GitHub CLI (gh) that may push.
+# Works in Windows PowerShell 5.1 and PowerShell 7. When a run changes a GitHub fixture, the script itself needs
+# the network and a signed-in GitHub CLI that may push. This is separate from the app's read-only stand-in.
 #
-# Nothing here touches the real skills folder, the real settings or the saved GitHub token: every program is started
-# with TSS_HOME and TSS_SKILLS_DIR pointing into a throwaway folder in %TEMP%.
+# Nothing here touches the real skills folder, the real settings or the app's saved token. Live copies use isolated
+# folders; Places instead checks default paths with an isolated Windows profile and no sign-in tools.
 
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
@@ -20,6 +21,8 @@ public static class TssLive {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int how);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -28,6 +31,7 @@ public static class TssLive {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
@@ -63,6 +67,18 @@ public static class TssLive {
         info.Size = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
         return thread != 0 && GetGUIThreadInfo(thread, ref info) ? info.Focus : IntPtr.Zero;
     }
+
+    // Test the frame's default Enter without pressing a key in any other window.
+    public static bool FocusFrame(IntPtr window) {
+        if (GetForegroundWindow() != window) return false;
+        uint pid;
+        uint thread = GetWindowThreadProcessId(window, out pid), me = GetCurrentThreadId();
+        if (thread == 0 || !AttachThreadInput(me, thread, true)) return false;
+        try { SetFocus(window); }
+        finally { AttachThreadInput(me, thread, false); }
+        return Focused(window) == window;
+    }
+
     [DllImport("user32.dll")] public static extern int GetScrollPos(IntPtr hwnd, int bar);
     [DllImport("kernel32.dll")] public static extern bool QueryProcessCycleTime(IntPtr process, out ulong cycles);
 
@@ -160,6 +176,14 @@ public static class TssLive {
 
     // Waits until the desktop has been composed again, so that what was just painted is on the screen.
     [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
+
+    public static int VisibleHeight(IntPtr hwnd) {
+        const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        RECT rect;
+        return DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) == 0
+            ? rect.Bottom - rect.Top : -1;
+    }
 
     [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
@@ -509,12 +533,15 @@ $CBN_SELENDOK = 9
 $VK_ESCAPE = 0x1B
 $VK_RETURN = 0x0D
 $VK_APPS = 0x5D
+$SW_MINIMIZE = 6
+$SW_RESTORE = 9
 $CMD_SETTINGS = 1001
 $CMD_CHECK = 1002
 $CMD_QUIT = 1003
 $TRAY_CLASS = 'TinySkillSyncTray'
 $WINDOW_CLASS = 'TinySkillSyncWindow'
 $ASK_CLASS = 'TinySkillSyncAsk'
+$WIZARD_CLASS = 'TinySkillSyncSignIn'
 $MENU_CLASS = '#32768'
 $TRAY_ICON_ID = 1
 $TRAY_CALLBACK = 0x8001
@@ -523,11 +550,11 @@ $WM_CONTEXTMENU = 0x7B
 # The panels of the window, each a child of it, and the ids of the controls on them (src\win\ui\page.rs, mod id).
 # Head, Files and Code show only while the window shows what differs in a skill; the others are hidden then.
 $UiPanel = @{ Hero = 101; Nav = 102; Page = 103; Head = 104; Files = 105; Code = 106 }
-# Save token and Delete token are left out on purpose: the saved token is shared by every copy of the app.
 $UiId = @{
     Sync = 200; HeroTitle = 201; HeroSub = 202
     NavAdd = 300; NavActivity = 301; NavSettings = 302; NavRepo = 1000
     WelcomeAdd = 305; SyncSource = 306; More = 310; Every = 311; Enabled = 312; Retry = 313; OpenSettings = 314
+    SignInPreview = 307; SignInSource = 308; SignInSettings = 309; DeleteToken = 324
     ConfirmSource = 315; CancelSource = 316; RetrySource = 317; EditSource = 318; ApproveSource = 319
     # Plus the index of the type (Skills, Agents, Instructions, Plugins). KindSwitch is the On/Off switch in a type's header.
     SourceType = 326; GlobalType = 414; KindSwitch = 480
@@ -545,6 +572,16 @@ $UiId = @{
 # A question (src\win\ui\page.rs, mod ask_id): its controls are on one panel.
 $AskPanel = 100
 $AskId = @{ Ok = 1; Cancel = 2; Edit = 10; Heading = 11; Text = 12; Label = 13; Hint = 14; ComboLabel = 15; Combo = 16; Note = 17; Choice = 20 }
+
+# The sign-in wizard uses the same panel. Names and ids match page.rs, mod wizard_id.
+$WizardId = @{
+    STEP = 500; HEADING = 501; TEXT = 502; WAYS_LABEL = 503; CHECK_AGAIN = 504
+    WAY_GH = 505; WAY_GIT = 506; WAY_ENV = 507; WAY_PASTE = 508
+    ENV_CAPTION = 509; ENV_LINK = 510; CAPTION = 511; CODE = 512
+    TOKEN_LINK = 513; TOKEN_LINK_CAPTION = 514; TOKEN_REPOSITORY = 515; TOKEN_PASTE = 516
+    FIELD_LABEL = 517; NAME = 518; TOKEN = 519; STATUS = 520; NOTE = 521
+    PRIMARY = 522; BACK = 523; CANCEL = 524
+}
 
 # ---------------------------------------------------------------- a throwaway install
 
@@ -1092,6 +1129,15 @@ function Open-Repo([IntPtr]$Window, [int]$Index = 0) {
 # A question the app shows (adding or removing a repository, for example), or zero.
 function Find-Ask([Diagnostics.Process]$P) {
     Find-LiveWindow $P.Id $ASK_CLASS -Visible
+}
+
+# The visible sign-in wizard on any page, or zero.
+function Find-TokenWizard([Diagnostics.Process]$P) {
+    Find-LiveWindow $P.Id $WIZARD_CLASS -Visible
+}
+
+function Edit-Selection([IntPtr]$Edit) {
+    [TssLive]::SendMessageW($Edit, 0xB0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt64() # EM_GETSEL
 }
 
 # A key sent to one control of a window, through its message queue (the keyboard itself is not used, so it does not

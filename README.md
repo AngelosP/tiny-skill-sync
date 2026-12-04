@@ -17,8 +17,8 @@ You decide what happens next.
 - **Set it up once.** Follow several repositories without downloading each new version yourself.
 - **Keep your edits.** Review differences in the window before choosing GitHub's version or keeping yours.
 - **Keep your own files.** Files you add to a skill stay yours; the app does not list them as changes.
-- **Stay out of the way.** It lives in the tray, can start with Windows, and does no work between checks.
-  The tray exe is about 1.6 MiB; [measured idle memory is about 1 MiB](docs/GUIDE.md#measured-cost).
+- **Stay out of the way.** It lives in the tray, can start with Windows, and does no work while idle.
+  The tray exe is about 1.8 MiB; [it uses 1.1 MiB of RAM while idle after trimming](docs/GUIDE.md#measured-cost).
 
 ## Get started
 
@@ -43,8 +43,9 @@ Windows 10 or 11, x64. No runtime or installer is needed. The exes are not signe
    and start its first check; the default interval is one day. If approvable plugins were found, **Add and approve
    plugins** is a separate, explicit choice. Using the regular Add action leaves them waiting for approval.
 
-Public repositories need no sign-in. For private ones, sign in with `gh auth login` or save a read-only token
-in the app's Settings. See [private repositories](docs/GUIDE.md#private-repositories).
+Public repositories need no sign-in. For private ones, choose **Sign in…** in Settings: the
+[sign-in wizard](docs/GUIDE.md#private-repositories) helps you use the GitHub CLI, Git Credential Manager,
+an environment variable, or a personal access token.
 
 ## How it works
 

@@ -251,7 +251,7 @@ impl Engine {
         let mut ask = Ask { use_token, token: None, decided: false };
         let base = RepoRef::of(&lane).map_err(failed)?;
         if let Target::Tree(segments) = &location.target {
-            let heads = ask.call(self, cancel, |t| self.remote.matching_heads(&base, &segments[0], t, cancel))?;
+            let heads = ask.call(self, &base, cancel, |t| self.remote.matching_heads(&base, &segments[0], t, cancel))?;
             let (branch, folder) = location::resolve_tree(segments, &heads).map_err(failed)?;
             (lane.branch, lane.path) = (branch, folder);
         }
@@ -259,17 +259,18 @@ impl Engine {
         // A bare repository follows its default branch: its name is resolved first and that branch is listed by name,
         // so the listing and the branch shown always agree.
         let follows_default = lane.branch.is_empty();
-        let branch = if follows_default { ask.call(self, cancel, |t| self.remote.default_branch(&base_ref, t, cancel))? } else { lane.branch.clone() };
+        let branch =
+            if follows_default { ask.call(self, &base_ref, cancel, |t| self.remote.default_branch(&base_ref, t, cancel))? } else { lane.branch.clone() };
         let problems = if follows_default { RepoConfig { branch: branch.clone(), ..lane.clone() }.problems() } else { Vec::new() };
         if !problems.is_empty() {
             return Err(failed(problems.join("; ")));
         }
         let root_ref = RepoRef { path: "", branch: &branch, ..base_ref };
-        let snapshot = match ask.call(self, cancel, |t| self.remote.tree(&root_ref, None, t, cancel))? {
+        let snapshot = match ask.call(self, &root_ref, cancel, |t| self.remote.tree(&root_ref, None, t, cancel))? {
             TreeReply::Snapshot { snapshot, .. } => snapshot,
             TreeReply::NotModified => return Err(failed("GitHub answered 'not modified' to a request that had no ETag")),
         };
-        super::root::check_root(&snapshot, &repo, &lane.path).map_err(|e| failed(e.message))?;
+        super::root::check_root(&snapshot, &repo, &lane.path)?;
 
         let draft = SourceConfig {
             repo: repo.clone(),
@@ -292,11 +293,10 @@ impl Engine {
         let mut marketplace = None;
         if wanted.marketplace.is_some() || !wanted.plugins.is_empty() {
             let max = super::DEFAULT_MAX_DOWNLOAD;
-            super::root::check_budget(&wanted, 0, max).map_err(|e| failed(e.message))?;
-            let commit = ask.call(self, cancel, |t| self.remote.commit(&root_ref, t, cancel))?;
+            super::root::check_budget(&wanted, 0, max)?;
+            let commit = ask.call(self, &root_ref, cancel, |t| self.remote.commit(&root_ref, t, cancel))?;
             (manifests, marketplace) =
-                super::root::read_manifests(self.remote.as_ref(), &root_ref, &commit, &wanted, ask.token.as_ref(), (&mut 0, max), cancel)
-                    .map_err(|e| failed(e.message))?;
+                super::root::read_manifests(self.remote.as_ref(), &root_ref, &commit, &wanted, ask.token.as_ref(), (&mut 0, max), cancel)?;
         }
         let len = |kind: SourceKind| self.paths.root(kind).map_or(0, |p| path_len(&p));
         let roots = InstallRoots {
@@ -375,7 +375,7 @@ impl Engine {
         }
         let root = self.paths.root(source.kind);
         let len = root.as_deref().map_or(0, |p| if source.kind.is_skills() { path_len(p).max(path_len(&self.paths.work_dir()) + 30) } else { path_len(p) });
-        let found = self.preview_listing(source, len, cancel).map_err(|e| failed(e.message))?;
+        let found = self.preview_listing(source, len, cancel)?;
         let names = found.names();
         let errors: Vec<_> = found.rejected().iter().map(|r| format!("{}: {}", pathsafe::printable(&r.name), pathsafe::printable(&r.reason))).collect();
         let destination = if errors.is_empty() {
@@ -414,7 +414,9 @@ impl Engine {
     }
 
     fn preview_listing<'a>(&self, source: &'a RepoConfig, len: usize, cancel: &AtomicBool) -> Result<SourceDiscovery<'a>, RemoteError> {
-        let list = |token| github::discover_source(self.remote.as_ref(), source, len, token, cancel);
+        let list = |token: Option<&Secret>| {
+            github::discover_source(self.remote.as_ref(), source, len, token, cancel).map_err(|e| e.for_request(token, || Some(source.repo.clone())))
+        };
         let token = || self.tokens.token().map_err(|why| RemoteError::new(FailureKind::Auth, why));
         if source.use_token {
             return list(Some(&token()?));
@@ -422,7 +424,7 @@ impl Engine {
         match list(None) {
             Err(e) if matches!(e.kind, FailureKind::NotFound | FailureKind::RateLimited) && !cancel.load(Ordering::Relaxed) => match token() {
                 Ok(token) => list(Some(&token)),
-                Err(_) if e.kind == FailureKind::NotFound => Err(RemoteError::new(e.kind, format!("{}. {SIGN_IN}", e.message))),
+                Err(_) if e.kind == FailureKind::NotFound => Err(RemoteError { message: format!("{}. {SIGN_IN}", e.message), ..e }),
                 Err(_) => Err(e),
             },
             other => other,
@@ -439,22 +441,28 @@ struct Ask {
 }
 
 impl Ask {
-    fn call<T>(&mut self, engine: &Engine, cancel: &AtomicBool, call: impl Fn(Option<&Secret>) -> Result<T, RemoteError>) -> Result<T, EngineError> {
-        let message = |e: RemoteError| failed(e.message);
+    fn call<T>(
+        &mut self,
+        engine: &Engine,
+        repo: &RepoRef,
+        cancel: &AtomicBool,
+        call: impl Fn(Option<&Secret>) -> Result<T, RemoteError>,
+    ) -> Result<T, EngineError> {
+        let ask = |token: Option<&Secret>| call(token).map_err(|e| e.for_repo(repo, token));
         if std::mem::replace(&mut self.decided, true) {
-            return call(self.token.as_ref()).map_err(message);
+            return ask(self.token.as_ref()).map_err(EngineError::from);
         }
         if self.use_token {
             self.token = Some(engine.tokens.token().map_err(failed)?);
-            return call(self.token.as_ref()).map_err(message);
+            return ask(self.token.as_ref()).map_err(EngineError::from);
         }
-        match call(None) {
+        match ask(None) {
             Err(e) if matches!(e.kind, FailureKind::NotFound | FailureKind::RateLimited) && !cancel.load(Ordering::Relaxed) => match engine.tokens.token() {
-                Ok(token) => call(Some(self.token.insert(token))).map_err(message),
-                Err(_) if e.kind == FailureKind::NotFound => Err(failed(format!("{}. {SIGN_IN}", e.message))),
-                Err(_) => Err(message(e)),
+                Ok(token) => ask(Some(self.token.insert(token))).map_err(EngineError::from),
+                Err(_) if e.kind == FailureKind::NotFound => Err(RemoteError { message: format!("{}. {SIGN_IN}", e.message), ..e }.into()),
+                Err(_) => Err(e.into()),
             },
-            other => other.map_err(message),
+            other => other.map_err(EngineError::from),
         }
     }
 }

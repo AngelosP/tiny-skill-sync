@@ -17,12 +17,13 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, EndPaint, MapWindowPoints, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
+    BeginPaint, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, MapWindowPoints, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    SetScrollInfo, SetWindowTheme, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_RELAYEVENT, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX,
-    TTTOOLINFOW, WM_MOUSELEAVE,
+    EM_LIMITTEXT, SetScrollInfo, SetWindowTheme, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_RELAYEVENT, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP,
+    TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,16 +31,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_APPS, VK_END, VK_F10, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BM_CLICK, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DLGC_WANTMESSAGE, DefWindowProcW, DestroyMenu, DestroyWindow, GA_ROOT,
-    GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetParent, GetScrollInfo, GetWindowLongPtrW, GetWindowRect, HMENU,
-    HTCLIENT, HTTRANSPARENT, HWND_TOP, IDC_SIZEWE, IsChild, IsWindow, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SPI_GETWHEELSCROLLLINES, SW_INVALIDATE,
-    SW_SCROLLCHILDREN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, ScrollWindowEx, SendMessageW, SetCursor, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenuEx, UIS_INITIALIZE, UISF_HIDEACCEL, UISF_HIDEFOCUS,
-    WM_APP, WM_CAPTURECHANGED, WM_CHANGEUISTATE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ENABLE, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETCURSOR, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_SYSKEYDOWN, WM_UPDATEUISTATE, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_CONTROLPARENT, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, BM_CLICK, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DLGC_WANTMESSAGE, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL,
+    ES_PASSWORD, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetParent, GetScrollInfo, GetWindowLongPtrW,
+    GetWindowRect, HMENU, HTCLIENT, HTTRANSPARENT, HWND_TOP, IDC_SIZEWE, IsChild, IsWindow, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SB_BOTTOM,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS,
+    SPI_GETWHEELSCROLLLINES, SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, ScrollWindowEx,
+    SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenuEx,
+    UIS_INITIALIZE, UISF_HIDEACCEL, UISF_HIDEFOCUS, WM_APP, WM_CAPTURECHANGED, WM_CHANGEUISTATE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ENABLE,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_SYSKEYDOWN,
+    WM_UPDATEUISTATE, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_CONTROLPARENT, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::page::{self, Hit, SplitKey};
@@ -212,6 +214,17 @@ pub enum Look {
     Radio {
         on: bool,
     },
+    /// A radio with a title and a wrapped caption in its window text (see [`two_lines`]).
+    RadioDetail {
+        on: bool,
+    },
+    /// A read-only box for a one-time sign-in code, not a credential edit.
+    Code,
+    /// A native edit. Its id stays with this field. Text is used only to initialize a plain edit;
+    /// it is never read back into a surface and a secret edit always starts blank.
+    Edit {
+        secret: bool,
+    },
     /// A button that offers a list. Its window text is the entry, optionally preceded by its purpose and a newline.
     Combo {
         items: Vec<String>,
@@ -228,7 +241,7 @@ pub enum Look {
 
 impl Look {
     fn interactive(&self) -> bool {
-        !matches!(self, Look::Text { .. } | Look::Pill { .. })
+        !matches!(self, Look::Text { .. } | Look::Pill { .. } | Look::Code)
     }
 }
 
@@ -239,6 +252,12 @@ pub struct Item {
     pub text: String,
     pub look: Look,
     pub enabled: bool,
+}
+
+impl Item {
+    pub(super) fn focusable(&self) -> bool {
+        self.enabled && self.look.interactive()
+    }
 }
 
 /// What a panel draws itself, behind its controls.
@@ -439,7 +458,7 @@ fn activate(hwnd: HWND) {
         Ok(mut c) => {
             match &mut c.look {
                 Look::Toggle { on } => *on = !*on,
-                Look::Radio { on } => *on = true,
+                Look::Radio { on } | Look::RadioDetail { on } => *on = true,
                 _ => {}
             }
             c.look.clone()
@@ -447,7 +466,7 @@ fn activate(hwnd: HWND) {
         Err(_) => return,
     };
     match look {
-        Look::Splitter => {}
+        Look::Splitter | Look::Code | Look::Edit { .. } => {}
         Look::Row { disclosure: None, commands, .. } => {
             if !commands.is_empty() {
                 notify(hwnd, ROW_MENU);
@@ -758,6 +777,16 @@ pub(super) fn draw_splitter([x, y, w, h]: Rect, active: bool, focused: bool) {
     }
 }
 
+/// A described radio puts the ring on the title line, not in the middle of its caption.
+pub(super) fn radio_detail_parts([x, y, w, h]: Rect) -> (Rect, Rect, Rect) {
+    let w = w - 42;
+    ([x + 6, y + 6, 20, 20], [x + 36, y + 6, w, 20], [x + 36, y + 26, w, (h - 32).max(0)])
+}
+
+fn radio_text_inks(enabled: bool) -> (Role, Role) {
+    (if enabled { Role::Text } else { Role::Text3 }, Role::Text2)
+}
+
 fn draw_ctl(hwnd: HWND) {
     let Some(cell) = ctl_of(hwnd) else { return };
     let Ok(c) = cell.try_borrow() else { return };
@@ -808,12 +837,16 @@ fn draw_ctl(hwnd: HWND) {
             let font = if *kind == Kind::Link { Font::Caption } else { Font::Body };
             let tw = if text.is_empty() || *kind == Kind::Icon { 0 } else { paint::measure(&text, font, 0, dpi).0 };
             let gw = if glyph.is_some() { i32::from(size) + if tw > 0 { 8 } else { 0 } } else { 0 };
+            // Fit a long GitHub login inside the fixed-width button.
+            let tw = tw.min((w - gw - 2).max(0));
             let left = x + (w - tw - gw) / 2;
+            let trailing = *kind == Kind::Link && *glyph == Some(glyph::OPEN);
             if let Some(ch) = glyph {
-                paint::glyph([left, y, i32::from(size), h], *ch, size, ink);
+                let gx = if trailing { left + tw + gw - i32::from(size) } else { left };
+                paint::glyph([gx, y, i32::from(size), h], *ch, size, ink);
             }
             if tw > 0 {
-                paint::line([left + gw, y, tw + 2, h], &text, font, ink);
+                paint::line([left + if trailing { 0 } else { gw }, y, tw + 2, h], &text, font, ink);
             }
         }
         Look::Source { mark, selected, parts } => draw_source(c.at, mark, *selected, tint, parts),
@@ -901,20 +934,39 @@ fn draw_ctl(hwnd: HWND) {
             let state = if *on { "On" } else { "Off" };
             paint::text([x, y, w - 52, h], state, Font::Body, if enabled { Role::Text } else { Role::Text3 }, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         }
-        Look::Radio { on } => {
-            if tint != Role::None {
+        Look::Radio { on } | Look::RadioDetail { on } => {
+            let detailed = matches!(c.look, Look::RadioDetail { .. });
+            if tint != Role::None && (enabled || !detailed) {
                 paint::fill(c.at, 4, tint, Role::None);
             }
-            let ring = [x + 6, y + (h - 20) / 2, 20, 20];
+            let (ring, title, caption) = radio_detail_parts(c.at);
+            let ring = if detailed { ring } else { [x + 6, y + (h - 20) / 2, 20, 20] };
             let [rx, ry, ..] = ring;
-            if *on {
+            if *on && (enabled || !detailed) {
                 paint::fill(ring, 10, if enabled { Role::Accent } else { Role::Text3 }, Role::None);
                 paint::fill([rx + 6, ry + 6, 8, 8], 4, Role::OnAccent, Role::None);
+            } else if detailed && !enabled {
+                paint::fill(ring, 10, Role::None, Role::Text3);
             } else {
                 paint::fill(ring, 10, Role::Ctl, Role::Text2);
             }
-            paint::text([x + 36, y, w - 44, h], &text, Font::Body, if enabled { Role::Text } else { Role::Text3 }, DT_VCENTER | DT_SINGLELINE);
+            let (ink, caption_ink) = radio_text_inks(enabled);
+            if detailed {
+                let (head, sub) = lines(&text);
+                paint::line(title, head, Font::Strong, ink);
+                paint::text(caption, sub, Font::Caption, caption_ink, DT_WORDBREAK | DT_EDITCONTROL);
+            } else {
+                paint::text([x + 36, y, w - 44, h], &text, Font::Body, ink, DT_VCENTER | DT_SINGLELINE);
+            }
         }
+        Look::Code => {
+            paint::fill(c.at, 4, Role::Ctl, Role::CtlBorder);
+            if !theme::contrast() {
+                paint::fill([x + 3, y + h - 1, w - 6, 1], 0, Role::CtlBottom, Role::None);
+            }
+            paint::text([x + 11, y, w - 22, h], &text, Font::Mono, Role::Text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        Look::Edit { .. } => {} // Native edits paint their own text.
         Look::Combo { .. } => {
             paint::fill(c.at, 4, Role::Ctl, Role::CtlBorder);
             if !theme::contrast() {
@@ -928,7 +980,7 @@ fn draw_ctl(hwnd: HWND) {
         }
         Look::Splitter => draw_splitter(c.at, c.hover || c.drag_offset.is_some(), focus_shown(hwnd)),
     }
-    if !matches!(c.look, Look::Splitter) && focus_shown(hwnd) {
+    if enabled && c.look.interactive() && !matches!(c.look, Look::Splitter) && focus_shown(hwnd) {
         let radius = if matches!(c.look, Look::Toggle { .. } | Look::Row { .. }) { 4 } else { 5 };
         let ink = focus_ink(&c.look, enabled);
         // Separate keyboard focus from the band button's permanent contrast edge.
@@ -1123,13 +1175,21 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         BM_GETCHECK => {
             return ctl_of(hwnd)
-                .and_then(|c| c.try_borrow().ok().map(|c| matches!(c.look, Look::Toggle { on: true } | Look::Radio { on: true })))
+                .and_then(|c| {
+                    c.try_borrow().ok().map(|c| match c.look {
+                        Look::Toggle { on } | Look::Radio { on } => on,
+                        Look::RadioDetail { on } => on && unsafe { IsWindowEnabled(hwnd) != 0 },
+                        _ => false,
+                    })
+                })
                 .unwrap_or(false) as LRESULT;
         }
         BM_SETCHECK => {
             if let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) {
-                if let Look::Toggle { on } | Look::Radio { on } = &mut c.look {
-                    *on = wp != 0;
+                match &mut c.look {
+                    Look::Toggle { on } | Look::Radio { on } => *on = wp != 0,
+                    Look::RadioDetail { on } => *on = wp != 0 && unsafe { IsWindowEnabled(hwnd) != 0 },
+                    _ => {}
                 }
             }
             invalidate(hwnd);
@@ -1282,7 +1342,11 @@ pub fn set(panel: HWND, surface: Surface) {
                     place_child(hwnd, item.at, p.scroll, dpi, SWP_NOREDRAW);
                     changed = true;
                 }
-                if text_of(hwnd) != item.text {
+                if matches!(item.look, Look::Edit { .. }) {
+                    if moved_dpi {
+                        edit_font(hwnd, dpi);
+                    }
+                } else if text_of(hwnd) != item.text {
                     unsafe { SetWindowTextW(hwnd, wide(&item.text).as_ptr()) };
                     changed = true;
                 }
@@ -1341,11 +1405,57 @@ pub fn set(panel: HWND, surface: Surface) {
 
 fn first_tab_stop(panel: HWND) -> Option<HWND> {
     let p = panel_of(panel)?.try_borrow().ok()?;
-    p.children.iter().zip(&p.surface.items).find(|(h, i)| !h.is_null() && i.enabled && i.look.interactive()).map(|(h, _)| *h)
+    p.children.iter().zip(&p.surface.items).find(|(h, i)| !h.is_null() && i.focusable()).map(|(h, _)| *h)
+}
+
+/// Old questions and wizard surfaces use the same native edit.
+pub(super) fn make_edit(panel: HWND, id: i32, [x, y, w, h]: Rect, initial: &str, secret: bool, dpi: u32) -> HWND {
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | if secret { ES_PASSWORD as u32 } else { 0 };
+    let edit = unsafe {
+        CreateWindowExW(
+            WS_EX_NOPARENTNOTIFY,
+            wide("EDIT").as_ptr(),
+            wide(if secret { "" } else { initial }).as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            panel,
+            id as usize as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if !edit.is_null() {
+        unsafe { SendMessageW(edit, EM_LIMITTEXT, 4096, 0) };
+        edit_font(edit, dpi);
+    }
+    edit
+}
+
+pub(super) fn edit_font(edit: HWND, dpi: u32) {
+    const EM_SETMARGINS: u32 = 0xD3;
+    const EC_BOTH: usize = 3;
+    unsafe {
+        SendMessageW(edit, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1);
+        SendMessageW(edit, EM_SETMARGINS, EC_BOTH, 0);
+    }
 }
 
 /// Makes the control for `item`, in the tab order just after `after` (first, given `HWND_TOP`).
 fn make_ctl(panel: HWND, item: &Item, scroll: i32, dpi: u32, after: HWND) -> HWND {
+    if let Look::Edit { secret } = item.look {
+        let (x, y, w, h) = pixels(item.at, scroll, dpi);
+        let hwnd = make_edit(panel, item.id, [x, y, w, h], &item.text, secret, dpi);
+        if !hwnd.is_null() {
+            unsafe {
+                EnableWindow(hwnd, item.enabled.into());
+                SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+        }
+        return hwnd;
+    }
     let state = Box::into_raw(Box::new(RefCell::new(Ctl {
         look: item.look.clone(),
         at: item.at,
@@ -1829,6 +1939,12 @@ mod tests {
     const ROWS: i32 = 463;
     const FIRST: i32 = 1000;
 
+    #[test]
+    fn wizard_disabled_radio_captions_remain_readable() {
+        assert_eq!(radio_text_inks(false), (Role::Text3, Role::Text2));
+        assert_eq!(radio_text_inks(true), (Role::Text, Role::Text2));
+    }
+
     /// A page of skills as long as the longest repository measured (github/awesome-copilot).
     fn long_page() -> Surface {
         let row = |i: i32| Item {
@@ -2129,6 +2245,143 @@ mod tests {
         let panel = panel(top, 1, Role::Bg);
         unsafe { SetWindowPos(panel, null_mut(), 0, 0, 600, 500, SWP_NOZORDER | SWP_NOACTIVATE) };
         (top, panel)
+    }
+
+    #[test]
+    fn wizard_dim_radios_do_not_take_focus_or_clicks_in_either_theme() {
+        use crate::signin::{Opened, Way};
+        use page::{Question, WizardPage, WizardRadio, wizard_id as w};
+
+        let (top, panel) = test_panel();
+        let q = Question { heading: "Sign in to GitHub".into(), ..Question::default() };
+        for dark in [false, true] {
+            theme::with_test_theme(dark, || {
+                let radio = |title: &str, enabled| WizardRadio { title: title.into(), caption: "A caption under the title.".into(), enabled };
+                let p = WizardPage::Ways {
+                    opened: Opened::ByButton,
+                    rows: [
+                        radio("Sign in with the GitHub CLI", false),
+                        radio("Sign in through Git", false),
+                        radio("Use the token in MY_PAT", true),
+                        radio("Paste a token", true),
+                    ],
+                    selected: Some(Way::Paste),
+                    check_again_enabled: true,
+                    next_enabled: true,
+                    alternate_env_link: false,
+                    status: None,
+                };
+                set(panel, q.wizard(&p, &page::tests::fit));
+                let (off, available, selected) = (child(panel, w::WAY_GH), child(panel, w::WAY_ENV), child(panel, w::WAY_PASTE));
+                assert!(!off.is_null() && !available.is_null() && !selected.is_null());
+                assert_eq!(printed_colors(off, &[(16, 16)]), [theme::colorref(theme::color(Role::Bg))]);
+                assert_eq!(printed_colors(available, &[(16, 16)]), [theme::colorref(theme::color(Role::Ctl))]);
+                assert_eq!(
+                    printed_colors(selected, &[(16, 16), (16, 9)]),
+                    [theme::colorref(theme::color(Role::OnAccent)), theme::colorref(theme::color(Role::Accent))]
+                );
+
+                COMMANDS.with(|c| c.borrow_mut().clear());
+                unsafe {
+                    assert_eq!(IsWindowEnabled(off), 0);
+                    assert_eq!(IsWindowEnabled(available), 1);
+                    SetFocus(available);
+                    assert_eq!(GetFocus(), available);
+                    SetFocus(off);
+                    assert_eq!(GetFocus(), available, "a dim row cannot take keyboard focus");
+                    SendMessageW(off, BM_SETCHECK, 1, 0);
+                    SendMessageW(off, BM_CLICK, 0, 0);
+                    assert_eq!(SendMessageW(off, BM_GETCHECK, 0, 0), 0);
+                    assert_eq!(SendMessageW(available, BM_GETCHECK, 0, 0), 0, "available but not preselected");
+                    SendMessageW(available, BM_CLICK, 0, 0);
+                    assert_eq!(SendMessageW(available, BM_GETCHECK, 0, 0), 1);
+                }
+                COMMANDS.with(|c| assert_eq!(&*c.borrow(), &[(w::WAY_ENV, BN_CLICKED)]));
+            });
+        }
+        unsafe { DestroyWindow(top) };
+    }
+
+    fn printed_colors(child: HWND, points: &[(i32, i32)]) -> Vec<u32> {
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject};
+
+        let dpi = dpi_of(child);
+        let mut r = RECT::default();
+        unsafe {
+            assert_ne!(GetClientRect(child, &mut r), 0);
+            let dc = CreateCompatibleDC(null_mut());
+            let bitmap = CreateBitmap(r.right, r.bottom, 1, 32, null());
+            let old = SelectObject(dc, bitmap);
+            SendMessageW(child, WM_PRINTCLIENT, dc as _, 0);
+            let colors = points.iter().map(|&(x, y)| GetPixel(dc, scale(x, dpi), scale(y, dpi))).collect();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            colors
+        }
+    }
+
+    #[test]
+    fn wizard_code_is_read_only_and_native_edits_preserve_user_input_on_refresh() {
+        use page::{Question, WizardDetails, WizardField, WizardPage, WizardStatus, wizard_id as w};
+        use windows_sys::Win32::UI::Controls::EM_GETPASSWORDCHAR;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowTextLengthW};
+
+        let (top, panel) = test_panel();
+        for dark in [false, true] {
+            theme::with_test_theme(dark, || {
+                let mut q = Question { heading: "Use an environment variable".into(), ..Question::default() };
+                let draw = |q: &Question, d| set(panel, q.wizard(&WizardPage::Details(d), &page::tests::fit));
+                let name_page = |status| WizardDetails {
+                    field: Some(WizardField::Name { initial: "GITHUB_TOKEN".into() }),
+                    edit_enabled: true,
+                    status,
+                    ..WizardDetails::default()
+                };
+                draw(&q, name_page(None));
+                let name = child(panel, w::NAME);
+                assert_eq!(text_of(name), "GITHUB_TOKEN");
+                unsafe {
+                    assert_eq!(SendMessageW(name, EM_GETPASSWORDCHAR, 0, 0), 0);
+                    SetWindowTextW(name, wide("MY_PAT").as_ptr());
+                    SetFocus(name);
+                }
+                q.focused = true;
+                draw(&q, name_page(Some(WizardStatus::Plain("Nothing in MY_PAT on this PC.".into()))));
+                assert_eq!(child(panel, w::NAME), name);
+                assert_eq!(unsafe { GetFocus() }, name);
+                assert_eq!(text_of(name), "MY_PAT");
+
+                q.heading = "Paste a token".into();
+                let token_page = |status, edit_enabled| WizardDetails { field: Some(WizardField::Token), status, edit_enabled, ..WizardDetails::default() };
+                draw(&q, token_page(None, true));
+                let password = child(panel, w::TOKEN);
+                assert!(child(panel, w::NAME).is_null());
+                unsafe {
+                    assert_ne!(SendMessageW(password, EM_GETPASSWORDCHAR, 0, 0), 0);
+                    assert_eq!(GetWindowTextLengthW(password), 0);
+                    SetWindowTextW(password, wide("example input").as_ptr());
+                    SetFocus(password);
+                }
+                draw(&q, token_page(Some(WizardStatus::Waiting("Checking the token with GitHub…".into())), false));
+                assert_eq!(unsafe { IsWindowEnabled(password) }, 0);
+                assert_eq!(unsafe { GetFocus() }, child(panel, w::BACK));
+                draw(&q, token_page(Some(WizardStatus::Err("GitHub did not accept that token.".into())), true));
+                assert_eq!(child(panel, w::TOKEN), password);
+                assert_eq!(unsafe { IsWindowEnabled(password) }, 1);
+                assert_eq!(unsafe { GetWindowTextLengthW(password) }, 13, "refresh must not replace the field's contents");
+
+                q.heading = "Sign in with the GitHub CLI".into();
+                draw(&q, WizardDetails { code: Some("A1B2-C3D4".into()), ..WizardDetails::default() });
+                let code = child(panel, w::CODE);
+                assert!(child(panel, w::TOKEN).is_null());
+                assert_eq!(unsafe { GetWindowLongPtrW(code, GWL_STYLE) } & WS_TABSTOP as isize, 0);
+                assert_eq!(printed_colors(code, &[(6, 6)]), [theme::colorref(theme::color(Role::Ctl))]);
+                draw(&q, token_page(None, true));
+                assert_eq!(unsafe { GetWindowTextLengthW(child(panel, w::TOKEN)) }, 0, "a fresh password field is blank");
+            });
+        }
+        unsafe { DestroyWindow(top) };
     }
 
     #[test]

@@ -355,12 +355,12 @@ impl Engine {
         // full check. Polls with an ETag ask at the default HEAD, so an unchanged source costs one request.
         let bare = resolve && lane.branch.is_empty();
         let named = |token: Option<&Secret>| -> Result<String, RemoteError> {
-            let branch = self.remote.default_branch(&lane_ref, token, cancel)?;
+            let branch = self.remote.default_branch(&lane_ref, token, cancel).map_err(|e| e.for_repo(&lane_ref, token))?;
             let problems = RepoConfig { branch: branch.clone(), ..lane.clone() }.problems();
             if problems.is_empty() { Ok(branch) } else { Err(protocol(problems.join("; "))) }
         };
         let by_name = |branch: &str, token: Option<&Secret>| -> Result<(Option<String>, tree::Snapshot), RemoteError> {
-            match self.remote.tree(&RepoRef { path: "", branch, ..lane_ref }, None, token, cancel)? {
+            match self.remote.tree(&RepoRef { path: "", branch, ..lane_ref }, None, token, cancel).map_err(|e| e.for_repo(&lane_ref, token))? {
                 TreeReply::Snapshot { etag, snapshot } => Ok((etag, snapshot)),
                 TreeReply::NotModified => Err(protocol("GitHub answered 'not modified' to a request that had no ETag")),
             }
@@ -405,7 +405,7 @@ impl Engine {
         check_budget(&wanted, s.downloaded, max)?;
         let mut pin = pin;
         if pin.is_none() && (needs_pin || wanted.marketplace.is_some() || !wanted.plugins.is_empty()) {
-            pin = Some(self.remote.commit(&root_ref, token.as_deref(), cancel)?);
+            pin = Some(self.read_commit(&root_ref, token.as_deref(), cancel)?);
         }
         let commit = pin.clone().unwrap_or_default();
         let (manifests, marketplace) = read_manifests(self.remote.as_ref(), &root_ref, &commit, &wanted, token.as_deref(), (&mut s.downloaded, max), cancel)?;

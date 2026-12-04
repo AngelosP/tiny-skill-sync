@@ -20,16 +20,16 @@ Start with `scripts\dev.ps1`; it runs the others.
 
 | Command | What it does |
 | --- | --- |
-| `scripts\dev.ps1` or `scripts\dev.ps1 run` | Build (debug) and start the tray app on the sandbox. Options: `-Release`, `-Fresh` (delete the sandbox first), `-Quit`. |
+| `scripts\dev.ps1` or `scripts\dev.ps1 run` | Build (debug) and start the tray app on the sandbox, with the real GitHub CLI and Git blocked. Options: `-Release`, `-Fresh` (delete the sandbox first), `-Quit`. |
 | `scripts\dev.ps1 build` | Build both exes (release) and print their sizes. `-DebugBuild` for a debug build. |
 | `scripts\dev.ps1 test` | Formatting, clippy and every test. `-Quick` (tests only), `-Filter TEXT`, `-Root FOLDER` (see below). |
 | `scripts\dev.ps1 tss ARGS` | Run `tss` on the sandbox, for example `scripts\dev.ps1 tss check --dry-run`. |
-| `scripts\dev.ps1 dry-run -Repo OWNER/NAME` | Show what a check of that repository would install, in throwaway folders. `-UseToken` for private ones. |
+| `scripts\dev.ps1 dry-run [-Repo OWNER/NAME]` | Show what would change for the sandbox sources or one repository in throwaway folders. `-UseToken` uses an existing GitHub CLI sign-in. |
 | `scripts\dev.ps1 bench` | Measure the release app against its budgets (see [Measuring](#measuring)). |
-| `scripts\dev.ps1 e2e` | Run the real exes against real GitHub test repositories and check what they do (see [Live end-to-end runs](#live-end-to-end-runs)). `-Only NAME,NAME`, `-Keep`, `-SkipBuild`. |
+| `scripts\dev.ps1 e2e` | Run the real exes against GitHub test repositories or a local sign-in fixture (see [Live end-to-end runs](#live-end-to-end-runs)). `-Only NAME,NAME`, `-Keep`, `-SkipBuild`. |
 | `scripts\dev.ps1 soak` | Leave the release app running for 75 minutes against a repository that changes every 10 minutes, and sample its memory, handles, threads, CPU and file I/O. `-Minutes`, `-Every`, `-ChangeEveryMinutes`, `-Keep`. |
 | `scripts\dev.ps1 demo` | Make `docs\demo.gif` from the real app and disposable public fixture data. `-Python PATH`, `-SkipBuild`. See [Remaking the README demo](#remaking-the-readme-demo). |
-| `scripts\dev.ps1 clean` | Close the sandbox copy and any copy a live script left running, and delete the sandbox, test and live-script leftovers in `%TEMP%` and `bench\out`, and the test copies' Start with Windows keys (`HKCU\Software\tiny-skill-sync-test`). Keeps `target\`. |
+| `scripts\dev.ps1 clean` | Close sandbox and leftover live copies. Remove sandbox and test leftovers, test startup keys (`HKCU\Software\tiny-skill-sync-test`) and test credentials (`tiny-skill-sync-test:*`). Keeps `target\`. Never run it while another worktree or live run is active. |
 | `scripts\dev.ps1 logo` | Write the files in `assets\` again from `src\logo.rs`: `logo.svg`, `logo-16.png` to `logo-256.png`, `favicon.ico` and `tiny-skill-sync.ico` (the exes' icon). Run it after changing the logo, look at the files, and commit them with the change; a test fails while they differ from what the code draws. |
 
 The **sandbox** is `.tss-test\` in the repository (ignored by git): its own settings (`.tss-test\home`), skills
@@ -37,8 +37,10 @@ folder (`.tss-test\skills`), agents folder (`.tss-test\agents`) and instructions
 set through `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGENTS_DIR` and `TSS_INSTRUCTIONS_DIR`. The live scripts set all four
 too. A sandbox copy of the tray runs beside a
 real one, with its own icon. Its Start with Windows entry is kept under `HKCU\Software\tiny-skill-sync-test`, which
-Windows never reads, so turning it on there starts nothing at sign-in. The saved GitHub token is the one thing it
-shares with the real app, so `scripts\dev.ps1 tss token set` and `token clear` are refused.
+Windows never reads, so turning it on there starts nothing at sign-in. The sandbox also uses its own Windows
+Credential Manager target. By default, `TSS_GH_EXE` and `TSS_GIT_EXE` point at a missing executable, blocking the
+real GitHub CLI and Git. An authenticated dry run uses the read-only stand-in described below instead.
+`scripts\dev.ps1 tss token set` and `token clear` are still refused.
 
 Two small public and private fixture repositories are used for live tries:
 `AngelosP/tiny-skill-sync-fixtures-public` and `AngelosP/tiny-skill-sync-fixtures-private` (the private one needs a
@@ -51,8 +53,7 @@ scripts\dev.ps1 test
 ```
 
 This runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --no-fail-fast`. All three
-must pass. There are 1,041 tests (674 in the library, including one ignored live check, and 367 integration tests);
-the whole gate takes about 40 seconds when the code is already built.
+must pass. The latest full run reported 1,210 passed, 0 failed, 1 ignored.
 
 If the change can affect speed, memory or disk use (startup, verification, the poll, the tray, the window),
 also run `scripts\dev.ps1 bench` and check that every row is still within budget.
@@ -83,8 +84,15 @@ an SMB share once found a bug the local NTFS runs could not. Without `-Root`, th
 (`C:\Users\RUNNER~1\...`), and the app refuses such an alias for an Agents or Instructions folder. To try that case here,
 pass `-Root` a short name, for example the one `cmd /c for %I in ("FOLDER") do @echo %~sI` prints.
 
-**Live GitHub.** The regular tests never talk to GitHub. To try the real client, use `scripts\dev.ps1 dry-run -Repo ...`
-or the sandbox (`scripts\dev.ps1 tss add ...` then `tss check`), and for everything the tests cannot see, the live runs below.
+**Live GitHub.** The regular tests never talk to GitHub. To try the real client, use `scripts\dev.ps1 dry-run`
+for the sandbox sources, or add `-Repo OWNER/NAME` to preview one repository in throwaway folders. Without
+`-UseToken`, the usual sandbox rules apply. With `-UseToken`, you must already be signed in to the GitHub CLI.
+The app reads that sign-in through a [read-only stand-in](#sign-in-isolation), without reading or saving a token
+of its own or starting Git. With `-Repo`, it sends the token for that repository. Without `-Repo`, the sandbox's
+sources send it when needed or when set to send a token. Missing tools or no sign-in stop the run with an error.
+
+To install into the sandbox instead, use `scripts\dev.ps1 tss add ...` then `scripts\dev.ps1 tss check`. For window
+and tray checks, see [Live end-to-end runs](#live-end-to-end-runs).
 
 Owner-run live check: in one PowerShell session set `$env:TSS_LIVE_RELEASE_BEARER = (gh auth token)`, run `cargo test --lib live_metadata_bearer_reaches_github -- --ignored`, then `Remove-Item Env:TSS_LIVE_RELEASE_BEARER`. Never echo the variable.
 
@@ -122,8 +130,8 @@ lane poll data need format 3, and a lower-format file that contains them is refu
 
 The app finds `copilot.exe` using `TSS_COPILOT_CLI` (an absolute path to the exe), then
 `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe`, then absolute entries on `PATH`, excluding the current folder.
-An invalid explicit override is an error. Copilot CLI and `gh` start in the folder of their own exe with
-`NoDefaultCurrentDirectoryInExePath=1`; Copilot also uses below-normal priority and `NO_COLOR=1`. Under isolation,
+An invalid explicit override is an error. Copilot CLI and `gh auth token` start in the folder of their own exe
+with `NoDefaultCurrentDirectoryInExePath=1`; Copilot also uses below-normal priority and `NO_COLOR=1`. Under isolation,
 Copilot's two folders must be absolute drive paths without a UNC or device prefix or any component containing `~`.
 They must not overlap each other or the real homes. The app sets `COPILOT_AUTO_UPDATE=false` for an isolated child
 and leaves the user's setting alone otherwise. Unknown fields in a marketplace origin from Copilot's `settings.json`
@@ -131,27 +139,51 @@ block it as unproven. Error text masks tokens, URL credentials, Authorization an
 `password=` values, and likely hex or base64 runs of 40 or more characters. Ordinary URLs and paths stay readable
 when they do not look like encoded secrets.
 
+### GitHub sign-in tests
+
+For a quick check, run both commands. The `signin` filter alone misses the sign-in window's library tests.
+
+```powershell
+scripts\dev.ps1 test -Quick -Filter signin
+scripts\dev.ps1 test -Quick -Filter wizard
+```
+
+Check the test count for each filtered run or child re-run, not just its exit status: zero matches can still pass.
+
+`tests\signin_rules.rs` exercises the wizard's events and effects; `tests\app.rs` covers prompts and rechecks.
+`tests\engine_failures.rs`, `tests\engine_plugins.rs` and `tests\http.rs` cover the GitHub responses, token probe
+and the safety of failed checks. `tests\signin_settings.rs` checks runtime credential isolation. Unit tests sit
+next to the code in `src\signin.rs`, `src\app.rs`, `src\config.rs`, `src\github.rs`, `src\win\cred.rs`, `src\win\proc.rs`,
+`src\win\signin.rs` and `src\win\signin_run.rs`. UI tests are in `src\win\ui\github_auth_wizard.rs`, `page.rs` and `control.rs`.
+
+Run `scripts\test-signin-fixtures.ps1` to check the fake `gh.exe`, fake `git.exe`, local proxy, child environment
+and leak checks without starting the app or using Credential Manager. Use absolute paths in `TSS_GH_EXE` and
+`TSS_GIT_EXE`; the resolver honours them only with a nonempty `TSS_HOME`. Unit tests can pass fake tool paths
+into discovery directly. A bad explicit path does not fall back to a real tool.
+
+A disposable `TSS_HOME` (or `TSS_TEST_ROOT` for tests without `TSS_HOME`) selects the Credential Manager target
+`tiny-skill-sync-test:github-token-<tag>`, with a tag for that folder. Unit tests use a test target even without
+those variables. `TSS_NO_SAVED_TOKEN` blocks reads of any saved token and blocks writes and deletes of the real
+entry. Direct writes and deletes of test entries are still allowed. Never allow a sign-in test to use a real tool
+or credential.
+
 ### Live end-to-end runs
 
-The tests use a fake GitHub and no windows. `scripts\dev.ps1 e2e` is the other half: it starts the real release exes on
-throwaway folders against real GitHub, drives the tray and the window the way a person would, and checks what
-ends up on disk, what the app says and what it leaves alone.
+`scripts\dev.ps1 e2e` starts the real release exes on throwaway folders, drives the tray and the window the
+way a person would, and checks what ends up on disk, what the app says and what it leaves alone.
 
-- **It needs** the network, a signed-in GitHub CLI (`gh auth login`) that may push to the two fixture repositories, and a
-  release build (it makes one unless you pass `-SkipBuild`).
-- Live copies receive `TSS_NO_SAVED_TOKEN=1`, which prevents any read of the owner's saved app credential, including
-  from Settings. They use the GitHub CLI sign-in when authentication is needed. The bench can be run with the same
-  variable; it does not change production credential behaviour unless explicitly set.
-- **It changes** only folders in `%TEMP%`, keys under `HKCU\Software\tiny-skill-sync-test` (which Windows never reads),
-  and branches of the fixture repositories named `e2e-<time>-<scenario>` or `soak-<time>`, which it deletes afterwards.
-  It refuses to touch any other branch, so `main` is never pushed to. It never touches the real skills folder, the real
-  settings, the saved token or Windows' own startup keys (the `signin` scenario reads them before and after, to prove
-  it). The `places` scenario, which runs the app
-  without the `TSS_` folders, points `USERPROFILE` and `LOCALAPPDATA` into `%TEMP%` and checks with `cmd.exe` and
-  `tss status` that the app sees only those before it lets the app write anything. A small proxy inside the script makes
-    GitHub fail in the ways the `failures` scenario needs (`scripts\e2e-proxy.ps1`). Its `empty-tree` mode answers every
-    listing with an empty tree; `empty-tree:FOLDER` keeps that folder and the folders above it, with nothing in them, so a
-    folder source still finds its folder but lists no skills.
+- **It needs** a release build (it makes one unless you pass `-SkipBuild`). Most scenarios also need the network
+  and a signed-in GitHub CLI with access to the two fixture repositories. The harness skips the shared `gh api user`
+  preflight if only `portable`, `plugins` or `token-wizard` are selected. The harness can still use the real CLI
+  for fixture work, such as pushing fixture branches. The app never starts the real CLI directly in these runs.
+- **It changes** only throwaway folders, keys under `HKCU\Software\tiny-skill-sync-test` (which Windows never reads),
+  disposable sign-in credentials and branches of the fixture repositories named `e2e-<time>-<scenario>` or
+  `soak-<time>`, which it deletes afterwards.
+  It refuses to touch any other branch, so `main` is never pushed to. It never uses the real skills folder, settings
+  or saved app token, and never writes Windows' own startup keys. The `signin` scenario reads the startup keys before
+  and after to prove they haven't changed. A local proxy (`scripts\e2e-proxy.ps1`) injects errors for the `failures`
+  scenario. Its `empty-tree` mode answers every listing with an empty tree; `empty-tree:FOLDER` keeps that folder
+  and its parents so the source still finds the folder but lists no skills.
 - **You will see** one tray icon per running copy of the app (Windows 11 keeps new ones in the overflow flyout), and the
   `ui` scenario opens, moves and photographs windows and the tray menu, keeping its throwaway window in front.
   It also moves the mouse pointer onto the window for a moment, then puts it back; puts text on the clipboard, then
@@ -160,10 +192,34 @@ ends up on disk, what the app says and what it leaves alone.
 - **The result** is in `bench\out\e2e-<time>.txt`: every check, PASS or FAIL, with what was seen, plus a table at the
   end. The `ui` screenshots are in `bench\out\shots-<time>\`. The exit code is 1 if a check failed.
 
+#### Sign-in isolation
+
+- **Offline sign-in checks:** Only `token-wizard` uses a disposable Windows Credential Manager entry. It checks
+  that its settings and skills folders are disposable before lifting the guard; every other scenario runs with
+  `TSS_NO_SAVED_TOKEN=1`. `token-wizard` and the third, canned part of `private` use fake `gh` and Git, a throwaway
+  `GH_CONFIG_DIR` and a local server that forwards nothing to GitHub. They clear inherited GitHub token variables
+  and do not pass `--use-token`. They never start the real `gh`, Git or Git Credential Manager.
+- **`places`:** Runs the app without `TSS_HOME` or the other folder overrides so the test tool overrides are off.
+  It points `USERPROFILE` and `LOCALAPPDATA` into `%TEMP%`, checks the launch settings, and confirms the paths with
+  `tss status`. Its `PATH` is just the test copy's `bin` folder. It refuses to start the app if `gh.exe` or `git.exe`
+  is in that folder or the Windows folders, and points Copilot CLI at a missing file. The app makes anonymous
+  requests, subject to GitHub's 60 requests per hour limit. The bench also uses anonymous requests.
+- **Other scenarios and `soak`:** The usual settings stay in place, including `--use-token` where already used.
+  `New-LiveTokenToolEnv` builds `gh-readonly.exe` and supplies it to the app through
+  `TSS_GH_EXE`. It forwards only `auth token --hostname github.com` to the developer's real `gh` and refuses all
+  other commands. Git is disabled. PowerShell does not fetch or store the token; the real CLI writes directly to
+  the app's private pipe. The signed-out checks in `private` set `TSS_GH_EXE` to a missing file instead.
+
+The `Tss` helper withholds output that contains credential-shaped text instead of logging it. The real GitHub part
+of `private` scans for token shapes without fetching the developer's token; the canned part also checks for the exact
+fixture token.
+
+#### Scenarios
+
 | Scenario | What it checks |
 | --- | --- |
 | `install` | First start: what is installed, how the idle app behaves, how fast it quits. |
-| `places` | With `TSS_HOME` and `TSS_SKILLS_DIR` unset and the profile folders pointed at `%TEMP%`: skills go to `%USERPROFILE%\.copilot\skills` beside a skill written by hand, the settings to `%LOCALAPPDATA%\tiny-skill-sync`, nothing anywhere else except an optional `GitHub CLI` folder when the app asks `gh` for a token. Then `skills_dir` set in `config.json`: the new folder gets its own copies and the old one is left as it is; taken out again while the tray runs, the first folder is managed as before, with an edit made there meanwhile kept and shown. |
+| `places` | In a throwaway profile, the app installs public skills anonymously beside a skill written by hand, and saves settings in the default location. With `skills_dir` set, the new folder gets its own copies and the old one stays as it is. Removing the setting while the tray runs goes back to the first folder and keeps and shows an edit made there meanwhile. |
 | `portable` | `tss portable` exports two companion files without changing `config.json`; two tray copies read those shared sources but keep separate local state and skills folders. Uses the public fixture's existing branch without pushing. |
 | `plugins` | Preview, install, update and remove real Copilot CLI plugins on a disposable public branch. Verifies the shared page's plugin rows and explicit approval choice, installed versions with Copilot, and that plain remove keeps plugins; saves preview and row screenshots. |
 | `mixed` | On a disposable branch of the public fixture, two isolated profiles share one portable source list with Skills, Agents and Instructions. Exercises CLI preview and checks, the editable tray preview with Keep in sync off, preview/cancel and add, exact paths, separate state/work, root-level agent installation and untouched subfolder copies. |
@@ -174,7 +230,7 @@ ends up on disk, what the app says and what it leaves alone.
 | `edit-stopped` | Edits made while the app was not running, including ones that keep a file's size and time; a file added meanwhile is not reported and stays. |
 | `holds` | A skill deleted locally; a skill deleted upstream after being edited; every skill deleted upstream, where only the files GitHub put there go and a file the user added stays. |
 | `unmanaged` | Current and whole historical copies, an edited old copy, a longer saved search, persistent pause (including a window screenshot) and overwrite with a backup. The user's extra file survives adoption, update and removal. Makes ten small history commits only on its own fixture branch. |
-| `private` | A private repository with the token and without it; the token never shows in anything the app writes or says. |
+| `private` | A real private repository with and without sign-in, then a local canned check with a fake credential. Both parts scan for credential leaks. |
 | `hostile` | A branch full of hostile shapes: nothing may be written outside the skills folder. |
 | `names` | Upstream names with control and direction characters are shown escaped, and can still be selected. |
 | `failures` | A bad network, bad answers, a bad token: the skills folder must not change. |
@@ -182,6 +238,7 @@ ends up on disk, what the app says and what it leaves alone.
 | `empty` | A folder location with no skills in it: "No skills found", and the message names the folder it read. |
 | `ui` | The window, its questions and the tray menu, driven and read from outside: layout, tab order, painting, failure text, the shared editable source preview with zero/off counts and Keep in sync off, skill details in row tooltips, inline folder and clipboard actions, **Preview**, and repair choices for an edited skill. **Show changes** compares a fixture update; neither comparison nor preview should list a file the user added. Also checks the splitter between the list and the details on the Sources and Show changes pages (dragged with the mouse, moved with the arrow keys, Home and End, and its width remembered), scroll positions, and remembering a new window size. UI row checks expand content sections first and tolerate gaps in row IDs; CLI preview output assertions stay distinct. Runs in the current Windows light or dark mode and accent colour, then restarts the app with `TSS_THEME=light` and Windows' gold accent and then `dark` and its iris accent (through `TSS_ACCENT`). It checks that the hills carry the accent against a white sky in light mode and a black sky in dark mode, and that the band stands apart from the content below it, on the main page and on **Show changes**, wide and at the narrowest width (shots `18-band-light`, `18b-band-light-changes`, `18c-band-light-changes-narrow`, `19-band-dark`, `19b-band-dark-changes`, `19c-band-dark-changes-narrow`). |
 | `signin` | Start with Windows: `tss startup` on, off, and switched off in Task Manager; the app started from its entry the way Windows starts it at sign-in: only the tray, nothing looked at or checked for 30 seconds, then the look and the check; started by hand during that wait, it looks at once; a second start; settings that cannot be read; copies in folders too deep for the entry (named by the short path, or not possible). |
+| `token-wizard` | GitHub sign-in in the real window with fake tools and a local-only GitHub fixture. |
 
 Run it when you change the engine's visible behaviour, the tray, the window or anything GitHub-facing, at least
 the scenarios that cover the change (`-Only`). `scripts\dev.ps1 soak` is the long run for leaks and idle cost. The screens
@@ -200,6 +257,15 @@ and set `COPILOT_AUTO_UPDATE=false`. The script sets these in each child and lea
 The inert fixture's `e2e-*-plugins` branch is deleted on success or failure. Inspect `plugins-preview.png`,
 `plugins-rows.png` and `plugins-uninstall-asks.png` under `bench\out\shots-<time>\`. On a small work area the
 `ui` scenario also saves `03a-add-footer.png` after scrolling the Add source question.
+
+Run `scripts\dev.ps1 e2e -Only token-wizard` for the GitHub sign-in window, not `-Only signin` (Start with Windows).
+It needs a Windows desktop and disposable app, sync and credential locations. The fixture launch sets separate
+throwaway `COPILOT_HOME` and `COPILOT_CACHE_HOME` folders and `COPILOT_AUTO_UPDATE=false`. It uses generated test
+values, the fake programs and a proxy that never forwards to GitHub. Each case cleans up only its own credential
+entry. The scenario exercises all four ways to sign in, what prompts, what is saved and what is retried.
+For live checks, find the window by its `TinySkillSyncSignIn` class and inspect the light and dark screenshots
+under `bench\out\shots-<time>\`. If a separate check against real GitHub shows **Rate limited**, the anonymous
+request limit may be exhausted; that limit does not apply to this offline fixture.
 
 ### Fixing a bug
 
@@ -305,7 +371,7 @@ The budgets, agreed before the app was written:
 | Unchanged poll | 50 ms CPU, 0 file reads or writes, 1 request |
 | After a poll | 20 MiB working set, 5 MiB private, 10 threads, 350 handles |
 | Quit | 2 s at most |
-| `tiny-skill-sync.exe` | 1.70 MiB |
+| `tiny-skill-sync.exe` | 1.90 MiB or less |
 
 The exe's budget was 1 MiB until the shared-folder settings, the new skill rows and the check that marks an edit
 GitHub also has as in sync took it to 1.01 MiB; the owner raised it to 1.1 MiB. Agents and Instructions sources took
@@ -315,7 +381,10 @@ it back to 1.35 MiB, and the budget became 1.40 MiB (the coordinator's call whil
 change it). The review fixes for plugins left it at 1.37 MiB. Sources that mix skills, agents, instructions and plugins
 (the inventory, discovery, a list per type and the location preview) took it to 1.63 MiB with no new dependency; a
 symbol map showed the growth spread over that new code rather than in one place to cut, and the budget became 1.70 MiB (again the
-coordinator's call; the owner may change it). The other rows are as first agreed.
+coordinator's call; the owner may change it). The tray exe measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in,
+819 bytes below its 1,782,579-byte cap. With GitHub sign-in it measured 1.81 MiB (1,901,568 bytes), an increase of
+119,808 bytes (117 KiB) with no new dependency. The cap rose from 1.70 MiB to 1.90 MiB (the coordinator's call;
+the owner may change it). The other rows are as first agreed.
 
 The recorded results and their test conditions are in [the user guide](docs/GUIDE.md#measured-cost).
 
@@ -337,10 +406,11 @@ The recorded results and their test conditions are in [the user guide](docs/GUID
 `Cargo.toml` and `.cargo\config.toml` set the release profile: `opt-level = "z"`, fat LTO, one codegen unit,
 `panic = "abort"`, stripped symbols and a static Visual C++ runtime. `build.rs` links the Universal C Runtime part from
 Windows (`ucrtbase.dll`, part of Windows 10 and 11), which saves about 75 KB per exe; no Visual C++ redistributable is
-needed, and `tests\cli.rs` checks that neither exe imports one. The tray budget is 1.70 MiB; the build with Agents and
-Instructions sources measured 1,287,680 bytes, with Plugins sources 1,434,112 bytes, and with mixed sources 1,711,104
-bytes. In the earlier size
-comparison, `opt-level = "s"` made the 0.89 MiB exe
+needed, and `tests\cli.rs` checks that neither exe imports one. The tray budget is **1.90 MiB or less**. The tray
+measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and 1.81 MiB (1,901,568 bytes) with it. `tss.exe` went
+from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes). Earlier tray builds measured 1,287,680 bytes with
+Agents and Instructions sources, 1,434,112 bytes with Plugins sources, and 1,711,104 bytes with mixed sources.
+In the earlier size comparison, `opt-level = "s"` made the 0.89 MiB exe
 1.01 MiB, `opt-level = 3` larger still. Building for size costs about 12% of SHA-1 speed (339 MB/s instead of 384).
 `build.rs` embeds
 `app.manifest` (common controls 6, per-monitor DPI, long paths, UTF-8), a version resource: the name and version

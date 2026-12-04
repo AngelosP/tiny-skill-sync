@@ -27,6 +27,7 @@ pub mod replacement;
 pub mod scheduler;
 pub mod secret;
 pub mod seen;
+pub mod signin;
 pub mod source;
 pub mod sources;
 pub mod state;

@@ -4,16 +4,20 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use common::*;
 use tiny_skill_sync::app::{
-    self, Answer, App, BUSY_RETRY, Done, DraftStage, FAILURE_BACKOFF, Job, MIN_POLL_GAP, RESUME_GRACE, SIGN_IN_GRACE, SettingsSource, Settled,
+    self, Answer, App, BUSY_RETRY, Done, DraftStage, FAILURE_BACKOFF, Job, MIN_POLL_GAP, RESUME_GRACE, SIGN_IN_GRACE, SettingsSource, Settled, SignInCandidate,
+    SignInTarget, SignInUi, SignInUiFacts,
 };
 use tiny_skill_sync::board::{Action, Health, Level, Row};
 use tiny_skill_sync::config::Config;
-use tiny_skill_sync::engine::{self, Engine, EngineError, Resolution, SyncReport};
+use tiny_skill_sync::engine::{self, Engine, EngineError, Failure, Outcome, RepoReport, Resolution, SyncReport};
+use tiny_skill_sync::github::{FailureKind, RemoteError};
 use tiny_skill_sync::interval::{Interval, Unit};
 use tiny_skill_sync::reconcile::Verdict;
+use tiny_skill_sync::signin::{ActionOrigin, AutoOpenBlock, Need, NeedKind};
 use tiny_skill_sync::source::SourceKind;
 
 const DAY: i64 = 24 * 60 * 60;
@@ -355,7 +359,7 @@ fn source_preview_dismissal_failure_and_late_answers_cannot_save() {
     assert!(app.confirm_source(first, false).is_err());
     assert!(app.confirm_source(second, false).is_err());
     answer(&mut app, broken(), None, T0);
-    assert!(matches!(app.draft().unwrap().stage, DraftStage::Failed(_)));
+    assert!(matches!(app.draft().unwrap().stage, DraftStage::Failed { .. }));
     assert!(app.confirm_source(second, false).is_err());
     assert!(app.queued().is_empty());
 
@@ -491,7 +495,7 @@ fn preview_snapshot_is_retained_exactly_through_refresh_and_failure() {
 
     answer(&mut app, broken(), None, T0);
     let draft = app.draft().unwrap();
-    assert!(matches!(draft.stage, DraftStage::Failed(_)));
+    assert!(matches!(draft.stage, DraftStage::Failed { .. }));
     let after_failure = draft.previous_preview.as_ref().unwrap();
     assert!(std::sync::Arc::ptr_eq(&reviewed, after_failure), "failure should retain the exact stale snapshot");
 }
@@ -563,7 +567,7 @@ fn plugin_app_approves_the_reviewed_plugins_only_after_saving() {
     let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&file).unwrap();
     app.confirm_source(ticket, true).unwrap();
     run_next(&mut app, &mut engine, T0);
-    assert!(matches!(app.draft().unwrap().stage, DraftStage::Failed(_)));
+    assert!(matches!(app.draft().unwrap().stage, DraftStage::Failed { .. }));
     assert!(manager.calls().is_empty(), "a refused save never records approval");
     assert!(w.state().plugin_sources().is_empty());
     drop(held);
@@ -671,7 +675,7 @@ fn plugin_app_add_reserves_fresh_ids_and_refuses_one_taken_before_saving() {
     let before = w.snapshot();
     app.confirm_source(ticket, true).unwrap();
     run_next(&mut app, &mut engine, T0);
-    assert!(matches!(&app.draft().unwrap().stage, DraftStage::Failed(why) if why.contains("again")), "{:?}", app.draft().unwrap().stage);
+    assert!(matches!(&app.draft().unwrap().stage, DraftStage::Failed { message: why, .. } if why.contains("again")), "{:?}", app.draft().unwrap().stage);
     assert!(manager.calls().is_empty());
     assert_eq!(w.snapshot(), before);
 
@@ -696,7 +700,11 @@ fn a_listing_that_changed_after_the_preview_saves_nothing() {
     let saved = std::fs::read(&file).unwrap();
     app.confirm_source(ticket, true).unwrap();
     run_next(&mut app, &mut engine, T0);
-    assert!(matches!(&app.draft().unwrap().stage, DraftStage::Failed(why) if why.contains("changed since the preview")), "{:?}", app.draft().unwrap().stage);
+    assert!(
+        matches!(&app.draft().unwrap().stage, DraftStage::Failed { message: why, .. } if why.contains("changed since the preview")),
+        "{:?}",
+        app.draft().unwrap().stage
+    );
     assert_eq!(std::fs::read(&file).unwrap(), saved, "the settings were not touched");
     assert!(app.cfg().sources().is_empty());
     assert!(manager.calls().is_empty());
@@ -749,7 +757,7 @@ fn source_preview_portable_save_must_finish_before_a_check_is_queued() {
         }
         run_next(&mut app, &mut s.engine, T0);
         if conflict {
-            assert!(app.is_idle() && matches!(&app.draft().unwrap().stage, DraftStage::Failed(why) if why.contains("settings changed")));
+            assert!(app.is_idle() && matches!(&app.draft().unwrap().stage, DraftStage::Failed { message: why, .. } if why.contains("settings changed")));
             assert_eq!(app.cfg(), &shared);
             assert!(tiny_skill_sync::portable::load_sources(&dir).unwrap().unwrap().repos().is_empty());
             write_portable(&dir, &shared);
@@ -1624,6 +1632,444 @@ fn what_is_different_is_answered_to_the_window_and_is_neither_news_nor_a_failure
     app.want(alpha());
     answer(&mut app, Ok(Answer::Diffed(engine::DiffReport { on_github: true, here: true, files: Vec::new() })), Some(T0), T0);
     assert_eq!((app.health(), app.arm(T0)), (Health::Error, Some(T0 + FAILURE_BACKOFF)), "nor proof that checks work again");
+}
+
+#[test]
+fn signin_need_survives_the_worker_without_changing_failure_text() {
+    let mut s = Setup::installed("app-signin-need");
+    let mut app = started(&mut s);
+    let need = Need { kind: NeedKind::AccessDenied, repo: Some(REPO.into()) };
+    let error = |need| RemoteError { need: Some(need), ..RemoteError::new(FailureKind::Auth, "GitHub refused access") };
+    s.remote.fail_tree(REPO, Some(error(need.clone())));
+
+    app.want(Job::Check(None));
+    run(&mut app, &mut s.engine, T0);
+    let saved = app.board.source_views(app.cfg(), T0).remove(0);
+    assert_eq!(saved.need.as_ref(), Some(&need));
+    assert_eq!(saved.detail.as_deref(), Some("GitHub refused access"));
+    assert!(!saved.private, "a failed read does not prove a repository is private");
+
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false });
+    let shown = last(run(&mut app, &mut s.engine, T0)).diff.unwrap();
+    assert_eq!(shown.need.as_ref(), Some(&need));
+    assert_eq!(shown.result, Err("GitHub refused access".into()));
+
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite });
+    let resolved = last(run(&mut app, &mut s.engine, T0));
+    assert_eq!(resolved.need.as_ref(), Some(&need));
+    assert_eq!(resolved.feedback.as_deref(), Some("GitHub refused access"));
+
+    let draft_need = Need { repo: Some("o/draft".into()), ..need };
+    s.remote.fail_tree("o/draft", Some(error(draft_need.clone())));
+    app.preview_location("o/draft", None).unwrap();
+    run(&mut app, &mut s.engine, T0);
+    let DraftStage::Failed { message, need } = &app.draft().unwrap().stage else { panic!("the draft should have failed") };
+    assert_eq!(need.as_ref(), Some(&draft_need));
+    assert_eq!(message, "Source not added: GitHub refused access");
+}
+
+const SIGNIN_FRONT: SignInUi = SignInUi { window_open: true, window_in_front: true, dialog_or_menu_open: false, startup_offer_open_or_pending: false };
+
+fn signin_app(cfg: Config) -> App {
+    let mut app = App::new(cfg, PathBuf::from("unused"));
+    answer(&mut app, Ok(Answer::SettingsLoaded), None, T0);
+    app
+}
+
+fn signin_need(kind: NeedKind, repo: &str) -> Need {
+    Need { kind, repo: Some(repo.into()) }
+}
+
+fn signin_error(repo: &str) -> EngineError {
+    EngineError::SignIn { message: "GitHub refused the token".into(), need: signin_need(NeedKind::TokenRefused, repo) }
+}
+
+fn signin_report(id: &str, outcome: Outcome) -> RepoReport {
+    RepoReport {
+        repo_id: id.into(),
+        label: "Not the source ID".into(),
+        outcome,
+        skills: vec![],
+        plugins: vec![],
+        rejected: vec![],
+        stats: Default::default(),
+        downloaded: 0,
+        finished_at: T0,
+        lists_nothing: false,
+    }
+}
+
+fn signin_failure(id: &str, need: Option<Need>) -> RepoReport {
+    let kind = if need.is_some() { FailureKind::Auth } else { FailureKind::Network };
+    signin_report(id, Outcome::Failed(Failure { kind, message: "Could not read the repository".into(), retry_at: None, need }))
+}
+
+fn signin_check_report(repos: Vec<RepoReport>) -> Answer {
+    Answer::Checked { verified: None, sync: SyncReport { repos, seen: vec![], notes: vec![], warnings: vec![] } }
+}
+
+fn signin_check(app: &mut App, id: &str, repo: &str, kind: NeedKind) -> Arc<SignInCandidate> {
+    assert!(app.want_from(Job::check_source(id.into()), ActionOrigin::SourceTryAgain));
+    answer(app, Ok(signin_check_report(vec![signin_failure(id, Some(signin_need(kind, repo)))])), None, T0);
+    app.take_sign_in_candidate().expect("the source's check failed with a sign-in need")
+}
+
+#[test]
+fn signin_app_checks_every_origin_against_every_need() {
+    use ActionOrigin::*;
+    use NeedKind::*;
+    let origins = [
+        (AddSource, true),
+        (PreviewSource, true),
+        (RepreviewDraft, true),
+        (Retry, true),
+        (AddAndKeepInSync, true),
+        (WindowSyncNow, true),
+        (SourceTryAgain, true),
+        (ShowChanges, true),
+        (RemotePreview, true),
+        (Resolve, true),
+        (ScheduledPoll, false),
+        (BackgroundPoll, false),
+        (Startup, false),
+        (TraySyncNow, false),
+        (PluginApproval, false),
+        (CommandLine, false),
+        (Other, false),
+    ];
+    let cases = [
+        (Some(NotFoundWithoutToken), true),
+        (Some(TokenRefused), true),
+        (Some(AccessDenied), true),
+        (Some(NotFoundWithToken), false),
+        (Some(RateLimited { authenticated: false }), false),
+        (Some(RateLimited { authenticated: true }), false),
+        (None, false),
+    ];
+    let mut app = signin_app(standard_config());
+    for (origin, foreground) in origins {
+        for (kind, permits_open) in cases {
+            let need = kind.map(|kind| signin_need(kind, REPO));
+            assert!(app.want_from(Job::check_source(fx()), origin));
+            answer(&mut app, Ok(signin_check_report(vec![signin_failure(&fx(), need.clone())])), None, T0);
+            assert_eq!(app.finished_origin(), origin);
+            let candidate = app.take_sign_in_candidate();
+            if let Some(need) = need {
+                let c = candidate.expect("typed sign-in failures have a candidate");
+                assert_eq!((&c.target, &c.need, c.origin), (&SignInTarget::Source(fx()), &need, origin));
+                let expected = match (foreground, permits_open) {
+                    (true, true) => None,
+                    (true, false) => Some(AutoOpenBlock::ButtonOnly),
+                    (false, _) => Some(AutoOpenBlock::NotForegroundAction),
+                };
+                assert_eq!(app.auto_open_sign_in(&c, SIGNIN_FRONT).err(), expected, "{origin:?} / {kind:?}");
+                assert!(app.take_sign_in_candidate().is_none());
+            } else {
+                assert!(candidate.is_none(), "without a typed need there is no candidate: {origin:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn signin_candidates_follow_the_board_order_not_report_order_or_stale_failures() {
+    let mut app = signin_app(config(vec![repo("z", "o/first", "skills"), repo("a", "o/second", "skills")]));
+    let (first, second) = (signin_need(NeedKind::TokenRefused, "o/first"), signin_need(NeedKind::AccessDenied, "o/second"));
+    let both = || signin_check_report(vec![signin_failure("a", Some(second.clone())), signin_failure("z", Some(first.clone()))]);
+    assert!(app.want_from(Job::Check(None), ActionOrigin::WindowSyncNow));
+    answer(&mut app, Ok(both()), None, T0);
+    let first_candidate = app.take_sign_in_candidate().unwrap();
+    assert_eq!((&first_candidate.target, &first_candidate.need), (&SignInTarget::Source("z".into()), &first));
+
+    let replacement = signin_check(&mut app, "a", "o/second", NeedKind::AccessDenied);
+    assert_eq!(replacement.target, SignInTarget::Source("a".into()));
+    assert_eq!(app.auto_open_sign_in(&first_candidate, SIGNIN_FRONT), Err(AutoOpenBlock::TargetChanged));
+    assert!(app.auto_open_sign_in(&replacement, SIGNIN_FRONT).is_ok());
+
+    assert!(app.want_from(Job::Check(None), ActionOrigin::WindowSyncNow));
+    answer(&mut app, Ok(both()), None, T0);
+    assert!(app.want(Job::check_source("z".into())));
+    answer(&mut app, Ok(signin_check_report(vec![signin_report("z", Outcome::Unchanged)])), None, T0);
+    assert!(app.take_sign_in_candidate().is_none(), "z succeeded; a's old failure is not part of this job");
+    assert_eq!(app.source_sign_in("a").unwrap().need, second, "the manual button can still use the board's old failure");
+}
+
+#[test]
+fn signin_auto_open_uses_every_shell_fact() {
+    let front = SignInUiFacts { window_open: true, visible: true, foreground_is_owner: true, ..SignInUiFacts::default() };
+    for (case, facts, expected) in [
+        ("in front", front, (true, true, false, false)),
+        ("no window", SignInUiFacts { window_open: false, ..front }, (false, false, false, false)),
+        ("hidden", SignInUiFacts { visible: false, ..front }, (true, false, false, false)),
+        ("minimized", SignInUiFacts { minimized: true, ..front }, (true, false, false, false)),
+        ("behind", SignInUiFacts { foreground_is_owner: false, ..front }, (true, false, false, false)),
+        ("dialog", SignInUiFacts { dialog_open: true, ..front }, (true, true, true, false)),
+        ("menu", SignInUiFacts { menu_open: true, ..front }, (true, true, true, false)),
+        ("startup offer", SignInUiFacts { startup_offer_open_or_pending: true, ..front }, (true, true, false, true)),
+    ] {
+        let ui = SignInUi::for_auto_open(false, || facts).unwrap();
+        assert_eq!((ui.window_open, ui.window_in_front, ui.dialog_or_menu_open, ui.startup_offer_open_or_pending), expected, "{case}");
+    }
+    assert!(SignInUi::for_auto_open(true, || panic!("should not sample the window while leaving")).is_none());
+}
+
+#[test]
+fn signin_auto_open_uses_live_gates_and_only_records_an_actual_open() {
+    let mut app = signin_app(config(vec![repo("a", "o/a", ""), repo("b", "o/b", "")]));
+    let candidate = signin_check(&mut app, "a", "o/a", NeedKind::TokenRefused);
+    let blocked = [
+        (SignInUi { window_open: false, ..SIGNIN_FRONT }, AutoOpenBlock::WindowClosed),
+        (SignInUi { window_in_front: false, ..SIGNIN_FRONT }, AutoOpenBlock::WindowBehind),
+        (SignInUi { dialog_or_menu_open: true, ..SIGNIN_FRONT }, AutoOpenBlock::DialogOrMenu),
+        (SignInUi { startup_offer_open_or_pending: true, dialog_or_menu_open: true, ..SIGNIN_FRONT }, AutoOpenBlock::StartupOffer),
+    ];
+    for (ui, why) in blocked {
+        assert_eq!(app.auto_open_sign_in(&candidate, ui), Err(why));
+    }
+    let key = app.auto_open_sign_in(&candidate, SIGNIN_FRONT).unwrap();
+    assert_eq!(app.auto_open_sign_in(&candidate, SIGNIN_FRONT), Ok(key.clone()), "merely evaluating never records an open");
+    assert_eq!(app::shown_sign_in_key(Some(key.clone()), false), None);
+    assert_eq!(app::shown_sign_in_key(None, true), None);
+    app.sign_in_auto_opened(app::shown_sign_in_key(Some(key.clone()), true).unwrap());
+    let again = signin_check(&mut app, "a", "o/a", NeedKind::TokenRefused);
+    assert_eq!(app.auto_open_sign_in(&again, SIGNIN_FRONT), Err(AutoOpenBlock::AlreadyOpened));
+
+    let different_need = signin_check(&mut app, "a", "o/a", NeedKind::AccessDenied);
+    assert!(app.auto_open_sign_in(&different_need, SIGNIN_FRONT).is_ok());
+    let different_source = signin_check(&mut app, "b", "o/b", NeedKind::TokenRefused);
+    assert!(app.auto_open_sign_in(&different_source, SIGNIN_FRONT).is_ok());
+
+    app.credentials_changed();
+    let after_change = signin_check(&mut app, "a", "o/a", NeedKind::TokenRefused);
+    let new_key = app.auto_open_sign_in(&after_change, SIGNIN_FRONT).unwrap();
+    assert_ne!(new_key.credential_generation, key.credential_generation);
+    app.sign_in_auto_opened(key);
+    assert_eq!(app.auto_open_sign_in(&after_change, SIGNIN_FRONT), Ok(new_key));
+    app.quit();
+    assert_eq!(app.auto_open_sign_in(&after_change, SIGNIN_FRONT), Err(AutoOpenBlock::Quitting));
+    assert!(app.recheck_after_sign_in(Some(&after_change)).is_none());
+}
+
+#[test]
+fn signin_app_after_the_wizard_counts_actual_changes_and_only_rechecks_on_finish() {
+    use app::{SignInCompletion, SignInRecheck::*};
+    // (Signed in, saved, removed, requested recheck), then (credentials changed, candidate retry, Settings retry).
+    for ((signed_in, token_saved, token_removed, recheck), (changed, failed_job, settings)) in [
+        ((false, false, false, false), (false, None, None)),
+        ((false, true, false, false), (true, None, None)),
+        ((false, false, true, false), (true, None, None)),
+        ((true, false, false, false), (true, None, Some(Settings))),
+        ((true, true, false, false), (true, None, Some(Settings))),
+        ((true, false, true, true), (true, Some(FailedJob), Some(Settings))),
+        ((true, true, false, true), (true, Some(FailedJob), Some(Settings))),
+        ((true, false, false, true), (true, Some(FailedJob), Some(Settings))),
+    ] {
+        let result = SignInCompletion { signed_in, token_saved, token_removed, recheck };
+        assert_eq!(app::after_sign_in(result, true), (changed, failed_job), "{result:?} from a failure");
+        assert_eq!(app::after_sign_in(result, false), (changed, settings), "{result:?} from Settings");
+    }
+}
+
+#[test]
+fn signin_app_remembering_the_variable_name_keeps_the_draft_and_its_recheck() {
+    let mut app = signin_app(standard_config());
+    app.preview_location("o/draft", None).unwrap();
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    let failure = app.take_sign_in_candidate().unwrap();
+    let input = app.draft().unwrap().input.clone();
+    let reload_name = |app: &mut App, name: &str| {
+        let mut cfg = app.cfg().clone();
+        cfg.token_env = Some(name.into());
+        app.set_cfg(cfg, app.skills_dir().clone());
+    };
+    reload_name(&mut app, "FIRST_NAME");
+    let Some(Job::PreviewSource(retry)) = app.recheck_after_sign_in(Some(&failure)) else { panic!("a name-only reload must not invalidate a failed draft") };
+    assert!(Arc::ptr_eq(&input, &retry));
+    reload_name(&mut app, "SECOND_NAME");
+    assert!(app.queued().iter().any(|job| matches!(job, Job::PreviewSource(i) if Arc::ptr_eq(i, &input))));
+    assert!(matches!(app.draft().unwrap().stage, DraftStage::Loading));
+}
+
+#[test]
+fn signin_draft_retry_keeps_the_key_and_finish_reuses_the_unedited_input() {
+    let mut app = signin_app(standard_config());
+    let ticket = app.preview_location("o/draft", None).unwrap();
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    let failed = app.take_sign_in_candidate().unwrap();
+    assert_eq!(failed.origin, ActionOrigin::PreviewSource);
+    assert!(matches!(failed.target, SignInTarget::Draft { ticket: id, .. } if id == ticket));
+    let key = app.auto_open_sign_in(&failed, SIGNIN_FRONT).unwrap();
+    app.sign_in_auto_opened(key);
+
+    app.retry_source(ticket).unwrap();
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    let retried = app.take_sign_in_candidate().unwrap();
+    assert_eq!((retried.origin, &retried.target), (ActionOrigin::Retry, &failed.target));
+    assert_eq!(app.auto_open_sign_in(&retried, SIGNIN_FRONT), Err(AutoOpenBlock::AlreadyOpened));
+    let from_button = app.draft_sign_in(ticket).unwrap();
+    assert_eq!(from_button.need, retried.need);
+    assert!(app.draft_sign_in(ticket + 1).is_none());
+    let input = app.draft().unwrap().input.clone();
+    app.credentials_changed();
+    let Some(Job::PreviewSource(queued)) = app.recheck_after_sign_in(Some(&from_button)) else { panic!("expected a draft preview") };
+    assert!(Arc::ptr_eq(&input, &queued));
+    assert!(matches!(app.draft().unwrap().stage, DraftStage::Loading));
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    let follow_up = app.take_sign_in_candidate().unwrap();
+    assert!(follow_up.own_recheck);
+    assert_eq!(app.auto_open_sign_in(&follow_up, SIGNIN_FRONT), Err(AutoOpenBlock::OwnRecheck));
+}
+
+#[test]
+fn signin_candidates_cannot_follow_a_draft_edit_or_survive_source_removal() {
+    let mut app = signin_app(standard_config());
+    let ticket = app.preview_location("o/draft", None).unwrap();
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    let failed = app.take_sign_in_candidate().unwrap();
+    app.edit_draft(ticket, |settings| settings.interval = Some(Interval::parse("6h").unwrap())).unwrap();
+    assert!(matches!(app.draft().unwrap().stage, DraftStage::Failed { .. }), "no rediscovery was needed for this edit");
+    assert_eq!(app.auto_open_sign_in(&failed, SIGNIN_FRONT), Err(AutoOpenBlock::TargetChanged));
+    assert!(app.recheck_after_sign_in(Some(&failed)).is_none());
+
+    app.edit_draft_location(ticket, "o/new-draft", None).unwrap();
+    answer(&mut app, Err(signin_error("o/new-draft")), None, T0);
+    let edited = app.take_sign_in_candidate().unwrap();
+    assert_eq!(edited.origin, ActionOrigin::RepreviewDraft);
+    assert_ne!(edited.target, failed.target);
+    assert!(app.auto_open_sign_in(&edited, SIGNIN_FRONT).is_ok());
+
+    let source = signin_check(&mut app, &fx(), REPO, NeedKind::TokenRefused);
+    let mut cfg = app.cfg().clone();
+    assert!(cfg.remove(&fx()));
+    app.set_cfg(cfg, app.skills_dir().clone());
+    assert_eq!(app.auto_open_sign_in(&source, SIGNIN_FRONT), Err(AutoOpenBlock::TargetChanged));
+    assert!(app.recheck_after_sign_in(Some(&source)).is_none());
+}
+
+#[test]
+fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
+    let mut app = signin_app(standard_config());
+    let diff = |preview| Job::Diff { repo: fx(), skill: "alpha".into(), preview };
+    assert!(app.want_from(diff(true), ActionOrigin::RemotePreview));
+    answer(&mut app, Err(signin_error(REPO)), None, T0);
+    let offline = app.take_sign_in_candidate().unwrap();
+    assert!(offline.installed_source_preview);
+    assert_eq!(app.auto_open_sign_in(&offline, SIGNIN_FRONT), Err(AutoOpenBlock::InstalledPreview));
+
+    assert!(app.want_from(diff(false), ActionOrigin::ShowChanges));
+    answer(&mut app, Err(signin_error(REPO)), None, T0);
+    let current = app.take_sign_in_candidate().unwrap();
+    assert_eq!(current.target, SignInTarget::Source(fx()));
+    assert!(!current.installed_source_preview);
+    assert!(app.auto_open_sign_in(&current, SIGNIN_FRONT).is_ok());
+    assert_eq!(app.recheck_after_sign_in(Some(&current)), Some(diff(false)));
+    answer(&mut app, Err(signin_error(REPO)), None, T0);
+    let follow_up = app.take_sign_in_candidate().unwrap();
+    assert_eq!(app.auto_open_sign_in(&follow_up, SIGNIN_FRONT), Err(AutoOpenBlock::OwnRecheck));
+
+    assert!(app.want_from(diff(false), ActionOrigin::ShowChanges));
+    let in_flight = app.next_order().unwrap();
+    app.dismiss_diff();
+    assert!(app.want_from(diff(false), ActionOrigin::ShowChanges));
+    let old = app.finish(
+        Done {
+            job: in_flight.job,
+            result: Err(signin_error(REPO)),
+            next_wake: None,
+            last_checks: vec![],
+            kept: vec![],
+            facts: vec![],
+            plugin_records: vec![],
+            lists_nothing: vec![],
+            private: vec![],
+            stamp: None,
+            settings: None,
+            config_saves: vec![],
+            settings_checked: false,
+            seen: None,
+            update: None,
+        },
+        T0,
+    );
+    assert!(!app.diff_is_current(&old.diff.unwrap()), "the same item was reopened, but this is the old reply");
+    let current = answer(&mut app, Err(signin_error(REPO)), None, T0);
+    assert!(app.diff_is_current(&current.diff.unwrap()));
+    let left = app.take_sign_in_candidate().unwrap();
+    app.dismiss_diff();
+    assert_eq!(app.auto_open_sign_in(&left, SIGNIN_FRONT), Err(AutoOpenBlock::TargetChanged));
+    assert!(app.recheck_after_sign_in(Some(&left)).is_none());
+}
+
+#[test]
+fn signin_resolve_and_plugin_approval_failures_never_replay_the_choice() {
+    let resolve = Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite };
+    let plugin = Job::ResolvePlugin { repo: fx(), choice: tiny_skill_sync::plugins::Choice::Approve { name: "alpha".into(), publisher: None } };
+    for (job, origin, result) in [
+        (resolve, ActionOrigin::Resolve, Err(signin_error(REPO))),
+        (plugin.clone(), ActionOrigin::PluginApproval, Err(signin_error(REPO))),
+        (plugin, ActionOrigin::PluginApproval, Ok(Answer::PluginResolved(signin_failure(&fx(), Some(signin_need(NeedKind::TokenRefused, REPO)))))),
+    ] {
+        let kind = if origin == ActionOrigin::Resolve { SourceKind::Skills } else { SourceKind::Plugins };
+        let mut app = signin_app(config(vec![tiny_skill_sync::config::RepoConfig { kind, ..repo(&fx(), REPO, "") }]));
+        assert!(app.want_from(job, origin));
+        answer(&mut app, result, None, T0);
+        let candidate = app.take_sign_in_candidate().unwrap();
+        assert_eq!((candidate.origin, &candidate.target), (origin, &SignInTarget::Source(fx())));
+        let block = (origin == ActionOrigin::PluginApproval).then_some(AutoOpenBlock::NotForegroundAction);
+        assert_eq!(app.auto_open_sign_in(&candidate, SIGNIN_FRONT).err(), block);
+        assert_eq!(app.recheck_after_sign_in(Some(&candidate)), Some(Job::Check(None)));
+        assert_eq!(app.queued(), &[Job::Check(None)]);
+    }
+}
+
+#[test]
+fn signin_settings_rechecks_only_saved_source_needs_and_rechecks_stay_quiet_when_merged() {
+    let mut app = signin_app(standard_config());
+    assert!(app.recheck_after_sign_in(None).is_none());
+    app.preview_location("o/draft", None).unwrap();
+    answer(&mut app, Err(signin_error("o/draft")), None, T0);
+    assert!(app.recheck_after_sign_in(None).is_none(), "Settings must not retry a draft");
+    app.dismiss_source();
+
+    let report = || signin_check_report(vec![signin_failure(&fx(), Some(signin_need(NeedKind::TokenRefused, REPO)))]);
+    assert!(app.want(Job::Check(None)));
+    answer(&mut app, Ok(report()), None, T0);
+    let legacy = app.take_sign_in_candidate().unwrap();
+    assert_eq!(legacy.origin, ActionOrigin::Other);
+    assert_eq!(app.auto_open_sign_in(&legacy, SIGNIN_FRONT), Err(AutoOpenBlock::NotForegroundAction));
+
+    let from_button = app.source_sign_in(&fx()).unwrap();
+    assert_eq!(app.recheck_after_sign_in(Some(&from_button)), Some(Job::check_source(fx())));
+    assert!(app.want_from(Job::Check(None), ActionOrigin::WindowSyncNow));
+    assert_eq!(app.recheck_after_sign_in(None), Some(Job::Check(None)));
+    assert_eq!(app.queued(), &[Job::Check(None)], "the existing queue coalesces both re-checks");
+    answer(&mut app, Ok(report()), None, T0);
+    let candidate = app.take_sign_in_candidate().unwrap();
+    assert_eq!(candidate.origin, ActionOrigin::WindowSyncNow, "a re-check does not erase the strongest origin");
+    assert!(candidate.own_recheck);
+    assert_eq!(app.auto_open_sign_in(&candidate, SIGNIN_FRONT), Err(AutoOpenBlock::OwnRecheck));
+    assert!(app.want(Job::Check(None)));
+    answer(&mut app, Ok(signin_check_report(vec![signin_report(&fx(), Outcome::Unchanged)])), None, T0);
+    assert!(app.recheck_after_sign_in(None).is_none());
+    assert!(app.is_idle());
+}
+
+#[test]
+fn signin_add_and_keep_in_sync_preserves_its_origin_but_plugin_save_does_not_prompt() {
+    for approve_plugins in [false, true] {
+        let (_world, _remote, _manager, mut engine, mut app, _file) = plugin_app("app-signin-save");
+        let ticket = app.preview_location(REPO, None).unwrap();
+        run_next(&mut app, &mut engine, T0);
+        app.confirm_source(ticket, approve_plugins).unwrap();
+        assert!(matches!(run_next(&mut app, &mut engine, T0).0, Job::SaveSource(..)));
+        let expected = if approve_plugins { ActionOrigin::PluginApproval } else { ActionOrigin::AddAndKeepInSync };
+        assert_eq!(app.finished_origin(), expected);
+        assert!(matches!(app.queued().front(), Some(Job::Check(Some(_)))));
+        answer(&mut app, Err(signin_error(REPO)), None, T0);
+        let after_save = app.take_sign_in_candidate().unwrap();
+        assert_eq!(after_save.origin, expected);
+        assert_eq!(app.auto_open_sign_in(&after_save, SIGNIN_FRONT).is_ok(), !approve_plugins);
+    }
 }
 
 #[test]

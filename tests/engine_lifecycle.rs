@@ -181,7 +181,7 @@ fn historical_rate_limit_wait_survives_restart_without_a_busy_loop() {
     let cfg = standard_config();
     let (mut engine, _) = w.engine_at(&remote, &FakeTokens::none());
     sync_all(&mut engine, &cfg);
-    remote.fail_historical_tree(REPO, Some(RemoteError { kind: FailureKind::RateLimited, message: "wait".into(), retry_at: Some(T0 + 3600) }));
+    remote.fail_historical_tree(REPO, Some(RemoteError { retry_at: Some(T0 + 3600), ..RemoteError::new(FailureKind::RateLimited, "wait") }));
     sync_all(&mut engine, &cfg);
     drop(engine);
     let (mut engine, _) = w.engine_at(&remote, &FakeTokens::none());

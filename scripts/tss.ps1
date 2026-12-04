@@ -5,7 +5,8 @@
 .DESCRIPTION
   Everything after the script name goes to tss unchanged. Builds first (a debug build unless -Release).
   Uses the same folders as scripts\run.ps1, so both see the same settings and skills.
-  'token set' and 'token clear' are refused: the saved GitHub token is shared with the real app.
+  Each disposable settings folder has its own saved GitHub token in Windows Credential Manager, separate from the
+  real app. 'token set' and 'token clear' are still refused.
   The exit code is tss's: 0 all fine, 1 something needs attention, 2 failed, 3 bad command line.
 
 .EXAMPLE

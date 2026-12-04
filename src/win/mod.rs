@@ -10,6 +10,8 @@ pub mod http;
 pub(crate) mod install;
 pub mod proc;
 pub(crate) mod release_hash;
+pub mod signin;
+pub mod signin_run;
 mod ui;
 
 /// Runs the tray app until it quits. The process exit code.

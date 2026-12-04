@@ -5,11 +5,13 @@
 //! is never read as "the skill was removed upstream".
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::RepoConfig;
 use crate::secret::Secret;
+use crate::signin::{Need, NeedKind, looks_like_token};
 use crate::tree::{self, EntryKind, Snapshot, SourceDiscovery, parse_snapshot};
 use crate::win::cred;
 use crate::win::http::{Client, HttpError, Request, Response, Url, percent_encode, percent_encode_path};
@@ -21,6 +23,7 @@ pub const DEFAULT_RAW_BASE: &str = "https://raw.githubusercontent.com";
 const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMMIT_BYTES: usize = 4 * 1024;
 const MAX_REPO_BYTES: usize = 64 * 1024;
+const MAX_VIEWER_BYTES: usize = 64 * 1024;
 const MAX_HEAD_PAGE_BYTES: usize = 512 * 1024;
 const MAX_HEAD_PAGES: u32 = 20;
 const MAX_HEADS: usize = 2000;
@@ -135,11 +138,50 @@ pub struct RemoteError {
     pub message: String,
     /// Do not try again before this time (seconds since 1970, UTC).
     pub retry_at: Option<i64>,
+    /// The HTTP status, when this error came from an unsuccessful response. A rate limit is also marked in `kind`.
+    pub status: Option<u16>,
+    /// Engine adds the final request's sign-in reason, independent of the failure kind and retry time.
+    pub need: Option<Need>,
 }
 
 impl RemoteError {
     pub fn new(kind: FailureKind, message: impl Into<String>) -> RemoteError {
-        RemoteError { kind, message: message.into(), retry_at: None }
+        RemoteError { kind, message: message.into(), retry_at: None, status: None, need: None }
+    }
+
+    pub(crate) fn for_repo(self, repo: &RepoRef, token: Option<&Secret>) -> Self {
+        self.for_request(token, || Some(repo.label()))
+    }
+
+    /// Interprets an HTTP failure using this attempt's token, not the repository's last known access.
+    pub(crate) fn for_request(mut self, token: Option<&Secret>, repo: impl FnOnce() -> Option<String>) -> Self {
+        let authenticated = token.is_some();
+        hide_token(&mut self.message, token);
+        let kind = match (self.kind, self.status) {
+            (FailureKind::RateLimited, _) => NeedKind::RateLimited { authenticated },
+            (FailureKind::Auth, Some(401)) => NeedKind::TokenRefused,
+            (FailureKind::Auth, Some(403)) => NeedKind::AccessDenied,
+            (FailureKind::NotFound, Some(404)) if authenticated => NeedKind::NotFoundWithToken,
+            (FailureKind::NotFound, Some(404)) => NeedKind::NotFoundWithoutToken,
+            _ => return self,
+        };
+        self.need = Some(Need { kind, repo: repo().filter(|label| redactable_token(label, token).is_none()) });
+        self
+    }
+}
+
+fn contains_token(text: &str, token: Option<&Secret>) -> bool {
+    token.is_some_and(|t| !t.expose().is_empty() && text.contains(t.expose()))
+}
+
+// Older saves can contain arbitrary values that also occur in ordinary GitHub messages.
+fn redactable_token<'a>(text: &str, token: Option<&'a Secret>) -> Option<&'a Secret> {
+    token.filter(|t| looks_like_token(t.expose()) && contains_token(text, Some(t)))
+}
+
+fn hide_token(text: &mut String, token: Option<&Secret>) {
+    if let Some(token) = redactable_token(text, token) {
+        *text = text.replace(token.expose(), "[hidden]");
     }
 }
 
@@ -152,6 +194,11 @@ impl std::fmt::Display for RemoteError {
 impl std::error::Error for RemoteError {}
 
 pub trait Remote: Send + Sync {
+    /// The GitHub login that owns this candidate credential. Engine implements the authenticated `/user` probe.
+    fn viewer(&self, _token: &Secret, _cancel: &AtomicBool) -> Result<String, RemoteError> {
+        Err(RemoteError::new(FailureKind::Local, "This GitHub client cannot identify the signed-in user."))
+    }
+
     /// All heads matching this first-segment prefix, without `refs/heads/`. Incomplete answers fail.
     fn matching_heads(&self, _repo: &RepoRef, _prefix: &str, _token: Option<&Secret>, _cancel: &AtomicBool) -> Result<Vec<String>, RemoteError> {
         Err(RemoteError::new(FailureKind::Local, "This GitHub client cannot list branch names."))
@@ -236,7 +283,7 @@ pub fn confirm_source_at(
     }
     let reference = RepoRef::of(recorded).map_err(|why| RemoteError::new(FailureKind::Local, why))?;
     let changed = || RemoteError::new(FailureKind::Changed, "the folder at the pinned commit does not confirm the source listing");
-    let snapshot = remote.historical_tree(&reference, pin, "", token, cancel)?.ok_or_else(changed)?;
+    let snapshot = remote.historical_tree(&reference, pin, "", token, cancel).map_err(|e| e.for_repo(&reference, token))?.ok_or_else(changed)?;
     if snapshot.sha != listing.tree_id() {
         return Err(changed());
     }
@@ -255,6 +302,22 @@ pub fn confirm_source_at(
 /// Where the token comes from. Resolved once per sync, never stored anywhere.
 pub trait TokenProvider: Send + Sync {
     fn token(&self) -> Result<Secret, String>;
+}
+
+/// A candidate that Engine can supply to an ordinary client, without reading or writing saved credentials.
+pub struct FixedToken(Secret);
+
+impl FixedToken {
+    /// Holds this candidate in memory for the lifetime of the provider.
+    pub fn new(token: Secret) -> Self {
+        Self(token)
+    }
+}
+
+impl TokenProvider for FixedToken {
+    fn token(&self) -> Result<Secret, String> {
+        Ok(Secret::new(self.0.expose()))
+    }
 }
 
 /// The Windows Credential Manager entry first, then `gh auth token`.
@@ -293,10 +356,20 @@ fn from_http(e: HttpError) -> RemoteError {
 
 /// Turns an unsuccessful response into an error. Pure, so every status can be tested without a network.
 pub fn failure(resp: &Response, what: &str, authenticated: bool, now: i64) -> RemoteError {
-    let api_message = serde_json::from_slice::<serde_json::Value>(&resp.error_body)
+    classify_failure(resp, what, authenticated, now, None)
+}
+
+fn response_failure(resp: &Response, what: &str, token: Option<&Secret>) -> RemoteError {
+    classify_failure(resp, what, token.is_some(), now_epoch(), token)
+}
+
+fn classify_failure(resp: &Response, what: &str, authenticated: bool, now: i64, token: Option<&Secret>) -> RemoteError {
+    let mut api_message = serde_json::from_slice::<serde_json::Value>(&resp.error_body)
         .ok()
         .and_then(|v| v.get("message").and_then(|m| m.as_str().map(str::to_string)))
         .unwrap_or_default();
+    // A reflected credential is neither rate-limit evidence nor part of the detail shown to the user.
+    hide_token(&mut api_message, token);
     let lower = api_message.to_ascii_lowercase();
     let exhausted = resp.header("x-ratelimit-remaining") == Some("0");
     let retry_after = resp.header("retry-after").and_then(|v| v.trim().parse::<i64>().ok());
@@ -314,10 +387,12 @@ pub fn failure(resp: &Response, what: &str, authenticated: bool, now: i64) -> Re
             kind: FailureKind::RateLimited,
             message: format!("GitHub's request limit has been reached; waiting before trying {what} again.{hint}"),
             retry_at: Some(until),
+            status: Some(resp.status),
+            need: None,
         };
     }
     let detail = if api_message.is_empty() { String::new() } else { format!(" (GitHub said: {})", api_message.chars().take(160).collect::<String>()) };
-    match resp.status {
+    let error = match resp.status {
         401 => RemoteError::new(FailureKind::Auth, format!("GitHub did not accept the token for {what}; it may have expired or been revoked{detail}")),
         403 => RemoteError::new(FailureKind::Auth, format!("GitHub refused access to {what}{detail}")),
         404 => {
@@ -332,13 +407,23 @@ pub fn failure(resp: &Response, what: &str, authenticated: bool, now: i64) -> Re
         ),
         500..=599 => RemoteError::new(FailureKind::Server, format!("GitHub is having problems right now (HTTP {}); will try again later", resp.status)),
         other => RemoteError::new(FailureKind::Protocol, format!("GitHub answered {what} with an unexpected status ({other}){detail}")),
-    }
+    };
+    RemoteError { status: Some(resp.status), ..error }
+}
+
+pub(crate) fn valid_login(login: &str, token: &Secret) -> bool {
+    let name = login.strip_suffix("[bot]").unwrap_or(login);
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && !looks_like_token(login)
+        && !contains_token(login, Some(token))
 }
 
 pub struct GitHubRemote {
     client: Client,
     api: String,
     raw: String,
+    allow_loopback_viewer: bool,
 }
 
 /// A base address is accepted only if it is https, or plain http to this computer (used by the tests' fake server).
@@ -357,14 +442,32 @@ impl GitHubRemote {
 
     pub fn with_bases(api: &str, raw: &str) -> Result<GitHubRemote, String> {
         let agent = format!("tiny-skill-sync/{}", env!("CARGO_PKG_VERSION"));
-        Ok(GitHubRemote { client: Client::new(&agent), api: clean_base(api)?, raw: clean_base(raw)? })
+        Ok(GitHubRemote { client: Client::new(&agent), api: clean_base(api)?, raw: clean_base(raw)?, allow_loopback_viewer: true })
     }
 
     /// Uses `TSS_API_BASE` and `TSS_RAW_BASE` when set (for tests); otherwise GitHub itself.
+    /// A sign-in probe only uses an alternate API address for a loopback test server with `TSS_HOME`.
     pub fn from_env() -> Result<GitHubRemote, String> {
         let api = std::env::var("TSS_API_BASE").unwrap_or_else(|_| DEFAULT_API_BASE.to_string());
         let raw = std::env::var("TSS_RAW_BASE").unwrap_or_else(|_| DEFAULT_RAW_BASE.to_string());
-        GitHubRemote::with_bases(&api, &raw)
+        Self::with_environment(&api, &raw, std::env::var_os("TSS_HOME").as_deref())
+    }
+
+    fn with_environment(api: &str, raw: &str, home: Option<&OsStr>) -> Result<Self, String> {
+        let mut remote = Self::with_bases(api, raw)?;
+        remote.allow_loopback_viewer = home.is_some_and(|home| !home.is_empty());
+        Ok(remote)
+    }
+
+    fn viewer_url(&self) -> Result<Url, RemoteError> {
+        let bad_origin = || RemoteError::new(FailureKind::Protocol, "Could not check the sign-in safely: the GitHub API address is not allowed.");
+        let url = Url::parse(&format!("{}/user", self.api)).map_err(|_| bad_origin())?;
+        let official = url.secure && url.host == "api.github.com" && url.port == 443 && url.path_and_query == "/user";
+        let local = self.allow_loopback_viewer && url.is_loopback() && !self.api.contains(['?', '#']);
+        if !official && !local {
+            return Err(bad_origin());
+        }
+        Ok(url)
     }
 
     fn api_url(&self, repo: &RepoRef, tail: &str) -> Result<Url, RemoteError> {
@@ -379,7 +482,7 @@ impl GitHubRemote {
         let request = Request { url, headers: api_headers("application/vnd.github+json"), bearer: token, max_body: MAX_TREE_BYTES };
         let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
         if resp.status != 200 {
-            return Err(failure(&resp, &repo.label(), token.is_some(), now_epoch()));
+            return Err(response_failure(&resp, &repo.label(), token));
         }
         let snapshot = parse_snapshot(&body).map_err(|why| RemoteError::new(FailureKind::Protocol, why))?;
         if !is_commit_sha(&snapshot.sha) || snapshot.entries.iter().any(|e| !is_commit_sha(&e.sha)) {
@@ -434,6 +537,25 @@ fn has_next_head_page(response: &Response) -> Result<bool, RemoteError> {
 }
 
 impl Remote for GitHubRemote {
+    fn viewer(&self, token: &Secret, cancel: &AtomicBool) -> Result<String, RemoteError> {
+        if !looks_like_token(token.expose()) {
+            return Err(RemoteError::new(FailureKind::Auth, "This does not look like a GitHub token. Nothing was sent to GitHub."));
+        }
+        let url = self.viewer_url()?;
+        let request = Request { url, headers: api_headers("application/vnd.github+json"), bearer: Some(token), max_body: MAX_VIEWER_BYTES };
+        let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
+        if resp.status != 200 {
+            return Err(response_failure(&resp, "this sign-in", Some(token)).for_request(Some(token), || None));
+        }
+        #[derive(serde::Deserialize)]
+        struct Viewer {
+            login: String,
+        }
+        let invalid = || RemoteError::new(FailureKind::Protocol, "GitHub did not return a valid sign-in name.");
+        let viewer: Viewer = crate::config::parse_json_object(&body).map_err(|_| invalid())?;
+        if valid_login(&viewer.login, token) { Ok(viewer.login) } else { Err(invalid()) }
+    }
+
     fn matching_heads(&self, repo: &RepoRef, prefix: &str, token: Option<&Secret>, cancel: &AtomicBool) -> Result<Vec<String>, RemoteError> {
         crate::location::check_segment(prefix).map_err(|why| RemoteError::new(FailureKind::Local, why))?;
         let prefix_url = percent_encode(prefix);
@@ -446,7 +568,7 @@ impl Remote for GitHubRemote {
             let request = Request { url, headers: api_headers("application/vnd.github+json"), bearer: token, max_body: MAX_HEAD_PAGE_BYTES };
             let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
             if resp.status != 200 {
-                return Err(failure(&resp, &repo.label(), token.is_some(), now_epoch()));
+                return Err(response_failure(&resp, &repo.label(), token));
             }
             let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|_| invalid())?;
             let more = has_next_head_page(&resp)?;
@@ -478,7 +600,7 @@ impl Remote for GitHubRemote {
         let request = Request { url: self.api_url(repo, "")?, headers: api_headers("application/vnd.github+json"), bearer: token, max_body: MAX_REPO_BYTES };
         let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
         if resp.status != 200 {
-            return Err(failure(&resp, &repo.label(), token.is_some(), now_epoch()));
+            return Err(response_failure(&resp, &repo.label(), token));
         }
         let invalid = || RemoteError::new(FailureKind::Protocol, "GitHub did not return a valid default branch name.");
         let repo: Repository = crate::config::parse_json_object(&body).map_err(|_| invalid())?;
@@ -494,7 +616,7 @@ impl Remote for GitHubRemote {
         let request = Request { url, headers: api_headers("application/vnd.github+json"), bearer: token, max_body: MAX_TREE_BYTES };
         let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
         if resp.status != 200 {
-            return Err(failure(&resp, &repo.label(), token.is_some(), now_epoch()));
+            return Err(response_failure(&resp, &repo.label(), token));
         }
         #[derive(serde::Deserialize)]
         struct Commit {
@@ -556,7 +678,7 @@ impl Remote for GitHubRemote {
                 }
                 Ok(TreeReply::Snapshot { etag: resp.header("etag").map(str::to_string), snapshot })
             }
-            _ => Err(failure(&resp, &repo.label(), token.is_some(), now_epoch())),
+            _ => Err(response_failure(&resp, &repo.label(), token)),
         }
     }
 
@@ -565,7 +687,7 @@ impl Remote for GitHubRemote {
         let request = Request { url, headers: api_headers("application/vnd.github.sha"), bearer: token, max_body: MAX_COMMIT_BYTES };
         let (resp, body) = self.client.get_bytes(&request, cancel).map_err(from_http)?;
         if resp.status != 200 {
-            return Err(failure(&resp, &repo.label(), token.is_some(), now_epoch()));
+            return Err(response_failure(&resp, &repo.label(), token));
         }
         let sha = String::from_utf8_lossy(&body).trim().to_ascii_lowercase();
         if is_commit_sha(&sha) { Ok(sha) } else { Err(RemoteError::new(FailureKind::Protocol, "GitHub did not return a commit id")) }
@@ -590,7 +712,7 @@ impl Remote for GitHubRemote {
         let max_body = usize::try_from(expected_size).unwrap_or(usize::MAX).saturating_add(FILE_SLACK_BYTES);
         let request = Request { url, headers: Vec::new(), bearer: token, max_body };
         let resp = self.client.get(&request, cancel, sink).map_err(from_http)?;
-        if resp.status == 200 { Ok(()) } else { Err(failure(&resp, &format!("{}/{path}", repo.label()), token.is_some(), now_epoch())) }
+        if resp.status == 200 { Ok(()) } else { Err(response_failure(&resp, &format!("{}/{path}", repo.label()), token)) }
     }
 }
 
@@ -618,6 +740,21 @@ mod tests {
     }
 
     #[test]
+    fn stored_values_without_token_shape_leave_github_errors_intact() {
+        let now = 1_000;
+        for (value, body) in [("limit", r#"{"message":"You have exceeded a secondary rate limit."}"#), ("abuse", r#"{"message":"GitHub detected abuse."}"#)] {
+            let response = resp(403, &[], body);
+            let e = classify_failure(&response, "o/n", true, now, Some(&Secret::new(value)));
+            assert_eq!((e.kind, e.retry_at), (FailureKind::RateLimited, Some(now + 60)));
+            assert_eq!(e.message, "GitHub's request limit has been reached; waiting before trying o/n again.");
+        }
+        let response = resp(401, &[], r#"{"message":"Bad credentials"}"#);
+        let e = classify_failure(&response, "o/n", true, now, Some(&Secret::new("t")));
+        assert_eq!(e.kind, FailureKind::Auth);
+        assert!(e.message.ends_with("(GitHub said: Bad credentials)"), "the API's error detail must stay intact");
+    }
+
+    #[test]
     fn other_failures_are_classified_and_none_of_them_is_a_removal() {
         let now = 1_000;
         let cases = [
@@ -636,7 +773,7 @@ mod tests {
         ];
         for (status, kind) in cases {
             let e = failure(&resp(status, &[], r#"{"message":"boom"}"#), "owner/repo", false, now);
-            assert_eq!(e.kind, kind, "status {status}");
+            assert_eq!((e.kind, e.status), (kind, Some(status)), "status {status}");
             assert!(e.retry_at.is_none());
             assert!(!e.message.is_empty());
         }
@@ -674,6 +811,37 @@ mod tests {
         assert!(clean_base("ftp://x").is_err());
         assert!(clean_base("not a url").is_err());
         assert!(GitHubRemote::with_bases("http://example.com", DEFAULT_RAW_BASE).is_err());
+    }
+
+    #[test]
+    fn signin_engine_viewer_routes_only_to_the_pinned_endpoint_or_a_local_test_server() {
+        let with_api = |api| GitHubRemote::with_bases(api, DEFAULT_RAW_BASE).unwrap();
+        let url = with_api(DEFAULT_API_BASE).viewer_url().unwrap();
+        assert_eq!(url.to_string(), "https://api.github.com/user");
+        for api in ["https://unrelated.example", "https://api.github.com:444", "https://api.github.com/another-endpoint", "http://localhost:9?not=a/path"] {
+            assert!(with_api(api).viewer_url().is_err());
+        }
+        let mut local = with_api("http://127.0.0.1:9/api");
+        assert_eq!(local.viewer_url().unwrap().path_and_query, "/api/user");
+        local.allow_loopback_viewer = false;
+        assert!(local.viewer_url().is_err());
+    }
+
+    #[test]
+    fn signin_engine_loopback_viewer_requires_a_nonempty_test_home() {
+        for (home, allow_loopback) in [(None, false), (Some(OsStr::new("")), false), (Some(OsStr::new(r"C:\tss-test")), true)] {
+            for (api, endpoint) in
+                [(DEFAULT_API_BASE, Some("https://api.github.com/user")), ("http://127.0.0.1:9/api", allow_loopback.then_some("http://127.0.0.1:9/api/user"))]
+            {
+                let remote = GitHubRemote::with_environment(api, DEFAULT_RAW_BASE, home).unwrap();
+                assert_eq!(remote.allow_loopback_viewer, allow_loopback, "{api}, home: {home:?}");
+                assert_eq!(
+                    remote.viewer_url().map(|url| url.to_string()).map_err(|error| error.kind),
+                    endpoint.map(str::to_owned).ok_or(FailureKind::Protocol),
+                    "{api}, home: {home:?}",
+                );
+            }
+        }
     }
 
     #[test]

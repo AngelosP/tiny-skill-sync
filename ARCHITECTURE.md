@@ -50,6 +50,7 @@ case by case. Code that talks to Windows is kept in `src\win\`.
 | `interval` | `30m`, `6h`, `1d`, `2w`, `1mo` and calendar-month arithmetic. | yes |
 | `board` | What the tray and the window say: one line per repository and per skill, and the buttons. | yes |
 | `app` | The tray app without its windows: which job runs next, when to wake up, and worker settings lifecycle. | state machine and worker I/O |
+| `signin` | The GitHub sign-in pages, events and effects, token validation and automatic-open rules. | yes |
 | `autostart` | Start with Windows: what the startup entry says, what it means, and which registry keys may be written. | yes |
 | `diff` | What is different between the GitHub copy of a skill and the copy on disk, line by line ("Show changes"), and a skill's files whole ("Preview"). | yes |
 | `text` | When two copies of a file are the same: line endings, the line break at the end and blank lines don't count. | yes |
@@ -64,14 +65,15 @@ case by case. Code that talks to Windows is kept in `src\win\`.
 | `win::fs` | File facts `std` does not give: file id, USN, volume, links; one-handle folder listing. | Windows |
 | `win::http`, `win::release_hash` | Separate WinHTTP clients for skill checks and app releases. | Windows |
 | `win::cred` | The token in Windows Credential Manager. | Windows |
-| `win::proc` | Starts other programs with `CreateProcessW` (not `std::process`, which costs the tray exe about 60 KB): `gh auth token` for the GitHub CLI's token, File Explorer, and the tray an app update installed. | Windows |
+| `win::signin`, `win::signin_run` | Detect sign-in choices and run GitHub CLI or Git sign-in on request. | Windows |
+| `win::proc` | Starts other programs with `CreateProcessW` (not `std::process`, which costs the tray exe about 60 KB): `gh auth token`, the tray after an app update, and Windows Explorer (`proc::explorer`) for folders and GitHub links that pass the UI allowlist. The launcher uses no COM. | Windows |
 | `win::clip` | Puts text on the clipboard (Copy path, Copy GitHub link). | Windows |
 | `win::autorun` | The startup entry in the registry: read, written and deleted only when the user asks. | Windows |
 | `win::ui` | The tray icon, the window, questions, and the controls they are drawn with (see [below](#the-tray-and-the-window)). | Windows |
 
 ## Threads and waking up
 
-The tray app has two threads.
+The tray app has two main threads.
 
 - The **UI thread** owns the hidden main window, the tray icon, the window you open and the message loop. It sleeps in
   `MsgWaitForMultipleObjectsEx` on window messages and three handles: a waitable timer set to the next check, a change
@@ -84,6 +86,14 @@ The tray app has two threads.
   Settings load at startup and are reloaded before a poll or explicit check, and when the window opens; no
   shared-folder or per-source watcher is added. Loose-file status is refreshed by the existing local look, startup,
   an explicit check, or a fresh listing on a scheduled check. An unchanged conditional poll does not read the files.
+
+The GitHub sign-in window runs on the UI thread. Short-lived workers detect tools, probe GitHub and save sign-in
+changes. Each interactive helper session has its own worker thread to launch the program and read its pipes.
+Starting a session, polling for events and stopping it all return without waiting on the program or worker.
+Dropping the session cancels it. While a GitHub CLI or Git helper is running, its worker checks the process and its
+pipes every 100 ms, for up to 15 minutes. The dialog's 150 ms timer starts with the session and stops when it ends.
+While the wizard is finding available ways to sign in, the separate read of Git's credential settings checks the
+command every 10 ms and gives up after 5 s. None of this polling runs while the tray is idle.
 
 ```mermaid
 sequenceDiagram
@@ -165,13 +175,49 @@ flowchart TD
   too. The tray checks such a repository once in each run, as soon as it sees it (see [Scheduling](#scheduling)). A
   304 says nothing new about the skills, so its report carries over what the record knew: a repository whose last
   listing had no skills still reports so.
-- **The token is sent only when it is needed** (`engine.rs`, `list`). A repository is listed without a token first, so
-  a public one never makes the app look for one. When GitHub answers "not found" (it may be private) or the limit for
-  anonymous requests is reached, it is listed once more with the token. A repository found to be private this way is
-  remembered in the record (`needs_token`), so later checks send the token at once, until it can be read without one
-  again. `use_token` in the settings sends it from the first request. Without a token, the failure is reported with
-  what to do; as with every failure, nothing is decided from it.
-- **`gh` is only a token source.** All requests are made by the app's own WinHTTP client.
+- **A public repository usually doesn't make the app look for a token.** The app lists without one first unless
+  the source requires a token (`use_token`) or the app remembers that it needed one and has one available. If
+  GitHub says "not found" or rate-limits the anonymous request, the app retries once with a token if it has one
+  and the check hasn't been cancelled. A successful retry after "not found" can mark the repository as needing a
+  token (`needs_token`); a rate-limit retry does not. If no token is available for the retry, the anonymous failure
+  stands. No failure counts as a removal.
+- **`gh` supplies a token; it does not check or download skills.** Those requests use the app's own WinHTTP client.
+
+### GitHub sign-in
+
+- **Why a read failed.** `github` keeps the HTTP status with the existing `FailureKind` and retry deadline. The
+  engine uses the failed attempt's authentication to attach a `Need`: 401 (refused), non-rate-limit 403 (denied),
+  or a 404 or rate limit, with or without a token. The board keeps the reason with the failure it shows; it does not
+  infer it from the message or the last known access. A missing pinned file still means `Changed`, and the app
+  updater's retry is separate. All seven [safety rules](AGENTS.md#the-safety-rules-the-code-keeps) still apply:
+  a sign-in failure stops the check, never proves absence and never reaches reconciliation as a deletion.
+- **When to open.** `signin.rs` has the pure events and effects: detect ways, start or stop a helper, probe, save or
+  remove a credential, and close or recheck. Its auto-open allowlist uses the job's original action, carried through
+  coalescing by `app.rs`: Add and remote previews (including Retry), Add and keep in sync, **Sync now** or **Try
+  again** in the window, **Show changes** and skill Resolve. Only an anonymous 404, a 401 or a non-rate-limit 403
+  can open it. The shell checks that the failure is still current, the window is in front, and there is no other
+  dialog, menu, startup offer or quit in progress. The app marks an actual open once per target, need and credential
+  generation. Rate limits and authenticated 404s are button-only; background work, offline Preview and plugin
+  approval cannot auto-open it. Finish queues a check, preview or comparison marked as the wizard's own recheck,
+  which cannot reopen it even when coalesced. It never replays Resolve or plugin approval. From Settings, Finish
+  requests a check only if a saved source still shows a sign-in need.
+- **What runs.** `win::signin` checks `gh auth token --hostname github.com`, Git's configured helper names and the
+  one selected environment variable, without starting interactive sign-in. `win\signin_run.rs` runs `gh auth login`
+  for github.com or `git credential fill` with Git Credential Manager pinned and an HTTPS github.com request on
+  stdin. For `gh` login it asks the CLI to leave the clipboard alone with `--clipboard=false`. If the first attempt
+  fails and reports `unknown flag: --clipboard` on stderr, the same worker retries once without the option and
+  within the original deadline. The interactive children start in the Windows folder with askpass, tracing and Git
+  config overrides stripped. Both `gh auth login` and `gh auth token` run without `GH_TOKEN` or `GITHUB_TOKEN`.
+  Normal Git discovery searches the Windows folders and absolute `PATH` entries, skipping the app's own folder
+  in the search order. Interactive helpers use bounded pipes and a Windows job that stops the whole process tree
+  on close. The app does not put tokens on command lines or log them. `Secret` masks debug output and wipes its
+  value on drop.
+- **What is verified.** `engine\probe.rs` checks the candidate's shape, then uses that credential alone for `/user`
+  and, if a repository was named, its repository metadata. This checks visibility, not access to file contents.
+  The probe uses `api.github.com` in production and may use a loopback API in an isolated test. It writes nothing.
+  A copied token is saved only after the required checks succeed. Switching to `gh` can remove a token that blocks
+  it only with consent: re-probe the stored credential and compare it with the current entry under the write lock
+  before deleting.
 
 ### Sources and lanes
 
@@ -476,8 +522,8 @@ result. A finished command gets a fresh snapshot for verification; the engine sa
 A timeout stops the remaining actions until the next check. Upstream removal is a status, not an uninstall.
 Read-only status uses the local record without launching Copilot.
 
-Production uses `win::copilot` and a bounded process runner; tests inject a fake. Copilot CLI and `gh` start in their
-own exe folders with `NoDefaultCurrentDirectoryInExePath=1`. Copilot runs at below-normal priority and with `NO_COLOR=1`;
+Production uses `win::copilot` and a bounded process runner; tests inject a fake. Copilot CLI and `gh auth token`
+start in their own exe folders with `NoDefaultCurrentDirectoryInExePath=1`. Copilot runs at below-normal priority and with `NO_COLOR=1`;
 the app adds no token. Under isolation, `COPILOT_HOME` and `COPILOT_CACHE_HOME` must be separate absolute drive paths,
 without a UNC or device prefix or a component containing `~`. Neither may contain the other or overlap the real homes.
 The child gets `COPILOT_AUTO_UPDATE=false` only under isolation. The app never writes Copilot's own files.
@@ -651,6 +697,14 @@ flowchart TD
 - `state.json`, `engine.lock`, window size, the startup-offer marker, mutex and saved token stay per machine. Shared
   repository records include their enabled state and interval. A missing shared repository becomes an orphan in the
   local ownership record; it is not a request to delete its skills.
+- `win::cred` keeps the app's token in Windows Credential Manager, never in settings or state. `TSS_NO_SAVED_TOKEN`
+  blocks all saved-token reads and prevents writing or deleting the real entry. Direct writes and deletes of test
+  entries are still allowed.
+- The wizard only saves the environment variable's **name** (`token_env`) in local `config.json`, even in portable
+  mode. A missing or invalid name means `GITHUB_TOKEN`; the default is omitted when saved. A successful environment
+  sign-in saves the token first, then the name under the local settings lock. If the second write fails, the wizard
+  reports it. The app's draft check and the engine's settings check before a change ignore only `token_env`
+  (`Config::same_except_token_env`), so remembering the name alone doesn't interrupt either job.
 - The default skills folder is resolved from each machine's `%USERPROFILE%`. Portable `skills_dir` values may contain
   environment variables; a folder shared by machines is unsupported because each machine keeps its own ownership
   record and can otherwise race while changing the same skills.
@@ -775,6 +829,16 @@ everything they show.
   The client fits the monitor's work area after allowing for the frame. The panel scrolls to show the rest of the
   question and brings the focused control into view. It is not `TaskDialogIndirect`, which lives only in comctl32
   version 6; the test executables do not load that, so importing it would stop them from starting.
+- **`github_auth_wizard.rs`** runs the modal GitHub sign-in window using the same frame and controls. It renders
+  the pure view through `Question`, `Surface` and `control::set`, and runs effects after releasing the UI borrow.
+  A dialog has one active ticket. Its short-lived detection and probe workers use a single reply slot. Back,
+  Cancel and close cancel the matching session or worker, discard stale replies and prevent a new write. Closing
+  waits only for a write already in progress, not for a helper or a probe. Tab skips disabled ways, Space selects
+  the focused way, and Enter selects it and opens its page. When opened by a button, the wizard moves focus from
+  **Check again** to the selected way after detection. When it opens by itself, focus stays on **Check again**, so
+  Enter only checks again. On the GitHub CLI pages, focus moves to the main button when it becomes available. If a
+  pasted token is rejected, the wizard returns displaced focus to the token box. These delayed moves are skipped
+  if the user navigates or clicks while waiting. The wizard opens only HTTPS links to `github.com`.
 - **The icons** are the logo, which `logo.rs` describes as three shapes in a square from -1 to 1: a rounded tile, two
   sync arrows (a circle cut to two arcs, a round tail, a triangle head) and a four-point spark (four parabolas through
   the centre). `logo::draw` decides each pixel from 16 samples (4 by 4) inside or outside the shapes, so the edges are
@@ -906,6 +970,7 @@ text fits (`scripts\e2e-lib.ps1`). See [CONTRIBUTING.md](CONTRIBUTING.md#live-en
 | How a change is made on disk | `apply.rs` |
 | How edits are found | `verify.rs`, `win\fs.rs` |
 | Requests to GitHub | `github.rs`, `win\http.rs` |
+| GitHub sign-in | `signin.rs` (rules), `app.rs` (when to open and recheck), `win\ui\github_auth_wizard.rs` (window), `win\signin.rs` and `win\signin_run.rs` (tools), `engine\probe.rs` (verification) |
 | When checks happen | `scheduler.rs`, `app.rs` |
 | Start with Windows | `autostart.rs` (what is written and what it means), `win\autorun.rs` (the registry), `app.rs` (the wait at sign-in) |
 | What the user reads | `board.rs` (tray and window), `win\ui\page.rs` (the window's pages), `cli.rs` (`tss`) |

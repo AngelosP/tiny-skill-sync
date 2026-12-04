@@ -15,13 +15,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::ERROR_NO_DATA;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState};
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -98,8 +101,9 @@ fn kill_on_close_job() -> io::Result<Owned> {
     Ok(job)
 }
 
-/// The gh caller supplies a program name and needs only the exit code and stdout. It never prints captured errors.
-pub fn run_capture(program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> io::Result<Option<(u32, Vec<u8>)>> {
+/// Finds a program by name and returns only its exit code and stdout.
+#[cfg(test)]
+fn run_capture(program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> io::Result<Option<(u32, Vec<u8>)>> {
     let path = find(program)?;
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let options = CaptureOptions { dir, env, below_normal: false };
@@ -125,7 +129,7 @@ pub(super) struct CaptureOptions<'a> {
 
 /// Runs exactly this executable, with NUL stdin and separate, continuously drained output pipes.
 pub(super) fn capture(path: &Path, args: &[&str], options: CaptureOptions<'_>, timeout: Duration, cancel: &AtomicBool) -> io::Result<Captured> {
-    capture_with_exit_hook(path, args, options, timeout, cancel, || {})
+    capture_with_exit_hook(path, args, options, timeout, cancel, inherited_env, || {})
 }
 
 fn capture_with_exit_hook(
@@ -134,12 +138,13 @@ fn capture_with_exit_hook(
     options: CaptureOptions<'_>,
     timeout: Duration,
     cancel: &AtomicBool,
+    make_env: impl FnOnce(&[(&str, &str)]) -> Vec<u16>,
     after_exit: impl FnOnce(),
 ) -> io::Result<Captured> {
     check_cancel(cancel)?;
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     let mut line = command_line(path, &args)?;
-    let block = env_block(std::env::vars_os(), options.env);
+    let block = make_env(options.env);
     let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
     let (stdout, out) = pipe(&inherit)?;
     let (stderr, err) = pipe(&inherit)?;
@@ -199,6 +204,201 @@ fn pipe(inherit: &SECURITY_ATTRIBUTES) -> io::Result<(Owned, Owned)> {
     }
     let (read, write) = (Owned(read), Owned(write));
     if unsafe { SetHandleInformation(read.0, HANDLE_FLAG_INHERIT, 0) } == 0 { Err(last()) } else { Ok((read, write)) }
+}
+
+pub(super) fn windows_dir() -> io::Result<PathBuf> {
+    system_dir(GetSystemWindowsDirectoryW).ok_or_else(last)
+}
+
+/// A separate environment for each child: never change the app's environment.
+pub(super) fn signin_env(vars: impl Iterator<Item = (OsString, OsString)>, gh_login: bool) -> Vec<u16> {
+    let keep = |(name, value): &(OsString, OsString)| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        let name = name.as_str();
+        !(matches!(name, "GIT_ASKPASS" | "SSH_ASKPASS" | "GIT_DIR" | "GH_DEBUG")
+            || ["GIT_TRACE", "GCM_TRACE", "GIT_CONFIG_"].iter().any(|prefix| name.starts_with(prefix))
+            || (gh_login && matches!(name, "GH_TOKEN" | "GITHUB_TOKEN"))
+            || (!gh_login && name == "GCM_INTERACTIVE" && value.eq_ignore_ascii_case(OsStr::new("never"))))
+    };
+    let git_env = [("GIT_TERMINAL_PROMPT", "0"), NO_CWD_EXE_LOOKUP];
+    env_block(vars.filter(keep), if gh_login { &GH_ENV } else { &git_env })
+}
+
+/// Reads Git's credential configuration on the worker, without starting a credential helper.
+pub(super) fn git_credential_config_at(path: &Path, cancel: &AtomicBool) -> io::Result<Captured> {
+    check_cancel(cancel)?;
+    let deadline = Instant::now() + GH_TIMEOUT;
+    let dir = windows_dir()?;
+    let env = signin_env(std::env::vars_os(), false);
+    let mut stream = Streaming::start(path, &["config", "--get-regexp", "^credential"], &dir, &env, None, deadline)?;
+    let mut stdout = Vec::new();
+    loop {
+        check_cancel(cancel)?;
+        match stream.poll(|pipe, bytes| {
+            if pipe == StreamPipe::Stdout {
+                stdout.extend_from_slice(bytes);
+            }
+        })? {
+            StreamStatus::Running => std::thread::sleep(Duration::from_millis(10)),
+            StreamStatus::Exited(code) => return Ok(Captured { code, stdout, stderr: Vec::new(), stdout_cut: false }),
+            StreamStatus::TimedOut => return Err(io::ErrorKind::TimedOut.into()),
+            StreamStatus::Stopped => return Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamPipe {
+    Stdout,
+    Stderr,
+}
+
+pub(super) enum StreamStatus {
+    Running,
+    Exited(u32),
+    TimedOut,
+    Stopped,
+}
+
+/// A bounded child session. Only the caller's poll drives it; there are no reader threads or waits.
+pub(super) struct Streaming {
+    child: Option<StreamChild>,
+    deadline: Instant,
+}
+
+struct StreamChild {
+    _job: Owned,
+    process: Owned,
+    pipes: [(Owned, usize); 2],
+}
+
+impl Streaming {
+    pub(super) fn start(path: &Path, args: &[&str], dir: &Path, env: &[u16], stdin: Option<&[u8]>, deadline: Instant) -> io::Result<Self> {
+        if !path.is_absolute() || !dir.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let mut line = command_line(path, &args)?;
+        let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+        let (stdout, out) = pipe(&inherit)?;
+        let (stderr, err) = pipe(&inherit)?;
+        pipe_nowait(&stdout)?;
+        pipe_nowait(&stderr)?;
+        let input = closed_stdin(&inherit, stdin.unwrap_or_default())?;
+        let job = kill_on_close_job()?;
+        let process = create(path, &mut line, Some(env), Some(dir), Some(([input.0, out.0, err.0], job.0)), false)?;
+        drop((input, out, err));
+        Ok(Self { child: Some(StreamChild { _job: job, process, pipes: [(stdout, MAX_OUTPUT), (stderr, MAX_OUTPUT)] }), deadline })
+    }
+
+    /// Delivers only new bytes. On a terminal result, including an I/O error, all handles are released.
+    pub(super) fn poll(&mut self, recv: impl FnMut(StreamPipe, &[u8])) -> io::Result<StreamStatus> {
+        let Some(child) = &mut self.child else { return Ok(StreamStatus::Stopped) };
+        let status = if Instant::now() >= self.deadline { Ok(StreamStatus::TimedOut) } else { child.poll(recv) };
+        if !matches!(status, Ok(StreamStatus::Running)) {
+            self.stop();
+        }
+        status
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl StreamChild {
+    fn poll(&mut self, mut recv: impl FnMut(StreamPipe, &[u8])) -> io::Result<StreamStatus> {
+        // Check before draining so a writer that exits during the drain gets one final poll.
+        let status = match unsafe { WaitForSingleObject(self.process.0, 0) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+                    return Err(last());
+                }
+                StreamStatus::Exited(code)
+            }
+            WAIT_TIMEOUT => StreamStatus::Running,
+            _ => return Err(last()),
+        };
+        for ((pipe, remaining), which) in self.pipes.iter_mut().zip([StreamPipe::Stdout, StreamPipe::Stderr]) {
+            drain_nowait(pipe, remaining, |bytes| recv(which, bytes))?;
+        }
+        Ok(status)
+    }
+}
+
+fn pipe_nowait(pipe: &Owned) -> io::Result<()> {
+    // Windows implements anonymous pipes as byte-mode named pipes. Set wait mode only on our ends.
+    if unsafe { SetNamedPipeHandleState(pipe.0, &PIPE_NOWAIT, null(), null()) } == 0 { Err(last()) } else { Ok(()) }
+}
+
+fn closed_stdin(inherit: &SECURITY_ATTRIBUTES, bytes: &[u8]) -> io::Result<Owned> {
+    if bytes.len() > MAX_OUTPUT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (mut read, mut write) = (null_mut(), null_mut());
+    let len = bytes.len() as u32;
+    if unsafe { CreatePipe(&mut read, &mut write, inherit, len) } == 0 {
+        return Err(last());
+    }
+    let (read, write) = (Owned(read), Owned(write));
+    if !bytes.is_empty() {
+        pipe_nowait(&write)?;
+        let mut written = 0;
+        if unsafe { WriteFile(write.0, bytes.as_ptr(), len, &mut written, null_mut()) } == 0 {
+            return Err(last());
+        }
+        if written != len {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+    }
+    // The writer is closed before launch, so a child can read to EOF without any help from the timer.
+    Ok(read)
+}
+
+fn drain_nowait(pipe: &Owned, remaining: &mut usize, mut recv: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    while *remaining > 0 {
+        let len = buf.len().min(*remaining) as u32;
+        let mut got = 0;
+        if unsafe { ReadFile(pipe.0, buf.as_mut_ptr(), len, &mut got, null_mut()) } == 0 {
+            return empty_pipe();
+        }
+        if got == 0 {
+            return Ok(());
+        }
+        let bytes = &mut buf[..got as usize];
+        *remaining -= bytes.len();
+        recv(bytes);
+        wipe_pipe_bytes(bytes);
+    }
+    // An exact-size stream is fine; fail closed if there is another byte, without reading it.
+    let mut available = 0;
+    if unsafe { PeekNamedPipe(pipe.0, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0 {
+        return empty_pipe();
+    }
+    if available > 0 { Err(io::ErrorKind::InvalidData.into()) } else { Ok(()) }
+}
+
+fn empty_pipe() -> io::Result<()> {
+    let error = last();
+    match error.raw_os_error().map(|n| n as u32) {
+        Some(ERROR_NO_DATA | ERROR_BROKEN_PIPE) => Ok(()),
+        _ => Err(error),
+    }
+}
+
+pub(super) fn wipe_pipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Starts File Explorer on a folder or a web address, without waiting. Explorer is taken from the Windows folder, never
@@ -349,10 +549,41 @@ fn find(name: &str) -> io::Result<PathBuf> {
     found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} was not found")))
 }
 
-/// Where a program is looked for, in order: the app's own folder, the Windows folders, then each folder on `PATH`
-/// that is a full path. Never the current folder. `.exe` is added when the name has no extension.
+/// Executable paths for Settings and Sign-in programs. Tests can pass these values directly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tools {
+    /// GitHub CLI executable, if found.
+    pub gh: Option<PathBuf>,
+    /// Git executable, if requested and found.
+    pub git: Option<PathBuf>,
+}
+
+impl Tools {
+    /// The one environment-based resolver for Wiring and the existing GitHub CLI fallback. It honors
+    /// `TSS_GH_EXE` and `TSS_GIT_EXE` only with a nonempty `TSS_HOME`; a bad override never falls back
+    /// to a real tool. The token fallback passes `false` so it does not look for Git.
+    pub fn from_env(include_git: bool) -> Self {
+        resolve_tools(include_git, |name| std::env::var_os(name), |name| find(name).ok(), Path::is_file)
+    }
+}
+
+fn resolve_tools(include_git: bool, env: impl Fn(&str) -> Option<OsString>, find: impl Fn(&str) -> Option<PathBuf>, is_file: impl Fn(&Path) -> bool) -> Tools {
+    let isolated = env("TSS_HOME").is_some_and(|home| !home.is_empty());
+    let path = |name, override_name| {
+        if let Some(path) = isolated.then(|| env(override_name)).flatten() {
+            let path = PathBuf::from(path);
+            return (path.is_absolute() && is_file(&path)).then_some(path);
+        }
+        find(name)
+    };
+    Tools { gh: path("gh", "TSS_GH_EXE"), git: if include_git { path("git", "TSS_GIT_EXE") } else { None } }
+}
+
+/// Where a program is looked for, in order: the app's own folder (except Git), the Windows folders, then each
+/// absolute folder on `PATH`. Never the current folder. `.exe` is added when the name has no extension.
 fn candidates(name: &str, app_dir: Option<&Path>, system: &[PathBuf], path: Option<&OsStr>) -> Vec<PathBuf> {
     let file = if Path::new(name).extension().is_some() { name.to_string() } else { format!("{name}.exe") };
+    let app_dir = app_dir.filter(|_| !file.eq_ignore_ascii_case("git.exe"));
     let on_path = path.map(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).collect::<Vec<_>>()).unwrap_or_default();
     app_dir.into_iter().chain(system.iter().map(PathBuf::as_path)).chain(on_path.iter().map(PathBuf::as_path)).map(|d| d.join(&file)).collect()
 }
@@ -405,6 +636,15 @@ fn env_block(vars: impl Iterator<Item = (OsString, OsString)>, set: &[(&str, &st
     block
 }
 
+fn inherited_env(set: &[(&str, &str)]) -> Vec<u16> {
+    env_block(std::env::vars_os(), set)
+}
+
+fn gh_token_env(vars: impl Iterator<Item = (OsString, OsString)>, set: &[(&str, &str)]) -> Vec<u16> {
+    let stored_only = vars.filter(|(name, _)| !name.eq_ignore_ascii_case(OsStr::new("GH_TOKEN")) && !name.eq_ignore_ascii_case(OsStr::new("GITHUB_TOKEN")));
+    env_block(stored_only, set)
+}
+
 /// The token from `gh auth token` output: one line of printable ASCII.
 pub fn parse_token_output(out: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(out).ok()?.trim();
@@ -412,13 +652,40 @@ pub fn parse_token_output(out: &[u8]) -> Option<String> {
     ok.then(|| text.to_string())
 }
 
+/// What Settings can learn from the existing `gh auth token` command without parsing error text.
+pub(super) enum GhTokenRead {
+    /// The command returned a token for github.com. GitHub has not checked it yet.
+    Token(Secret),
+    /// The command reported a nonzero exit code.
+    SignedOut,
+    /// The command succeeded but returned no usable text.
+    NoToken,
+}
+
+/// Settings and the fallback read the GitHub CLI's stored sign-in, not its token overrides. Both use the explicit
+/// path and the same five-second timeout. The result does not report raw command output.
+pub(super) fn gh_token_at(path: &Path, cancel: &AtomicBool) -> io::Result<GhTokenRead> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let options = CaptureOptions { dir, env: &GH_ENV, below_normal: false };
+    let result = capture_with_exit_hook(path, &TOKEN_ARGS, options, GH_TIMEOUT, cancel, |set| gh_token_env(std::env::vars_os(), set), || {})?;
+    Ok(if result.code == 0 {
+        parse_token_output(&result.stdout).map_or(GhTokenRead::NoToken, |text| GhTokenRead::Token(Secret::new(text)))
+    } else {
+        GhTokenRead::SignedOut
+    })
+}
+
 /// The error text is plain words for the status line; it never contains the token.
 pub fn gh_token() -> Result<Secret, String> {
-    match run_capture("gh", &TOKEN_ARGS, &GH_ENV, GH_TIMEOUT) {
-        Ok(Some((0, out))) => parse_token_output(&out).map(Secret::new).ok_or_else(|| "the GitHub CLI (gh) returned no token".to_string()),
-        Ok(Some(_)) => Err("the GitHub CLI (gh) is installed but not signed in; run: gh auth login".to_string()),
-        Ok(None) => Err("the GitHub CLI (gh) did not answer within 5 seconds".to_string()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err("the GitHub CLI (gh) was not found".to_string()),
+    let tools = Tools::from_env(false);
+    let not_found = || "the GitHub CLI (gh) was not found".to_string();
+    let path = tools.gh.as_deref().ok_or_else(not_found)?;
+    match gh_token_at(path, &AtomicBool::new(false)) {
+        Ok(GhTokenRead::Token(token)) => Ok(token),
+        Ok(GhTokenRead::NoToken) => Err("the GitHub CLI (gh) returned no token".to_string()),
+        Ok(GhTokenRead::SignedOut) => Err("the GitHub CLI (gh) is installed but not signed in; run: gh auth login".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err("the GitHub CLI (gh) did not answer within 5 seconds".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(not_found()),
         Err(e) => Err(format!("the GitHub CLI (gh) could not be started: {e}")),
     }
 }
@@ -456,6 +723,23 @@ mod tests {
     }
 
     #[test]
+    fn gh_token_child_inherits_environment_without_token_overrides() {
+        let keep = [("Path", r"C:\tools"), ("USERPROFILE", r"C:\fixture"), ("GH_DEBUG", "api"), ("GIT_TRACE", "1"), ("GH_TOKEN_OTHER", "keep")];
+        for (gh, github) in [("GH_TOKEN", "GITHUB_TOKEN"), ("gh_token", "github_token"), ("gH_ToKeN", "GitHub_Token")] {
+            let vars = keep.into_iter().chain([(gh, "ignore this value"), (github, "ignore this value"), ("gh_prompt_disabled", "0")]);
+            let block = gh_token_env(vars.map(|(key, value)| (key.into(), value.into())), &GH_ENV);
+            let block = String::from_utf16(&block).unwrap();
+            let entries: Vec<_> = block.split('\0').filter_map(|entry| entry.split_once('=')).collect();
+            for name in [gh, github] {
+                assert!(!entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)), "{name} reached the GitHub CLI child");
+            }
+            for entry in keep.into_iter().chain(GH_ENV) {
+                assert!(entries.contains(&entry), "{} was not preserved or set", entry.0);
+            }
+        }
+    }
+
+    #[test]
     fn arguments_are_quoted_only_when_they_need_it_and_a_quote_is_refused() {
         let got = line_of(r"C:\Program Files\x.exe", &["/C", "a b", "", r"C:\my dir\", r"C:\plain\"]).unwrap();
         assert_eq!(got, r#""C:\Program Files\x.exe" /C "a b" "" "C:\my dir\\" C:\plain\"#);
@@ -470,6 +754,60 @@ mod tests {
         let want = [r"C:\app\gh.exe", r"C:\Windows\System32\gh.exe", r"C:\Windows\gh.exe", r"C:\tools\gh.exe", r"D:\more\gh.exe"];
         assert_eq!(got, want.map(PathBuf::from));
         assert_eq!(candidates("run.cmd", None, &[], Some(OsStr::new(r"C:\t"))), [PathBuf::from(r"C:\t\run.cmd")], "an extension is kept");
+    }
+
+    #[test]
+    fn git_lookup_skips_the_app_folder_but_keeps_windows_and_absolute_path() {
+        let system = [PathBuf::from(r"C:\Windows\System32"), PathBuf::from(r"C:\Windows")];
+        let path = OsStr::new(r"C:\tools;.;relative\bin;;D:\more");
+        for (name, exe) in [("git", "git.exe"), ("GIT.EXE", "GIT.EXE")] {
+            let got = candidates(name, Some(Path::new(r"C:\Downloads")), &system, Some(path));
+            let want = [r"C:\Windows\System32", r"C:\Windows", r"C:\tools", r"D:\more"].map(|dir| Path::new(dir).join(exe));
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn signin_tool_paths_ignore_overrides_without_tss_home() {
+        let regular = |name: &str| Some(PathBuf::from(format!(r"C:\tools\{name}.exe")));
+        for (home, expected) in [(None, "tools"), (Some(""), "tools"), (Some(r"C:\sandbox"), "fakes")] {
+            let env = |name: &str| match name {
+                "TSS_HOME" => home.map(OsString::from),
+                "TSS_GH_EXE" => Some(OsString::from(r"C:\fakes\gh.exe")),
+                "TSS_GIT_EXE" => Some(OsString::from(r"C:\fakes\git.exe")),
+                _ => None,
+            };
+            let tools = resolve_tools(true, env, regular, |_| true);
+            assert_eq!(tools.gh, Some(PathBuf::from(format!(r"C:\{expected}\gh.exe"))));
+            assert_eq!(tools.git, Some(PathBuf::from(format!(r"C:\{expected}\git.exe"))));
+        }
+    }
+
+    #[test]
+    fn signin_tool_paths_do_not_fall_back_for_a_bad_override() {
+        let env = |name: &str| match name {
+            "TSS_HOME" => Some(OsString::from(r"C:\sandbox")),
+            "TSS_GH_EXE" => Some(OsString::from(r"C:\missing\gh.exe")),
+            "TSS_GIT_EXE" => Some(OsString::from(r"relative\git.exe")),
+            _ => None,
+        };
+        let tools = resolve_tools(true, env, |_| panic!("a bad override must not look up a real program"), |path| path.is_relative());
+        assert_eq!(tools, Tools::default());
+    }
+
+    #[test]
+    fn the_signin_token_fallback_does_not_search_for_git() {
+        let gh = PathBuf::from(r"C:\tools\gh.exe");
+        let tools = resolve_tools(
+            false,
+            |_| None,
+            |name| {
+                assert_eq!(name, "gh");
+                Some(gh.clone())
+            },
+            |_| false,
+        );
+        assert_eq!(tools, Tools { gh: Some(gh), git: None });
     }
 
     #[test]
@@ -562,7 +900,7 @@ mod tests {
         let cmd = dir.join("cmd.exe");
         let cancel = AtomicBool::new(false);
         let options = CaptureOptions { dir: &dir, env: &[], below_normal: false };
-        let out = capture_with_exit_hook(&cmd, &["/D", "/C", "echo finished & exit 7"], options, Duration::from_secs(10), &cancel, || {
+        let out = capture_with_exit_hook(&cmd, &["/D", "/C", "echo finished & exit 7"], options, Duration::from_secs(10), &cancel, inherited_env, || {
             cancel.store(true, Ordering::Relaxed);
         })
         .expect("a cancel after observing child exit must not discard the result");
@@ -618,5 +956,161 @@ mod tests {
         drop(proven);
         std::fs::rename(&tray, dir.join("other.exe")).expect("only the hold refused the swap");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use windows_sys::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE};
+
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryInformationJobObject(job: HANDLE, class: i32, info: *mut c_void, len: u32, copied: *mut u32) -> i32;
+    }
+
+    fn cmd(command: &str) -> Streaming {
+        let dir = windows_dir().unwrap();
+        let system = system_dir(GetSystemDirectoryW).unwrap();
+        let vars = [(OsString::from("SystemRoot"), dir.clone().into_os_string()), (OsString::from("PATH"), system.clone().into_os_string())];
+        Streaming::start(
+            &system.join("cmd.exe"),
+            &["/D", "/C", command],
+            &dir,
+            &env_block(vars.into_iter(), &[]),
+            None,
+            Instant::now() + Duration::from_secs(8),
+        )
+        .unwrap()
+    }
+
+    fn collect(stream: &mut Streaming) -> (io::Result<StreamStatus>, [usize; 2]) {
+        let mut totals = [0; 2];
+        loop {
+            let status = stream.poll(|which, bytes| totals[usize::from(which == StreamPipe::Stderr)] += bytes.len());
+            if !matches!(status, Ok(StreamStatus::Running)) {
+                return (status, totals);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stream_caps_each_pipe_and_does_not_read_past_the_cap() {
+        let exact_both = "(for /L %i in (1,1,4096) do @echo 12345678901234)&(for /L %i in (1,1,4096) do @echo 12345678901234)1>&2&exit 7";
+        let (status, totals) = collect(&mut cmd(exact_both));
+        assert!(matches!(status, Ok(StreamStatus::Exited(7))));
+        assert_eq!(totals, [MAX_OUTPUT; 2]);
+
+        for (redirect, expected) in [("", [MAX_OUTPUT, 0]), ("1>&2", [0, MAX_OUTPUT])] {
+            let mut stream = cmd(&format!("(for /L %i in (1,1,4097) do @echo 12345678901234){redirect}"));
+            let (status, totals) = collect(&mut stream);
+            assert!(matches!(status, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+            assert_eq!(totals, expected);
+            assert!(matches!(stream.poll(|_, _| panic!("a stopped stream reported bytes")), Ok(StreamStatus::Stopped)));
+        }
+    }
+
+    #[test]
+    fn stream_uses_the_explicit_neutral_directory() {
+        let mut stream = cmd("cd");
+        let mut out = Vec::new();
+        loop {
+            let status = stream.poll(|pipe, bytes| {
+                if pipe == StreamPipe::Stdout {
+                    out.extend_from_slice(bytes);
+                }
+            });
+            if !matches!(status, Ok(StreamStatus::Running)) {
+                assert!(matches!(status, Ok(StreamStatus::Exited(0))));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(crate::win::fs::same_win_name(String::from_utf8_lossy(&out).trim(), windows_dir().unwrap().to_str().unwrap()));
+    }
+
+    #[test]
+    fn stream_does_not_pass_an_unrelated_inheritable_handle() {
+        const CHILD: &str = "TSS_PROC_HANDLE_PROBE";
+        if std::env::var_os(CHILD).as_deref() != Some(OsStr::new("1")) {
+            // A parallel test can launch another child while the probe's pipe is inheritable.
+            let exe = std::env::current_exe().unwrap();
+            let options = CaptureOptions { dir: exe.parent().unwrap(), env: &[(CHILD, "1")], below_normal: false };
+            let args = ["--exact", "win::proc::stream_tests::stream_does_not_pass_an_unrelated_inheritable_handle", "--test-threads=1", "--color=never"];
+            let output = capture(&exe, &args, options, Duration::from_secs(8), &AtomicBool::new(false)).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.code, 0, "isolated handle probe failed:\n{stdout}");
+            assert!(
+                !output.stdout_cut && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+                "isolated handle probe did not run exactly one test:\n{stdout}"
+            );
+            return;
+        }
+        let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+        let (read, write) = pipe(&inherit).unwrap();
+        pipe_nowait(&read).unwrap();
+        let mut stream = cmd("ping.exe -n 8 127.0.0.1 >nul");
+        drop(write);
+        let mut byte = 0;
+        let mut got = 0;
+        assert_eq!(unsafe { ReadFile(read.0, &mut byte, 1, &mut got, null_mut()) }, 0);
+        assert_eq!(last().raw_os_error(), Some(ERROR_BROKEN_PIPE as i32));
+        assert!(matches!(stream.poll(|_, _| {}), Ok(StreamStatus::Running)));
+    }
+
+    fn running_tree(stream: &Streaming) -> [Owned; 2] {
+        #[repr(C)]
+        struct Ids {
+            assigned: u32,
+            count: u32,
+            pids: [usize; 2],
+        }
+
+        let child = stream.child.as_ref().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut ids = Ids { assigned: 0, count: 0, pids: [0; 2] };
+        loop {
+            let ok = unsafe { QueryInformationJobObject(child._job.0, 3, (&raw mut ids).cast(), size_of::<Ids>() as u32, null_mut()) };
+            if ok != 0 && ids.count == 2 {
+                break;
+            }
+            assert!(Instant::now() < end, "cmd did not start its ping child in the job");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ids.pids.contains(&(unsafe { GetProcessId(child.process.0) } as usize)));
+        ids.pids.map(|pid| {
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) };
+            assert!(!handle.is_null());
+            let owned = Owned(handle);
+            assert_eq!(unsafe { WaitForSingleObject(owned.0, 0) }, WAIT_TIMEOUT);
+            owned
+        })
+    }
+
+    #[test]
+    fn stream_stop_drop_and_timeout_kill_both_processes() {
+        for end in ["stop", "drop", "timeout"] {
+            let mut stream = cmd("ping.exe -n 8 127.0.0.1 >nul");
+            let processes = running_tree(&stream);
+            match end {
+                "drop" => drop(stream),
+                "stop" => {
+                    stream.stop();
+                    stream.stop();
+                    assert!(matches!(stream.poll(|_, _| panic!("a stopped stream reported bytes")), Ok(StreamStatus::Stopped)));
+                }
+                _ => {
+                    stream.deadline = Instant::now() + Duration::from_millis(20);
+                    std::thread::sleep(Duration::from_millis(40));
+                    assert!(matches!(stream.poll(|_, _| panic!("a timed out stream reported bytes")), Ok(StreamStatus::TimedOut)));
+                    assert!(matches!(stream.poll(|_, _| panic!("a stopped stream reported bytes")), Ok(StreamStatus::Stopped)));
+                }
+            }
+            for process in processes {
+                assert_eq!(unsafe { WaitForSingleObject(process.0, 2000) }, WAIT_OBJECT_0, "{end} left a process running");
+            }
+        }
     }
 }

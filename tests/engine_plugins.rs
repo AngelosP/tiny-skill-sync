@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use common::{FakePluginManager, FakeRemote, FakeTokens, PluginCall as Call, PluginReply as Reply, World, config, only, repo};
 use tiny_skill_sync::config::{Config, RepoConfig};
 use tiny_skill_sync::engine::{ApplyResult, Engine, LocationPreview, Outcome, PluginReport, RepoReport, SyncOptions, SyncReport, Which};
-use tiny_skill_sync::github::{FailureKind, RemoteError};
+use tiny_skill_sync::github::{self, FailureKind, RemoteError};
 use tiny_skill_sync::plugins::native::{ManagerError, MarketOrigin, NativeMarket, NativePlugin, NativeSnapshot};
 use tiny_skill_sync::plugins::{Choice, Operation, Status};
+use tiny_skill_sync::signin::{Need, NeedKind};
 use tiny_skill_sync::source::{SourceKind, SourcePreview};
 use tiny_skill_sync::sources::SourceConfig;
 use tiny_skill_sync::state::State;
+use tiny_skill_sync::win::http::Response;
 
 const REPO: &str = "o/packages";
 const ID: &str = "packages";
@@ -162,6 +164,28 @@ fn plugin_first_check_registers_then_installs_only_what_the_saved_preview_approv
     assert_eq!(r.publisher.as_deref(), Some("Team"));
     assert_eq!(r.path.as_deref(), Some("pack/alpha"));
     assert_eq!(row(&report, "beta").choices, [Choice::Approve { name: "beta".into(), publisher: Some("Team".into()) }]);
+}
+
+#[test]
+fn signin_engine_plugin_manifest_failure_stops_preview_check_and_choice_before_native_actions() {
+    let mut f = Fixture::new("signin-plugin");
+    f.install();
+    let before = f.world.snapshot();
+    let native_calls = f.manager.calls();
+    let response = Response { status: 403, ..Response::default() };
+    f.remote.fail_file(REPO, "marketplace.json", Some(github::failure(&response, REPO, false, common::T0)));
+    let expected = Need { kind: NeedKind::AccessDenied, repo: Some(REPO.into()) };
+
+    let preview = f.engine.preview_source(&f.config, &f.config.repos()[0], &RUN).unwrap_err();
+    assert_eq!(preview.need(), Some(&expected));
+    assert!(preview.to_string().contains("GitHub refused access"));
+    for report in [f.sync(), f.choose(Choice::Reinstall("alpha".into()))] {
+        let failure = failed(&report);
+        assert_eq!((failure.kind, failure.retry_at, report.outcome.need()), (FailureKind::Auth, None, Some(&expected)));
+        assert!(failure.message.contains("GitHub refused access"));
+    }
+    assert_eq!(f.manager.calls(), native_calls);
+    assert_eq!(f.world.snapshot(), before);
 }
 
 #[test]

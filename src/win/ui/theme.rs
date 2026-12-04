@@ -274,9 +274,20 @@ fn set(look: Option<Look>) -> Option<Look> {
 
 #[cfg(test)]
 pub(super) fn with_light_theme(test: impl FnOnce()) {
-    let saved = set(Some(Look { mode: Mode::Light, ramp: BLUE }));
+    with_test_theme(false, test);
+}
+
+#[cfg(test)]
+pub(super) fn with_test_theme(dark: bool, test: impl FnOnce()) {
+    let mode = if dark { Mode::Dark } else { Mode::Light };
+    let saved = set(Some(Look { mode, ramp: BLUE }));
     test();
     set(saved);
+}
+
+/// The native edit's brush must match the painted box around it.
+pub(super) fn edit_fill(focused: bool) -> Role {
+    if focused { Role::Card } else { Role::Ctl }
 }
 
 pub fn dark() -> bool {

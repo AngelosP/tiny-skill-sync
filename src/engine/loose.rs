@@ -99,7 +99,7 @@ impl Engine {
         let binding = source_preview::locate_files(repo, &dest, &names, bound.as_ref(), cancel).map_err(local)?;
         let pin = match &root.pin {
             Some(pin) => pin.clone(),
-            None => self.remote.commit(&reference, root.token.as_deref(), cancel)?,
+            None => self.read_commit(&reference, root.token.as_deref(), cancel)?,
         };
         // An incomplete listing proves no absence: an owned name it does not show then fails its own decision.
         if found.complete_for(&recorded) {

@@ -30,11 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::control::{self, BN_CLICKED, CBN_SELENDOK, RowCmd, Surface};
 use super::dialogs::{self, Ask, Check, Field};
+use super::github_auth_wizard;
 use super::page::{
     self, CUSTOM, DiffView, Fit, HERO_H, Hit, MIN_LIST_W, NAV_W, Page, Part, Report, SYNC_SOURCE_TIP, SYNC_TIP, SettingsPage, SourcePage, SplitKey, id,
 };
 use super::paint::{self, Font, Rect, glyph};
-use super::shell::{self, Snapshot};
+use super::shell::{self, SignInFrom, Snapshot};
 use super::theme::{self, Role};
 use super::{bench, local_time, open_folder, place, register_class, scale, sentence, text_of, tray, trim_memory};
 use crate::app::{DraftStage, Job, SourceDraft};
@@ -45,9 +46,10 @@ use crate::github::web_url;
 use crate::interval::{Interval, MIN_POLL_MINUTES};
 use crate::logo;
 use crate::pathsafe::printable;
+use crate::signin::ActionOrigin;
 use crate::source::SourceKind;
 use crate::sources::SourceConfig;
-use crate::win::{autorun, clip, cred, proc, wide};
+use crate::win::{autorun, clip, cred, wide};
 
 const CLASS: &str = "TinySkillSyncWindow";
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
@@ -126,6 +128,7 @@ thread_local! {
     static STATE: RefCell<Option<Win>> = const { RefCell::new(None) };
     static SECTION_STATE: RefCell<HashMap<String, HashMap<page::SectionKey, bool>>> = RefCell::new(HashMap::new());
     static REFRESH_POSTED: Cell<bool> = const { Cell::new(false) };
+    static STARTUP_OFFER_OPEN: Cell<bool> = const { Cell::new(false) };
     /// What the window draws behind the panels; kept apart from the state, so painting never needs to borrow it.
     static DIFF_MODE: Cell<bool> = const { Cell::new(false) };
     static SAVED_SIZE: Cell<WindowSize> = const { Cell::new(WindowSize::DEFAULT) };
@@ -141,12 +144,13 @@ pub fn is_open() -> bool {
     !window().is_null()
 }
 
-pub fn offer_startup_once() {
-    let hwnd = window();
-    if hwnd.is_null() || !shell::snapshot().is_some_and(|snapshot| !snapshot.cfg.repos().is_empty()) {
-        return;
+/// Whether the startup offer was already open, was shown, or is due as soon as the current dialog or menu closes.
+pub fn offer_startup_once() -> bool {
+    if STARTUP_OFFER_OPEN.with(Cell::get) {
+        return true;
     }
-    offer_startup(hwnd);
+    let hwnd = window();
+    !hwnd.is_null() && shell::snapshot().is_some_and(|snapshot| !snapshot.cfg.repos().is_empty()) && offer_startup(hwnd)
 }
 
 /// Runs `f` on the state, unless the window is closed or the state is in use further up the stack.
@@ -411,7 +415,7 @@ fn update(hwnd: HWND) {
     REFRESH_POSTED.with(|p| p.set(false));
     let snap = shell::snapshot();
     let shown = shell::take_diff();
-    let moved = with_state(|st| {
+    let (moved, dismissed_diff) = with_state(|st| {
         if let Some(shown) = shown {
             let waiting =
                 st.diff.as_mut().filter(|d| d.source.id == shown.repo && d.skill == shown.skill && d.preview == shown.preview && d.report == Report::Loading);
@@ -437,7 +441,8 @@ fn update(hwnd: HWND) {
                 st.retry_add_form = None;
             }
         }
-        if st.diff.as_ref().is_some_and(|d| snap.cfg.find(&d.source.id) != Some(&d.source)) {
+        let dismissed_diff = st.diff.as_ref().is_some_and(|d| snap.cfg.find(&d.source.id) != Some(&d.source));
+        if dismissed_diff {
             st.diff = None;
         }
         let wanted = if st.page == Some(Page::Add) && snap.draft.is_none() {
@@ -460,9 +465,13 @@ fn update(hwnd: HWND) {
             }
         }
         st.snap = Some(snap);
-        moved.then_some(st.p.page)
+        Some((moved.then_some(st.p.page), dismissed_diff))
     })
-    .flatten();
+    .flatten()
+    .unwrap_or_default();
+    if dismissed_diff {
+        shell::dismiss_diff();
+    }
     if let Some(panel) = moved {
         control::scroll_top(panel);
     }
@@ -741,10 +750,7 @@ fn add_question(default: Interval, form: &AddForm) -> Ask {
             empty_ok: false,
         }),
         combo: Some((page::SYNC_EVERY.to_string(), items, shown)),
-        note: Some((
-            glyph::LOCK,
-            "Private repositories work automatically when you are signed in with the GitHub CLI or have saved a token in Settings.".to_string(),
-        )),
+        note: Some((glyph::LOCK, "Private repositories work automatically once you are signed in to GitHub. Settings shows the ways to sign in.".to_string())),
         ok: "Preview".to_string(),
         ..Ask::default()
     }
@@ -834,20 +840,23 @@ fn edit_draft_location(hwnd: HWND, form: AddForm) {
 }
 
 /// Offers once per machine to start with Windows, when the first repository was just added.
-fn offer_startup(hwnd: HWND) {
+fn offer_startup(hwnd: HWND) -> bool {
     match shell::startup_offer_seen() {
-        Ok(true) => return,
+        Ok(true) => return false,
         Ok(false) => {}
         Err(error) => {
             shell::tell(sentence(&error));
-            return;
+            return false;
         }
     }
     if startup_now() != Ok(Startup::Off) {
         if let Err(error) = shell::mark_startup_offer_seen() {
             shell::tell(sentence(&error));
         }
-        return;
+        return false;
+    }
+    if !dialogs::active().is_null() || shell::menu_open() {
+        return true;
     }
     let question = Ask {
         heading: "Start with Windows?".to_string(),
@@ -859,16 +868,17 @@ fn offer_startup(hwnd: HWND) {
         cancel: "Not now".to_string(),
         ..Ask::default()
     };
+    STARTUP_OFFER_OPEN.with(|open| open.set(true));
     let accepted = dialogs::ask(hwnd, question).is_some();
+    STARTUP_OFFER_OPEN.with(|open| open.set(false));
     if let Err(error) = shell::mark_startup_offer_seen() {
         shell::tell(sentence(&error));
-        return;
-    }
-    if accepted {
+    } else if accepted {
         let now = switch_startup(true);
         with_state(|st| st.startup = Some(now));
         refresh();
     }
+    true
 }
 
 fn interval_input(combo: &str, custom: impl FnOnce() -> Option<String>) -> Option<String> {
@@ -1120,7 +1130,7 @@ fn more(hwnd: HWND, button: HWND) {
     }
     match items[chosen] {
         page::SYNC_NOW if shown_check_id().as_ref() == Some(&source.id) => {
-            shell::want(Job::check_source(source.id));
+            shell::want(Job::check_source(source.id), ActionOrigin::WindowSyncNow);
         }
         ON_GITHUB => open_on_github(&page::lane_config(&source, SourceKind::Skills, &source.id)),
         SKILLS_FOLDER => open_skills_folder(),
@@ -1146,8 +1156,8 @@ fn open_on_github(repo: &RepoConfig) {
 }
 
 fn open_url(url: &str) {
-    if let Err(e) = proc::explorer(url.as_ref()) {
-        shell::tell(format!("The browser could not be started: {e}"));
+    if !github_auth_wizard::open_github_url(url) {
+        shell::tell("Could not open this GitHub link in your browser.".to_string());
     }
 }
 
@@ -1173,7 +1183,7 @@ fn remove(hwnd: HWND, source: &SourceConfig) {
     };
     if let Some(reply) = dialogs::ask(hwnd, question) {
         if shown_source(|s, _| s == source) == Some(true) {
-            shell::want(Job::Remove { repo: source.id.clone(), delete_skills: skills && reply.choice == 1 });
+            shell::want(Job::Remove { repo: source.id.clone(), delete_skills: skills && reply.choice == 1 }, ActionOrigin::Other);
         }
     }
 }
@@ -1307,7 +1317,7 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
                             return;
                         }
                     }
-                    shell::want(Job::ResolvePlugin { repo: repo.id, choice });
+                    shell::want(Job::ResolvePlugin { repo: repo.id, choice }, ActionOrigin::PluginApproval);
                 } else {
                     act(hwnd, &repo, &label, row.name, action);
                 }
@@ -1340,7 +1350,7 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
 fn act(hwnd: HWND, repo: &RepoConfig, label: &str, skill: String, action: Action) {
     match action.resolution() {
         Some(how) => {
-            shell::want(Job::Resolve { repo: repo.id.clone(), skill, how });
+            shell::want(Job::Resolve { repo: repo.id.clone(), skill, how }, ActionOrigin::Resolve);
         }
         None if action == Action::RemoveThem && repo.kind != SourceKind::Plugins => {
             let question = Ask {
@@ -1350,11 +1360,15 @@ fn act(hwnd: HWND, repo: &RepoConfig, label: &str, skill: String, action: Action
                 ..Ask::default()
             };
             if dialogs::ask(hwnd, question).is_some() && still_offers(repo, &skill, action) {
-                shell::want(Job::DeleteGone(repo.id.clone()));
+                shell::want(Job::DeleteGone(repo.id.clone()), ActionOrigin::Other);
             }
         }
         None => {}
     }
+}
+
+fn compare_origin(preview: bool) -> ActionOrigin {
+    if preview { ActionOrigin::Other } else { ActionOrigin::ShowChanges }
 }
 
 /// Show changes, or a Preview: the window shows the differences, or the files, of one skill, read by the worker.
@@ -1370,7 +1384,7 @@ fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     }) else {
         return;
     };
-    shell::want(Job::Diff { repo, skill: row.name, preview });
+    shell::want(Job::Diff { repo, skill: row.name, preview }, compare_origin(preview));
     control::scroll_top(p.files);
     control::scroll_top(p.code);
     render(hwnd);
@@ -1380,8 +1394,19 @@ fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     }
 }
 
+pub(super) fn recheck_diff(repo: &str, skill: &str, preview: bool) {
+    with_state(|st| {
+        if let Some(diff) = st.diff.as_mut().filter(|d| d.source.id == repo && d.skill == skill && d.preview == preview) {
+            diff.report = Report::Loading;
+            diff.file = 0;
+            diff.gaps.clear();
+        }
+    });
+}
+
 fn leave_diff(hwnd: HWND) {
     let Some((d, from_card)) = with_state(|st| st.diff.take().map(|d| (d, st.from_card))).flatten() else { return };
+    shell::dismiss_diff();
     render(hwnd);
     focus_skill(hwnd, &d.source.id, &d.skill, from_card);
 }
@@ -1434,33 +1459,17 @@ fn diff_action(hwnd: HWND, index: usize) {
     leave_diff(hwnd);
     if still_offers(&repo, &skill, action) {
         if let Some(how) = action.resolution() {
-            shell::want(Job::Resolve { repo: repo.id, skill, how });
+            shell::want(Job::Resolve { repo: repo.id, skill, how }, ActionOrigin::Resolve);
         }
     }
 }
 
-fn save_token(hwnd: HWND) {
-    let question = Ask {
-        heading: "Save a GitHub token".to_string(),
-        text: "It is kept in Windows Credential Manager and used automatically when a repository can’t be read without it, \
-               or when GitHub limits app update checks. Read access to contents is enough."
-            .to_string(),
-        field: Some(Field::Secret { label: "Token".to_string(), hint: "Paste a personal access token. It is hidden as you type.".to_string() }),
-        ok: "Save".to_string(),
-        ..Ask::default()
-    };
-    let Some(secret) = dialogs::ask(hwnd, question).and_then(|reply| reply.secret) else { return };
-    let saved = cred::write_token(secret.expose());
-    drop(secret);
-    match saved {
-        Ok(()) => {
-            with_state(|st| st.token_saved = true);
-            // Repositories that could not be read may be readable now.
-            shell::want(Job::Check(None));
-        }
-        Err(e) => shell::tell(format!("The token could not be saved: {e}")),
+pub(super) fn refresh_token_state() {
+    if is_open() {
+        let saved = cred::has_token();
+        with_state(|st| st.token_saved = saved);
+        refresh();
     }
-    refresh();
 }
 
 fn delete_token(hwnd: HWND) {
@@ -1474,11 +1483,15 @@ fn delete_token(hwnd: HWND) {
         return;
     }
     match cred::delete_token() {
-        Ok(_) => shell::tell("Your saved GitHub token is deleted.".to_string()),
+        Ok(removed) => {
+            if removed {
+                shell::credentials_changed();
+            }
+            shell::tell("Your saved GitHub token is deleted.".to_string());
+        }
         Err(e) => shell::tell(format!("The token could not be deleted: {e}")),
     }
-    with_state(|st| st.token_saved = cred::has_token());
-    refresh();
+    refresh_token_state();
 }
 
 fn open_skills_folder() {
@@ -1590,11 +1603,11 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
         (Hit::Gap(r), _) => open_gap(hwnd, r),
         (Hit::DiffAction(k), _) => diff_action(hwnd, k),
         (Hit::AppUpdate(action), _) => {
-            shell::want(Job::AppUpdate(action));
+            shell::want(Job::AppUpdate(action), ActionOrigin::Other);
         }
         (Hit::Other(n), _) => match n {
             id::SYNC => {
-                shell::want(Job::Check(None));
+                shell::want(Job::Check(None), ActionOrigin::WindowSyncNow);
             }
             id::NAV_ADD | id::WELCOME_ADD => add(hwnd, with_state(|st| st.retry_add_form.clone().unwrap_or_default()).unwrap_or_default()),
             id::RETRY_SOURCE => {
@@ -1634,7 +1647,7 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             id::MORE => more(hwnd, ctl),
             id::SYNC_SOURCE => {
                 if let Some(id) = shown_check_id() {
-                    shell::want(Job::check_source(id));
+                    shell::want(Job::check_source(id), ActionOrigin::WindowSyncNow);
                 }
             }
             id::ENABLED => set_enabled(ctl),
@@ -1649,12 +1662,22 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             n if n == id::GLOBAL_REPO_ITEMS || (id::GLOBAL_TYPE..id::GLOBAL_TYPE + 4).contains(&n) => global_switch(hwnd, n, ctl),
             id::RETRY => {
                 if let Some(source) = shown_source(|s, _| s.id.clone()) {
-                    shell::want(Job::check_source(source));
+                    shell::want(Job::check_source(source), ActionOrigin::SourceTryAgain);
                 }
             }
             id::OPEN_SKILLS => open_skills_folder(),
             id::OPEN_BACKUPS => open_backups(),
-            id::SAVE_TOKEN => save_token(hwnd),
+            id::SIGN_IN_PREVIEW => {
+                if let Some(ticket) = current_draft().map(|draft| draft.input.ticket) {
+                    shell::sign_in(hwnd, SignInFrom::Draft(ticket));
+                }
+            }
+            id::SIGN_IN_SOURCE => {
+                if let Some(source) = shown_source(|source, _| source.id.clone()) {
+                    shell::sign_in(hwnd, SignInFrom::Source(&source));
+                }
+            }
+            id::SIGN_IN_SETTINGS => shell::sign_in(hwnd, SignInFrom::Settings),
             id::DELETE_TOKEN => delete_token(hwnd),
             id::BACK => leave_diff(hwnd),
             _ => {}
@@ -1709,6 +1732,7 @@ fn on_theme(hwnd: HWND) {
 
 fn on_destroyed(hwnd: HWND) {
     shell::dismiss_source();
+    shell::dismiss_diff();
     unsafe { KillTimer(hwnd, TIMER_REFRESH) };
     finish_split_drag();
     let state = STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.take()));
@@ -1793,6 +1817,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signin_app_only_attributes_show_changes_to_a_remote_comparison() {
+        assert_eq!(compare_origin(false), ActionOrigin::ShowChanges);
+        assert_eq!(compare_origin(true), ActionOrigin::Other, "a preview of installed files does not read GitHub");
+    }
 
     #[test]
     fn an_empty_folder_list_is_taken_as_none_but_an_empty_location_is_refused() {

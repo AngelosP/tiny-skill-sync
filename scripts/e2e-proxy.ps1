@@ -1,8 +1,8 @@
 # A small web server on this computer for the live scripts. The app is pointed at it (TSS_API_BASE and TSS_RAW_BASE);
-# it passes every request on to GitHub, writes down what GitHub answered, and, when told to, misbehaves the way a bad
-# network, a bad token or a bad day at GitHub would. Dot-source it after e2e-lib.ps1.
+# it can forward requests to GitHub and simulate failures. The separate sign-in fixture never forwards anything.
+# Dot-source it after e2e-lib.ps1.
 #
-# It never writes down the token: the log only says whether a request carried one.
+# It never writes down the token: the sign-in log only says whether a header was present and matched the canary.
 # Works in Windows PowerShell 5.1 and PowerShell 7. Listens on 127.0.0.1 only, so nothing else can reach it.
 
 Add-Type -TypeDefinition @'
@@ -10,7 +10,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 public sealed class TssProxy {
@@ -20,6 +22,15 @@ public sealed class TssProxy {
     readonly List<string> log = new List<string>();
     readonly object gate = new object();
     readonly int port;
+    readonly string signInBearer;
+    string alternateSignInBearer;
+
+    public const string SignInRepo = "octocat/private-skills";
+    public const string SignInSkill = "wizard-skill/SKILL.md";
+    const string SignInCommit = "1111111111111111111111111111111111111111";
+    const string SignInTree = "2222222222222222222222222222222222222222";
+    const string SignInSkillText = "---\nname: wizard-skill\ndescription: A sign-in fixture.\n---\nUse this fixture to check sign-in.\n";
+    const string SignInETag = "\"signin-fixture\"";
 
     public TssProxy(int port) {
         this.port = port;
@@ -30,9 +41,25 @@ public sealed class TssProxy {
         listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
     }
 
+    // This constructor locks the listener to canned answers, even for unknown routes and paths.
+    public TssProxy(int port, string canary) : this(port) {
+        if (canary == null || !Regex.IsMatch(canary, @"\Aghp_[A-Za-z]{36}\z"))
+            throw new ArgumentException("Sign-in mode needs a generated canary.");
+        signInBearer = "Bearer " + canary;
+    }
+
     public int Port { get { return port; } }
+    public bool SignInOnly { get { return signInBearer != null; } }
     public string ApiBase { get { return "http://127.0.0.1:" + port + "/api"; } }
     public string RawBase { get { return "http://127.0.0.1:" + port + "/raw"; } }
+
+    // Accept or revoke a second canary without changing the fake gh sign-in.
+    public void SetSignInAlternateCanary(string canary) {
+        if (!SignInOnly) throw new InvalidOperationException("Only the offline sign-in fixture can accept a canary.");
+        if (!string.IsNullOrEmpty(canary) && !Regex.IsMatch(canary, @"\Aghp_[A-Za-z]{36}\z"))
+            throw new ArgumentException("Sign-in mode needs a generated canary.");
+        lock (gate) { alternateSignInBearer = string.IsNullOrEmpty(canary) ? null : "Bearer " + canary; }
+    }
 
     public void Start() {
         listener.Start();
@@ -48,6 +75,7 @@ public sealed class TssProxy {
     // route: "api", "raw" or "both". mode: pass | close | hang[:MS] | slow:MS | 401 | 403 | limit | 429 | 404 | 500 | 503
     // | garbage | redirect | empty-tree[:FOLDER] | truncated | corrupt | badauth | freeze[:TEXT]
     public void SetMode(string route, string mode) {
+        if (signInBearer != null) throw new InvalidOperationException("The sign-in proxy cannot change modes.");
         lock (gate) {
             if (route == "both" || route == "api") modes["api"] = mode;
             if (route == "both" || route == "raw") modes["raw"] = mode;
@@ -67,6 +95,7 @@ public sealed class TssProxy {
     }
 
     void Handle(HttpListenerContext ctx) {
+        if (signInBearer != null) { HandleSignIn(ctx); return; }
         DateTime started = DateTime.Now;
         HttpListenerRequest rq = ctx.Request;
         string url = rq.RawUrl;
@@ -95,6 +124,62 @@ public sealed class TssProxy {
             hasAuth ? "yes" : "no",
             (int)(DateTime.Now - started).TotalMilliseconds);
         lock (gate) { log.Add(line); }
+    }
+
+    void HandleSignIn(HttpListenerContext ctx) {
+        string auth = ctx.Request.Headers["Authorization"];
+        bool matches = String.Equals(auth, signInBearer, StringComparison.Ordinal);
+        bool allowed;
+        lock (gate) { allowed = matches || (auth != null && String.Equals(auth, alternateSignInBearer, StringComparison.Ordinal)); }
+        string endpoint = "unknown";
+        string outcome = "reply failed";
+        try { outcome = RespondSignIn(ctx, auth != null, allowed, out endpoint); }
+        catch (Exception) { try { ctx.Response.Abort(); } catch (Exception) { } }
+        // Never echo a caller's URL, headers or exception text; they could contain the canary too.
+        string line = String.Format("signin {0} -> {1} | auth={2} canary={3}", endpoint, outcome,
+            auth == null ? "no" : "yes", matches ? "yes" : "no");
+        lock (gate) { log.Add(line); }
+    }
+
+    string RespondSignIn(HttpListenerContext ctx, bool hasAuth, bool allowed, out string endpoint) {
+        string path = Uri.UnescapeDataString(ctx.Request.Url.AbsolutePath);
+        string repo = "/api/repos/" + SignInRepo;
+        string tail = path.StartsWith(repo + "/", StringComparison.Ordinal) ? path.Substring(repo.Length) : "";
+        string raw = "/raw/" + SignInRepo + "/" + SignInCommit + "/" + SignInSkill;
+        endpoint = path == "/api/user" ? "viewer" : path == repo ? "repository" : path == raw ? "file" :
+            tail == "/commits/main" || tail == "/commits/HEAD" ? "commit" :
+            tail == "/git/trees/main:" || tail == "/git/trees/HEAD:" || tail == "/git/trees/" + SignInCommit + ":" ? "tree" :
+            tail == "/git/matching-refs/heads/main" ? "branch" : "unknown";
+        const string json = "application/json";
+        const string missing = "{\"message\":\"Not Found\"}";
+        if (!allowed) {
+            if (hasAuth || endpoint == "viewer") return Reply(ctx, 401, "{\"message\":\"Bad credentials\"}", null, json);
+            return Reply(ctx, 404, missing, null, json);
+        }
+        if (ctx.Request.HttpMethod != "GET") return Reply(ctx, 405, "{}", null, json);
+        switch (endpoint) {
+            case "viewer": return Reply(ctx, 200, "{\"login\":\"octocat\"}", null, json);
+            case "repository": return Reply(ctx, 200, "{\"default_branch\":\"main\"}", null, json);
+            case "branch": return Reply(ctx, 200, "[{\"ref\":\"refs/heads/main\"}]", null, json);
+            case "commit": return Reply(ctx, 200, SignInCommit, null, "text/plain");
+            case "file": return Reply(ctx, 200, SignInSkillText, null, "text/plain");
+            case "tree":
+                if (ctx.Request.Headers["If-None-Match"] == SignInETag) return Reply(ctx, 304, "", null, json);
+                return Reply(ctx, 200, SignInListing(), new string[] { "ETag: " + SignInETag }, json);
+            default: return Reply(ctx, 404, missing, null, json);
+        }
+    }
+
+    static string SignInListing() {
+        byte[] body = Encoding.UTF8.GetBytes(SignInSkillText);
+        string blob;
+        using (SHA1 sha = SHA1.Create()) {
+            byte[] data = Encoding.UTF8.GetBytes("blob " + body.Length + "\0" + SignInSkillText);
+            blob = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+        }
+        return "{\"sha\":\"" + SignInTree + "\",\"truncated\":false,\"tree\":[" +
+            "{\"path\":\"wizard-skill\",\"mode\":\"040000\",\"type\":\"tree\",\"sha\":\"3333333333333333333333333333333333333333\"}," +
+            "{\"path\":\"" + SignInSkill + "\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"" + blob + "\",\"size\":" + body.Length + "}]}";
     }
 
     string Respond(HttpListenerContext ctx, string target, string rest, string mode) {
@@ -270,11 +355,13 @@ public sealed class TssProxy {
 }
 '@
 
-# Opens the proxy on a free port of this computer. Stop it with $proxy.Stop().
-function Start-ChaosProxy {
+# Opens the proxy on a free port of this computer. With -SignInCanary it can only serve the local fixture.
+# Stop it with $proxy.Stop().
+function Start-ChaosProxy([string]$SignInCanary) {
     for ($i = 0; $i -lt 30; $i++) {
-        $proxy = New-Object TssProxy (Get-Random -Minimum 20000 -Maximum 40000)
-        try { $proxy.Start(); return $proxy } catch { $last = $_ }
+        $port = Get-Random -Minimum 20000 -Maximum 40000
+        $proxy = if ($PSBoundParameters.ContainsKey('SignInCanary')) { [TssProxy]::new($port, $SignInCanary) } else { [TssProxy]::new($port) }
+        try { $proxy.Start(); return $proxy } catch { $last = $_; $proxy.Stop() }
     }
     throw "Could not open a port for the test proxy: $last"
 }

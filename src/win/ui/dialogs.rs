@@ -1,4 +1,4 @@
-//! A question in a small modal window: a heading, some text, and optionally a text box (plain or hidden), a list,
+//! A question in a small modal window: a heading, some text, and optionally a text box, a list,
 //! choices and a note; then OK and Cancel. [`page::ask`] lays it out and the controls draw it. The text box is a native
 //! edit control over a drawn box, so typing, selecting and pasting work as everywhere else in Windows.
 //!
@@ -14,15 +14,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, HBRUSH, HDC, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::EM_SETSEL;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetDlgItem, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, HWND_TOP, IDCANCEL, IDOK, IsWindow, MB_ICONWARNING, SM_CXVSCROLL, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HWND_TOP, IDCANCEL, IDOK,
+    IsWindow, MB_ICONWARNING, SM_CXVSCROLL, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_SETTINGCHANGE, WM_SIZE, WNDPROC,
+    WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 
 use super::control::{self, BN_CLICKED, CBN_SELENDOK};
@@ -43,12 +42,10 @@ unsafe extern "system" {
 const CLASS: &str = "TinySkillSyncAsk";
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 const EX_STYLE: u32 = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-const PANEL: i32 = 100;
-const EN_SETFOCUS: u32 = 0x100;
-const EN_KILLFOCUS: u32 = 0x200;
-const EN_CHANGE: u32 = 0x300;
-const EM_SETMARGINS: u32 = 0xD3;
-const EC_BOTH: usize = 3;
+pub(super) const PANEL: i32 = 100;
+pub(super) const EN_SETFOCUS: u32 = 0x100;
+pub(super) const EN_KILLFOCUS: u32 = 0x200;
+pub(super) const EN_CHANGE: u32 = 0x300;
 
 /// Says what the text means, or what is wrong with it, for the current choice (0 if there are none).
 pub type Verify = dyn Fn(&str, usize) -> Result<String, String>;
@@ -58,8 +55,6 @@ pub enum Field {
     /// A line of text. `hint` is shown under it while it is empty. OK refuses an empty one unless `empty_ok`, where
     /// empty means none.
     Text { label: String, hint: String, initial: String, check: Option<Check>, empty_ok: bool },
-    /// A hidden line, such as a token. OK refuses an empty one.
-    Secret { label: String, hint: String },
 }
 
 /// Whether OK takes a text field's trimmed text: an empty one only where it means none, any other only when its check,
@@ -90,10 +85,8 @@ pub struct Ask {
 pub struct Reply {
     /// Index into [`Ask::choices`]; 0 when there were none.
     pub choice: usize,
-    /// The text box's text, trimmed; empty when there was none or it was hidden.
+    /// The text box's text, trimmed; empty when there was none.
     pub text: String,
-    /// The hidden text, trimmed, for a [`Field::Secret`].
-    pub secret: Option<Secret>,
     /// The list entry chosen.
     pub combo: String,
 }
@@ -101,7 +94,6 @@ pub struct Reply {
 struct State {
     q: Question,
     edit: HWND,
-    secret: bool,
     /// The hint while the text box is empty.
     plain: String,
     check: Option<Check>,
@@ -123,7 +115,12 @@ pub fn active() -> HWND {
     OPEN.with(Cell::get)
 }
 
-fn dpi_of(hwnd: HWND) -> u32 {
+/// Register the open question with the common message pump for Tab, Enter and Escape.
+pub(super) fn set_active(hwnd: HWND) {
+    OPEN.with(|o| o.set(hwnd));
+}
+
+pub(super) fn dpi_of(hwnd: HWND) -> u32 {
     match if hwnd.is_null() { 0 } else { unsafe { GetDpiForWindow(hwnd) } } {
         0 => unsafe { GetDpiForSystem() },
         dpi => dpi,
@@ -158,6 +155,30 @@ fn fitted_size(height: i32, dpi: u32, work: RECT) -> [i32; 2] {
     [width, client + frame_height]
 }
 
+/// Makes the common question frame and its empty panel. The caller owns focus, modal lifetime and commands.
+/// Use a distinct class name for a different window procedure: Windows keeps the first procedure registered for a class.
+pub(super) fn make_frame(owner: HWND, class: &str, procedure: WNDPROC, height: i32) -> Option<(HWND, HWND)> {
+    if !register_class(class, procedure, null_mut()) || !control::register() {
+        return None;
+    }
+    let work = work_area(owner);
+    let [x, y, w, h] = centered(work, owner, fitted_size(height, dpi_of(owner), work));
+    let hwnd = unsafe {
+        CreateWindowExW(EX_STYLE, wide(class).as_ptr(), wide(APP_NAME).as_ptr(), STYLE, x, y, w, h, owner, null_mut(), GetModuleHandleW(null()), null())
+    };
+    if hwnd.is_null() {
+        return None;
+    }
+    theme::frame(hwnd);
+    let panel = control::panel(hwnd, PANEL, Role::Card);
+    if panel.is_null() {
+        unsafe { DestroyWindow(hwnd) };
+        return None;
+    }
+    fit_panel(hwnd);
+    Some((hwnd, panel))
+}
+
 /// Asks, and waits for the answer while the app keeps running. `None` when the user cancels, the window is closed,
 /// or another question is already open (that one is brought to the front instead).
 pub fn ask(owner: HWND, a: Ask) -> Option<Reply> {
@@ -166,16 +187,12 @@ pub fn ask(owner: HWND, a: Ask) -> Option<Reply> {
         unsafe { SetForegroundWindow(open) };
         return None;
     }
-    if !register_class(CLASS, Some(proc), null_mut()) || !control::register() {
-        return None;
-    }
-    let (field, plain, initial, secret, check, empty_ok) = match a.field {
+    let (field, plain, initial, check, empty_ok) = match a.field {
         Some(Field::Text { label, hint, initial, check, empty_ok }) => {
             let shown = hint_of(&initial, &hint, check.as_deref(), 0);
-            (Some((label, shown)), hint, initial, false, check, empty_ok)
+            (Some((label, shown)), hint, initial, check, empty_ok)
         }
-        Some(Field::Secret { label, hint }) => (Some((label, Hint::Plain(hint.clone()))), hint, String::new(), true, None, false),
-        None => (None, String::new(), String::new(), false, None, false),
+        None => (None, String::new(), String::new(), None, false),
     };
     let has_field = field.is_some();
     let q = Question {
@@ -193,20 +210,10 @@ pub fn ask(owner: HWND, a: Ask) -> Option<Reply> {
     // Made where it will roughly end up, so it starts on the right monitor and DPI; sized again once it is there.
     let dpi = dpi_of(owner);
     let height = page::ask(&q, &|t: &str, f: Font, w: i32| paint::measure(t, f, w, dpi)).0.height;
-    let work = work_area(owner);
-    let [x, y, w, h] = centered(work, owner, fitted_size(height, dpi, work));
-    let hwnd = unsafe {
-        CreateWindowExW(EX_STYLE, wide(CLASS).as_ptr(), wide(APP_NAME).as_ptr(), STYLE, x, y, w, h, owner, null_mut(), GetModuleHandleW(null()), null())
-    };
-    if hwnd.is_null() {
-        return None;
-    }
-    theme::frame(hwnd);
-    let panel = control::panel(hwnd, PANEL, Role::Card);
-    fit_panel(hwnd);
-    let edit = if has_field { make_edit(panel, &initial, secret, dpi_of(hwnd)) } else { null_mut() };
-    STATE.with(|s| *s.borrow_mut() = Some(State { q, edit, secret, plain, check, empty_ok, done: false, reply: None }));
-    OPEN.with(|o| o.set(hwnd));
+    let (hwnd, panel) = make_frame(owner, CLASS, Some(proc), height)?;
+    let edit = if has_field { control::make_edit(panel, ask_id::EDIT, [0; 4], &initial, false, dpi_of(hwnd)) } else { null_mut() };
+    STATE.with(|s| *s.borrow_mut() = Some(State { q, edit, plain, check, empty_ok, done: false, reply: None }));
+    set_active(hwnd);
     update(hwnd);
     control::hide_cues(hwnd);
     let focus = [edit, control::child(panel, ask_id::CHOICE), control::child(panel, ask_id::OK)].into_iter().find(|h| !h.is_null()).unwrap_or(hwnd);
@@ -234,51 +241,16 @@ pub fn ask(owner: HWND, a: Ask) -> Option<Reply> {
             DestroyWindow(hwnd);
         }
     }
-    OPEN.with(|o| o.set(null_mut()));
+    set_active(null_mut());
     let state = STATE.with(|s| s.borrow_mut().take());
-    let (brush, _) = BRUSH.with(|b| b.replace((null_mut(), 0)));
-    if !brush.is_null() {
-        unsafe { DeleteObject(brush) };
-    }
+    release_edit_brush();
     if !owner.is_null() && unsafe { IsWindow(owner) } != 0 {
         unsafe { SetForegroundWindow(owner) };
     }
     state.and_then(|s| s.reply)
 }
 
-fn make_edit(panel: HWND, initial: &str, secret: bool, dpi: u32) -> HWND {
-    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | if secret { ES_PASSWORD as u32 } else { 0 };
-    let edit = unsafe {
-        CreateWindowExW(
-            0,
-            wide("EDIT").as_ptr(),
-            wide(initial).as_ptr(),
-            style,
-            0,
-            0,
-            0,
-            0,
-            panel,
-            ask_id::EDIT as usize as HMENU,
-            GetModuleHandleW(null()),
-            null(),
-        )
-    };
-    if !edit.is_null() {
-        unsafe { SendMessageW(edit, EM_LIMITTEXT, 4096, 0) };
-        set_font(edit, dpi);
-    }
-    edit
-}
-
-fn set_font(edit: HWND, dpi: u32) {
-    unsafe {
-        SendMessageW(edit, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1);
-        SendMessageW(edit, EM_SETMARGINS, EC_BOTH, 0);
-    }
-}
-
-fn fit_panel(hwnd: HWND) {
+pub(super) fn fit_panel(hwnd: HWND) {
     let mut rc: RECT = unsafe { zeroed() };
     unsafe {
         GetClientRect(hwnd, &mut rc);
@@ -291,14 +263,7 @@ fn update(hwnd: HWND) {
     let Some((q, edit)) = STATE.with(|s| s.try_borrow().ok()?.as_ref().filter(|s| !s.done).map(|s| (s.q.clone(), s.edit))) else { return };
     let dpi = dpi_of(hwnd);
     let (surface, edit_at) = page::ask(&q, &|t: &str, f: Font, w: i32| paint::measure(t, f, w, dpi));
-    let work = work_area(hwnd);
-    let [w, h] = fitted_size(surface.height, dpi, work);
-    let mut now: RECT = unsafe { zeroed() };
-    unsafe { GetWindowRect(hwnd, &mut now) };
-    let [x, y, w, h] = keep_on_screen(work, [now.left, now.top, w, h]);
-    if [x, y, w, h] != [now.left, now.top, now.right - now.left, now.bottom - now.top] {
-        unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-    }
+    fit_frame(hwnd, surface.height, dpi);
     let panel = unsafe { GetDlgItem(hwnd, PANEL) };
     control::set(panel, surface);
     if let (false, Some(at)) = (edit.is_null(), edit_at) {
@@ -308,6 +273,18 @@ fn update(hwnd: HWND) {
         unsafe { SetWindowPos(edit, HWND_TOP, x, y, w, h, SWP_NOACTIVATE) };
     }
     control::reveal(panel, unsafe { GetFocus() });
+}
+
+/// Resizes a question for the surface being shown, allowing a scroll bar on a short work area.
+pub(super) fn fit_frame(hwnd: HWND, height: i32, dpi: u32) {
+    let work = work_area(hwnd);
+    let [w, h] = fitted_size(height, dpi, work);
+    let mut now: RECT = unsafe { zeroed() };
+    unsafe { GetWindowRect(hwnd, &mut now) };
+    let [x, y, w, h] = keep_on_screen(work, [now.left, now.top, w, h]);
+    if [x, y, w, h] != [now.left, now.top, now.right - now.left, now.bottom - now.top] {
+        unsafe { SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
 }
 
 fn with_state(f: impl FnOnce(&mut State)) {
@@ -328,7 +305,7 @@ fn finish(reply: Option<Reply>) {
 }
 
 /// Reads the hidden field and empties it, so the text does not stay in the control.
-fn take_secret(edit: HWND) -> Secret {
+pub(super) fn take_secret(edit: HWND) -> Secret {
     let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(edit) }.max(0) as usize + 1];
     let got = unsafe { GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
     let text = Secret::new(String::from_utf16_lossy(&buf[..got]));
@@ -347,20 +324,13 @@ fn refuse(edit: HWND) {
 }
 
 fn accept() {
-    let Some((edit, secret, combo, choice)) =
-        STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| (s.edit, s.secret, s.q.combo.as_ref().map(|c| c.2.clone()).unwrap_or_default(), s.q.choice)))
+    let Some((edit, combo, choice)) =
+        STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| (s.edit, s.q.combo.as_ref().map(|c| c.2.clone()).unwrap_or_default(), s.q.choice)))
     else {
         return;
     };
-    let mut reply = Reply { choice, text: String::new(), secret: None, combo };
-    if !edit.is_null() && secret {
-        let text = take_secret(edit);
-        if text.expose().trim().is_empty() {
-            refuse(edit);
-            return;
-        }
-        reply.secret = Some(Secret::new(text.expose().trim()));
-    } else if !edit.is_null() {
+    let mut reply = Reply { choice, text: String::new(), combo };
+    if !edit.is_null() {
         let text = text_of(edit).trim().to_string();
         let taken = STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| accepts(&text, s.empty_ok, s.check.as_deref(), choice))).unwrap_or(!text.is_empty());
         if !taken {
@@ -388,9 +358,25 @@ fn brush(argb: u32) -> HBRUSH {
     })
 }
 
+/// `WM_CTLCOLOREDIT` (or `WM_CTLCOLORSTATIC` when disabled) for a native edit over its painted box.
+pub(super) fn edit_color(edit: HWND, dc: HDC) -> LRESULT {
+    let bg = theme::color(theme::edit_fill(unsafe { GetFocus() } == edit));
+    unsafe {
+        SetTextColor(dc, theme::colorref(theme::color(Role::Text)));
+        SetBkColor(dc, theme::colorref(bg));
+    }
+    brush(bg) as LRESULT
+}
+
+pub(super) fn release_edit_brush() {
+    let (brush, _) = BRUSH.with(|b| b.replace((null_mut(), 0)));
+    if !brush.is_null() {
+        unsafe { DeleteObject(brush) };
+    }
+}
+
 fn refresh_hint(s: &mut State) -> bool {
-    // Never read hidden text until OK.
-    let Some((_, shown)) = s.q.field.as_mut().filter(|_| !s.secret) else { return false };
+    let Some((_, shown)) = s.q.field.as_mut() else { return false };
     let hint = hint_of(&text_of(s.edit), &s.plain, s.check.as_deref(), s.q.choice);
     if *shown == hint {
         return false;
@@ -442,15 +428,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             on_command(hwnd, wp, lp);
             0
         }
-        WM_CTLCOLOREDIT => {
-            let dc = wp as HDC;
-            let bg = theme::color(if unsafe { GetFocus() } == lp as HWND { Role::Card } else { Role::Ctl });
-            unsafe {
-                SetTextColor(dc, theme::colorref(theme::color(Role::Text)));
-                SetBkColor(dc, theme::colorref(bg));
-            }
-            brush(bg) as LRESULT
-        }
+        WM_CTLCOLOREDIT => edit_color(lp as HWND, wp as HDC),
         WM_ERASEBKGND => 1,
         WM_SIZE => {
             fit_panel(hwnd);
@@ -469,7 +447,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             unsafe { SetWindowPos(hwnd, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             let edit = STATE.with(|s| s.try_borrow().ok()?.as_ref().map(|s| s.edit)).unwrap_or(null_mut());
             if !edit.is_null() {
-                set_font(edit, (wp & 0xFFFF) as u32);
+                control::edit_font(edit, (wp & 0xFFFF) as u32);
             }
             update(hwnd);
             0

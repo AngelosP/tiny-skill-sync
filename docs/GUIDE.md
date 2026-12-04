@@ -12,8 +12,8 @@ existing copy only after proving it matches upstream history, and never overwrit
 your choice. It removes from your PC only
 what came from GitHub and was later removed there; files you add are yours, and the app does not even show them.
 
-- **Small and quiet.** One exe of about 1.6 MiB, no runtime to install. It starts in about 9 ms, uses about 1 MiB of
-  memory while idle, and does no work at all between checks: no CPU, no disk, no network.
+- **Small and quiet.** The tray app is about 1.8 MiB, with no runtime to install. In benchmarks, its icon appeared in
+  7.8 ms (median). While idle, its working set after trimming was 1.1 MiB, with no CPU, disk or network activity.
 - **Starts with Windows, without slowing it down.** Turn on **Start with Windows** (the app offers it when you add your
   first repository). At sign-in it goes straight to the tray, reads settings on the worker, then waits 30 seconds
   before it looks at your skills or checks GitHub, and then does both at low priority.
@@ -21,8 +21,8 @@ what came from GitHub and was later removed there; files you add are yours, and 
   writes no files, whatever types it holds. This stays true after a restart, even for a source with nothing installed
   yet: it waits its normal interval. The one exception is a source with something waiting for your choice (plugins to
   approve, or a held skill): it is checked once each time the app starts, so the window can show what needs you.
-- **Public and private repositories.** Public ones need nothing. Private ones are read with the GitHub CLI's sign-in
-  (`gh auth login`) or a token saved in Windows Credential Manager, without any setting to turn on.
+- **Public and private repositories.** Public ones need no sign-in. For private ones, the
+  [GitHub sign-in wizard](#private-repositories) helps you use a sign-in you already have or set up a new one.
 - **A tray icon and a window** that shows every repository and skill, says in plain words what needs you, and shows
   line by line what is different between GitHub and your copy of a skill. An open skill also shows its version and
   size, a preview of its files, its folder and its address on GitHub. It follows the Windows light or dark mode.
@@ -101,6 +101,8 @@ allows the same current-or-historical adoption checks.
    https://github.com/anthropics/skills/tree/main/skills
    ```
 
+   The Add source note reads: “Private repositories work automatically once you are signed in to GitHub. Settings shows the ways to sign in.”
+
 4. Review the source page. Its type sections show detected counts, including zero and types set to **Sync off**;
    plugin rows include their declared details. Preview rows have no local status or repair actions, and links use the
    discovered GitHub paths. The **Sync every**, **Keep in sync**, **What to sync** (and each type's switch) and
@@ -113,10 +115,11 @@ allows the same current-or-historical adoption checks.
    inclusion or folder rules refreshes it.
    **Cancel** saves nothing and installs nothing. **Add and keep in sync** saves the source and starts its first check. When
    approvable plugins are present, **Add and approve plugins** is a separate explicit choice; using the regular Add
-   action leaves them waiting for approval. A failed preview offers **Retry** or **Edit location**; a preview with no items to sync
-   offers **Edit location** before it can be added. If a source attempt is rejected (for example, because it is already
-   set up), the next **Add source** attempt keeps the address you entered. Esc does not cancel a save already in
-   progress. The app also asks whether to start with Windows.
+   action leaves them waiting for approval. A failed preview offers **Retry** or **Edit location**, and **Sign in…**
+   if GitHub may need a sign-in. A preview with no items to sync offers **Edit location** before it can be added.
+   If a source attempt is rejected (for example, because it is already set up), the next **Add source** attempt
+   keeps the address you entered. Esc does not cancel a save already in progress. The app also asks whether to
+   start with Windows.
 
 ### Updating the app
 
@@ -443,7 +446,8 @@ number in `window.txt`). Hovering alone does not resize either pane.
 
 - **A source:** its location (with a **Private** label when it is read with your token), the folder and branch, and
   when it was last checked.
-  - When it can't be read, a box says why, with **Try again** and **Open Settings** (where the GitHub sign-in is).
+  - When it can't be read, a box says why and offers **Try again**. It offers **Sign in…** for sign-in problems and
+    rate limits, or **Open Settings** for other errors.
   - **Sync every** sets how often this source syncs: **Default** (the interval in Settings), a common interval, or **Custom…**.
   - **Keep in sync** off pauses it: it is not checked, and nothing it installed is changed.
   - **Sync now**, at the right end of the same card, syncs only this saved source and only the types turned on for it.
@@ -527,8 +531,8 @@ number in `window.txt`). Hovering alone does not resize either pane.
   - **Start with Windows**: a switch, and a line under it that says how it is, also when it was turned off in Task
     Manager or when Windows starts another copy of the app (see [Start with Windows](#start-with-windows)).
   - **Skills folder** and **Backups**, each with **Open**.
-  - **GitHub sign-in for private repositories**: **Save a token…**, and once one is saved, **Replace token…** and
-    **Delete token**.
+  - **GitHub sign-in for private repositories**: **Sign in…** opens the [wizard](#private-repositories).
+    **Delete token** is shown when the app has a saved token.
   - **About**.
 
 Section open/closed choices are remembered separately for each source until the app exits; they are not saved in
@@ -561,25 +565,103 @@ backups; delete them yourself when you no longer need them.
 
 ## Private repositories
 
-There is nothing to turn on. A repository is read without a token first, so a public one never makes the app look for
-a token. When GitHub answers "not found" (the repository may be private) or the limit for requests without a token is
-reached, the app reads it again with your token, and remembers that the repository needs it. Give the app a token in
-one of two ways:
+There is nothing to turn on. The app usually tries a repository without a token first. If GitHub can't find it or
+limits anonymous requests, the app tries again with a token if it has one. It remembers repositories that need a
+sign-in. It uses its own saved token first and falls back to the GitHub CLI's sign-in if nothing is saved.
 
-- Sign in to the GitHub CLI (`gh auth login`). When no token is saved, the app asks `gh auth token` for one. `gh` must
-  be on the `PATH`. The app uses only the token; `gh` makes no requests for it.
-- Or save a token in Settings (**Save a token…**) or with `tss token set`. It is kept in Windows Credential Manager,
-  for your user on this computer only. A fine-grained token with read-only **Contents** access to the repositories is
-  enough. A saved token is used before the GitHub CLI's.
+### When to sign in
 
-Without either, a private repository shows "Can't read this repository" with what to do. To send the token with every
-request to a repository, even the first, add it with `tss add --use-token` (or set `use_token` in `config.json`).
+The wizard can open after an action you just took, such as previewing or adding a private source, using **Sync now**
+in the window, or opening **Show changes**. It can do so if GitHub can't find the repository without a token, refuses
+the token, or denies access. The window must still be in front, the failed request must still be current, and no
+other question or menu can be open. The **Start with Windows** offer takes priority. While the app runs, it only
+opens once for the same source or draft and problem unless your sign-in changes.
 
-The token is read when a check needs it. It is never written to the settings, the state or any message. Sending a token
-also raises GitHub's rate limit: without one, every program on your network shares 60 requests an hour.
+It never opens by itself at startup, during a scheduled or background check, from the tray's **Sync now**, while
+quitting, or from the command line. It also never opens by itself for a network or server error, a plugin approval,
+an offline **Preview** of installed files, a rate limit, a “not found” reply when a token was used, or its own retry.
+For a rate limit or “not found” with a token, you can still open it yourself. If you're already signed in and rate
+limited, wait and try again. If GitHub can't find the repository with your token, check the address and your access.
 
-The app's update check uses the same token only to retry release details once after GitHub limits the request
-without a token; downloads never carry it. Any token works for this.
+For a sign-in problem or rate limit, choose **Sign in…** on the **Preview unavailable** card after an **Add source**
+preview, or beside **Try again** in a saved source's **Can’t read this repository** box. You can always open it from
+**Settings**, under **GitHub sign-in for private repositories**.
+
+### Choose a way to sign in
+
+The wizard has two steps and a confirmation page. Choose a way and select **Next**. The GitHub CLI and Git choices
+are greyed out if the app can't find what they need. Choose **Check again** after installing a tool or changing its
+setup. You can always paste a token or name an environment variable.
+
+On the first page, Tab moves through the available ways and skips greyed-out ones. Space selects the focused way;
+Enter selects it and opens its page.
+
+When you open the wizard with **Sign in…**, focus starts on **Check again**, then moves to the selected way once the
+app finishes checking what's available. If the wizard opens by itself, focus stays on **Check again**. Pressing Enter
+there just checks again; it doesn't start GitHub CLI sign-in. On the GitHub CLI pages, focus moves to the main button
+when it's available. The wizard skips these automatic moves if you navigate or click while waiting.
+
+- **Sign in with the GitHub CLI.** If the GitHub CLI (`gh`) is missing, install it and choose **Check again**, or
+  choose another way. If you're already signed in, check the account shown and choose to use it. If GitHub refuses
+  that sign-in or the account can't see the repository, choose **Sign in again**. If you're signed out, choose
+  **Copy code and open GitHub** and enter the one-time code on GitHub. If the wizard can't copy the code or open
+  your browser, it tells you to go to `github.com/login/device` and type the code yourself. If the code expires,
+  choose **Try again**.
+
+  The GitHub CLI keeps the sign-in; the app doesn't save a copy. This way ignores `GH_TOKEN` and `GITHUB_TOKEN`.
+  If you sign in to the GitHub CLI only through `GH_TOKEN`, choose the environment variable row instead, type
+  `GH_TOKEN` in **Variable name**, and choose **Check and use it** to save it once.
+
+  The app asks the GitHub CLI to leave the clipboard alone (`--clipboard=false`). If the GitHub CLI is too old
+  to know that option and reports `unknown flag: --clipboard`, the app tries once more without it.
+- **Sign in through Git.** You need Git for Windows with Git Credential Manager set up. Choose **Use Git's sign-in**.
+  If Git Credential Manager opens its own window, finish signing in there. If it closes before sign-in finishes,
+  choose **Try again**.
+- **Use an environment variable.** The default name is `GITHUB_TOKEN`. If the first page says **Not set on this PC.
+  You can use another environment variable.**, choose that row and change **Variable name** on the next page. If the
+  app finds nothing, check the name and make sure the variable isn't empty. If you enter something that looks like
+  a token as the name, the wizard refuses it: “That looks like a GitHub token. Use Paste a token instead.”
+
+  The app remembers the name on this PC after a successful save. If it can't remember the name, it tells you and
+  keeps the token. It doesn't change the variable.
+- **Paste a token.** Use **Open the token page on GitHub** to create a fine-grained personal access token. Select the
+  repositories it should read and give it read-only **Contents** access. Paste the whole token into the hidden
+  **Token** field. If it doesn't look like a token, copy it again; nothing has been sent to GitHub. If the token
+  works but can't see the repository, give it access, ask the organization to approve it, or use another sign-in.
+  If GitHub rejects it, check that you copied all of it and that it hasn't expired.
+
+With Git, an environment variable or a pasted token, the page tells you the app will keep its own copy in Windows
+Credential Manager on this PC. Choosing **Use Git's sign-in**, **Check and use it** or **Save and check** is your
+consent. The app takes a one-time copy and checks it with GitHub before saving. If you opened the wizard for a
+repository, the token must also be able to see it. The app doesn't change Git's copy.
+
+### Finish, cancel or delete a saved token
+
+If GitHub stops accepting a saved token, a failure alone doesn't delete it. You can replace it with a verified one.
+If you switch to the GitHub CLI and the saved token was refused or can't see the repository, the wizard tells you
+what it may remove before you confirm. It removes the token only if a fresh check confirms the problem and the
+saved entry still matches the token it just checked. After you confirm, there are three possible results:
+
+- If the token was removed or was already gone, the confirmation page says the GitHub CLI keeps the sign-in and the
+  app saved nothing.
+- If the fresh check no longer finds the problem with the saved token, the app keeps it. The confirmation page says
+  the app still uses it first.
+- If the app can't check or safely remove the token, it stays on the GitHub CLI page and says “Could not remove the
+  saved token. It is still used first.” Choose **Try again** to retry.
+
+Before the confirmation page, use **Not now** if it opened on its own, or **Cancel**, Esc or the close button.
+**Back** returns to the choices. Back and Cancel stop pending work without removing anything on their own; they
+don't undo a change you already approved. To remove the app's saved token yourself, choose **Delete token** in
+Settings and confirm. This doesn't sign you out of the GitHub CLI or Git Credential Manager.
+
+On the confirmation page, **Finish** (or closing the wizard) retries the failed check, preview or comparison if
+it's still current, without opening the wizard again. It never repeats a skill repair or plugin approval for you.
+If you signed in from Settings and a saved source has a sign-in failure, it checks enabled sources without prompting.
+If the repository still can't be read after sign-in, check that the token has read-only **Contents** access to it.
+
+The app never shows tokens, writes them to its settings or puts them in its messages or logs. For the sign-in check,
+the app sends the token only to `api.github.com`. The wizard opens only secure links to `github.com`. The app can
+also use the token to retry release details after an anonymous rate limit; app update downloads never carry it.
 
 ## The command line
 
@@ -620,7 +702,8 @@ confirms only its skills, and confirms nothing for a source that does not sync s
 `--type`. It shows the same preview, then asks you to type `yes`. When its input is not a terminal it refuses unless
 you pass `--yes`. `--preview` shows what was found and saves nothing. Before saving, it reads the location again and
 refuses if anything changed since the preview. Then `tss check ID` installs. Private repositories use the saved token
-or the GitHub CLI sign-in when needed. `--use-token` sends the token for every request.
+or the GitHub CLI sign-in when needed. The command line never opens the sign-in wizard; `tss token set` and
+`tss token clear` still work. `--use-token` sends the token for every request to that repository.
 
 `tss source ID` shows one source: each type's switch ("Skills: Sync on (the default) [ID]"), whether
 repository-specific skills and agents are skipped, and its ignored folders. `default` follows `tss settings`.
@@ -765,11 +848,11 @@ Environment variables, mainly for tests and scripts:
 
 | Variable | Meaning |
 | --- | --- |
-| `TSS_HOME` | Use this folder instead of `%LOCALAPPDATA%\tiny-skill-sync`. One copy of the tray runs per folder. Such a copy keeps its Start with Windows entry under `HKCU\Software\tiny-skill-sync-test`, which Windows does not read. |
+| `TSS_HOME` | Use this folder instead of `%LOCALAPPDATA%\tiny-skill-sync`. One tray copy runs per folder. Its Start with Windows entry is under `HKCU\Software\tiny-skill-sync-test`, which Windows does not read. With a nonempty folder, the copy uses its own Windows Credential Manager entry, `tiny-skill-sync-test:github-token-TAG`, with a tag for that folder. `scripts\dev.ps1 clean` removes test entries. The copy honors `TSS_GH_EXE` and `TSS_GIT_EXE` as tool overrides. |
 | `TSS_SKILLS_DIR` | Use this skills folder, whatever the settings say. |
 | `TSS_AGENTS_DIR`, `TSS_INSTRUCTIONS_DIR` | Explicit disposable destinations for isolated copies syncing either loose-file type. Set them outside the active profile's `.copilot` folder. |
 | `TSS_BENCH_REPORT` | Write timing marks to this file (used by `scripts\bench.ps1`). |
-| `TSS_NO_SAVED_TOKEN` | Skip reading the saved app token (isolated live tests); GitHub CLI sign-in still works. |
+| `TSS_NO_SAVED_TOKEN` | Block reads of any saved app token and prevent writing or deleting the real entry. Direct writes and deletes of disposable test entries are still allowed. See [live checks](../CONTRIBUTING.md#sign-in-isolation). |
 | `TSS_COPILOT_CLI` | Optional full path to `copilot.exe`. Otherwise the app checks `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe` and then absolute folders on `PATH`. |
 | `TSS_API_BASE`, `TSS_RAW_BASE` | Other GitHub addresses (used by the HTTP tests). |
 
@@ -825,12 +908,21 @@ updating and removing a skill, taking over a folder of yours, and **Show changes
 
 ## Measured cost
 
-With mixed sources added (skills, agents, instructions and plugins found in one repository), the tray exe measured
-**1,711,104 bytes** (1.63 MiB), within its 1.70 MiB budget. On the three-skill, five-file public fixture, the tray
-appeared in 7.4 ms median, Settings painted in 36.0 ms median, an unchanged poll used 15.6 ms of CPU (one tick) with no
-file read or written, and ordinary Quit took at most 1.3 ms. Ten idle seconds showed zero CPU, I/O and page faults, with
-a trimmed working set of 1.0 MiB. The
-benchmark suppressed release checks; it does not measure retaining an offered update or installing on a slow share.
+The tray measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and **1.81 MiB (1,901,568 bytes)** with it,
+an increase of 119,808 bytes (117 KiB). The tray budget is 1.90 MiB or less. The command line went from
+1.42 MiB (1,486,848 bytes) to **1.44 MiB (1,515,008 bytes)**. An earlier mixed-sources tray build measured
+1,711,104 bytes (1.63 MiB).
+
+In three runs on the public fixture (three skills, five files), the tray icon appeared in 7.8 ms median in every
+run (95th percentile: 8.7, 8.1 and 8.4 ms). Settings painted in 35.6, 35.7 and 35.3 ms median, and ordinary Quit
+took at most 1.0 ms. Ten idle seconds showed zero CPU, I/O and page faults; the trimmed working set was 1.1 MiB and
+private memory was 1.7 MiB.
+
+Windows counts CPU time in 15.6 ms ticks, so an unchanged poll can show zero to three ticks. It used one tick
+(15.6 ms) in two runs and three ticks (46.9 ms) in the other. The polls read, wrote and changed no files. Eight
+seconds after a poll, the working set was 1.0 MiB and private memory was 2.9 MiB. The 9 threads and 345 handles
+were unchanged from before GitHub sign-in, within budgets of 10 and 350. Every budget row passed in all three runs.
+The benchmark suppressed release checks; it does not measure retaining an offered update or installing on a slow share.
 
 Measured with `scripts\bench.ps1` on a Ryzen 7 5800X3D with Windows 11, files in the cache, real installs of
 [anthropics/skills](https://github.com/anthropics/skills) (19 skills, 442 files) and
@@ -848,14 +940,13 @@ historical adoption; the larger install is an earlier baseline.
 | Window open: working set | 13.6 MiB | 14.4 MiB | 40 MiB |
 | Window closed: working set (trimmed) | 1.5 MiB | 1.5 MiB | 2 MiB |
 | Unchanged check: CPU, file reads and writes | 0 ms, 0, 0 | 16 ms, 0, 0 | 50 ms, 0 |
-| Exe size | 1,057,280 bytes (1.01 MiB) | 0.93 MiB | 1.70 MiB |
+| Exe size | 1,057,280 bytes (1.01 MiB) | 0.93 MiB | 1.90 MiB or less |
 
 Every budget row passed in those earlier runs. The 442-file startup check took 48.2 microseconds per file; an unchanged poll took 438 ms
 wall time and changed no files. The eight-candidate historical quick slice took 11.4 seconds in the live fixture
 check, including an initial install and an older-copy update; its time depends on the network.
 
-Windows counts a process's CPU time in ticks of 15.6 ms, so an unchanged check shows as zero to three ticks (0 to
-47 ms) from run to run. The exe is built for size: in the earlier comparison, building for speed made the 0.89 MiB exe 1.01 MiB,
+The exe is built for size: in the earlier comparison, building for speed made the 0.89 MiB exe 1.01 MiB,
 and hashed files about 13% faster (384 instead of 339 MB/s). A list of 463 skills opens almost as fast
 as one of 19, because only
 the rows within about two screens of what is shown are made at first; the rest are made as you scroll (with a row made
@@ -876,8 +967,13 @@ still runs 30 seconds in (see
 
 Left running for 75 minutes against a test repository with a 5-minute interval and seven upstream changes
 (`scripts\soak.ps1`), the app kept 6 threads and about 340 handles, used 297 ms of CPU in all (0.006 % of one core) and
-ended at 3.2 MiB of private memory. Each change reached the disk within one interval (271 to 306 s). A second run of
-22 minutes gave the same picture: 94 ms of CPU, 3.1 MiB private, changes on disk after 120, 60 and 305 s.
+ended at 3.2 MiB of private memory. The changes reached disk after 271 to 306 s. A second run
+lasted 22 minutes: it used 94 ms of CPU, ended at 3.1 MiB private, and changes reached disk after 120, 60 and 305 s.
+
+A third run used the build with GitHub sign-in. It ran for 25 minutes, checked every 5 minutes, and saw three
+upstream changes. It ended with 6 threads (range 4 to 9), 340 handles (range 328 to 347) and 3.4 MiB of private
+memory (largest 3.5 MiB). It used 203 ms of CPU in all, averaging 0.011 % of one core since warm-up. No files were
+read or written between checks. Changes reached disk after 120, 60 and 305 s. No problems were found.
 
 ## Limitations
 
@@ -913,7 +1009,7 @@ ended at 3.2 MiB of private memory. Each change reached the disk within one inte
   token retry and downloads, connects directly to GitHub; if the network requires a proxy, use the manual ZIP
   upgrade instead.
 - A short network failure turns the icon red until the next successful check.
-- `gh` is found only on the `PATH`; with several `gh` accounts, the active one is used.
+- With several GitHub CLI accounts, the active one is used. Check the account shown in the sign-in wizard.
 - When Windows long paths are off, a folder you add inside a skill whose path is longer than 260 characters cannot be
   read by the app, so the files you added could not be kept with the skill. That skill is then not updated or removed:
   it is held, with "the skill folder could not be read".
@@ -939,6 +1035,8 @@ ended at 3.2 MiB of private memory. Each change reached the disk within one inte
   section controls can be opened with Enter or Space. Most custom-drawn controls do not tell a screen reader what
   kind of control they are. A skill's icons are drawn inside its row, not separate Tab stops. Use Shift+F10 on the
   row to choose an action by name.
+- Screen readers do not automatically announce status or error lines, such as those in the sign-in wizard.
+  Use your screen reader's review keys to read them.
 - Changing the skills folder does not move installed skills (see [Files](#files)). Once more than four other folders
   have been used, the oldest record is forgotten; going back to that folder then works like a damaged `state.json`.
   Two names for one folder that only the disk could tell apart (a short 8.3 name, a mapped drive, a link) count as two

@@ -7,7 +7,8 @@
   runs beside the real one, if any, with its own tray icon. The first start opens the window. Running this
   script again while the sandbox copy runs opens its window.
 
-  The saved GitHub token is shared with the real app: do not use Set or Clear in the sandbox unless you mean it.
+  Each disposable settings folder has its own saved GitHub token in Windows Credential Manager, separate from the
+  real app. The sandbox command-line script still refuses 'token set' and 'token clear'.
 
 .PARAMETER Release
   Run the release build (what users run) instead of the debug build.

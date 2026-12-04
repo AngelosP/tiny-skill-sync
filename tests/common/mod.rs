@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use tiny_skill_sync::reconcile::LocalState;
 use tiny_skill_sync::secret::Secret;
 use tiny_skill_sync::state::State;
 use tiny_skill_sync::tree::{EntryKind, Snapshot, TreeEntry};
+use tiny_skill_sync::win::cred;
 
 /// The time the tests start at (2027-01-15). Tests move it forward by hand.
 pub const T0: i64 = 1_800_000_000;
@@ -31,6 +33,10 @@ pub const T0: i64 = 1_800_000_000;
 // ---------------------------------------------------------------------------------------------------------------------
 // The world: a home folder, a skills folder and the work folder next to it, all deleted when the test ends.
 // ---------------------------------------------------------------------------------------------------------------------
+
+fn require_test_credential_target() {
+    assert!(cred::target() != cred::TOKEN_TARGET, "Integration tests need a disposable TSS_HOME or TSS_TEST_ROOT.");
+}
 
 pub struct World {
     pub root: PathBuf,
@@ -42,6 +48,7 @@ impl World {
     /// Lives in the temp folder, or in the folder named by `TSS_TEST_ROOT` (another drive, a network share) to run the
     /// same tests on a file system that has no change journal.
     pub fn new(name: &str) -> World {
+        require_test_credential_target();
         let base = std::env::var_os("TSS_TEST_ROOT").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = base.join(format!("tss-it-{name}-{}", unique_suffix()));
         let home = root.join("home");
@@ -60,6 +67,7 @@ impl World {
     }
 
     pub fn engine_with(&self, remote: &Arc<FakeRemote>, tokens: &FakeTokens) -> Engine {
+        require_test_credential_target();
         Engine::new(self.paths(), remote.client(), tokens.provider())
     }
 
@@ -193,6 +201,14 @@ fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>, with_dirs:
 // Tokens
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// A disposable, token-shaped value for checks that must not print it.
+pub fn canary_token() -> Secret {
+    let seed = RandomState::new();
+    let mut value = String::from("ghp_");
+    value.extend((0..36).map(|i| char::from(b'a' + (seed.hash_one(i) % 26) as u8)));
+    Secret::new(value)
+}
+
 #[derive(Clone)]
 pub struct FakeTokens {
     value: Option<String>,
@@ -242,6 +258,8 @@ pub struct Calls {
     pub file: usize,
     pub history: usize,
     pub historical_tree: usize,
+    /// Engine's authenticated viewer probes. The candidate itself is not recorded for these calls.
+    pub viewer: usize,
 }
 
 #[derive(Default)]
@@ -255,6 +273,7 @@ struct FakeRepo {
     anonymous_error: Option<RemoteError>,
     tree_error: Option<RemoteError>,
     commit_error: Option<RemoteError>,
+    default_branch_error: Option<RemoteError>,
     history_error: Option<RemoteError>,
     historical_error: Option<RemoteError>,
     file_errors: BTreeMap<String, RemoteError>,
@@ -284,6 +303,7 @@ struct Inner {
     log: Vec<String>,
     tokens: Vec<(String, Option<String>)>,
     chunk: usize,
+    viewer: Option<Result<String, RemoteError>>,
 }
 
 type Hook = Box<dyn FnMut(&str) + Send>;
@@ -301,7 +321,7 @@ fn key(repo: &RepoRef) -> String {
 }
 
 fn not_found(what: &str) -> RemoteError {
-    RemoteError::new(FailureKind::NotFound, format!("{what} was not found"))
+    RemoteError { status: Some(404), ..RemoteError::new(FailureKind::NotFound, format!("{what} was not found")) }
 }
 
 fn listing(files: &BTreeMap<String, Vec<u8>>, folder: &str) -> Option<Vec<TreeEntry>> {
@@ -340,7 +360,7 @@ fn check_access(repo: &FakeRepo, token: Option<&Secret>, what: &str) -> Result<(
     match (&repo.private_token, token) {
         (None, _) => Ok(()),
         (Some(want), Some(t)) if t.expose() == want => Ok(()),
-        (Some(_), Some(_)) => Err(RemoteError::new(FailureKind::Auth, "the token was rejected")),
+        (Some(_), Some(_)) => Err(RemoteError { status: Some(401), ..RemoteError::new(FailureKind::Auth, "the token was rejected") }),
         (Some(_), None) => Err(not_found(what)),
     }
 }
@@ -348,7 +368,7 @@ fn check_access(repo: &FakeRepo, token: Option<&Secret>, what: &str) -> Result<(
 impl FakeRemote {
     pub fn new() -> Arc<FakeRemote> {
         Arc::new(FakeRemote {
-            inner: Mutex::new(Inner { repos: BTreeMap::new(), calls: Calls::default(), log: Vec::new(), tokens: Vec::new(), chunk: 7 }),
+            inner: Mutex::new(Inner { repos: BTreeMap::new(), calls: Calls::default(), log: Vec::new(), tokens: Vec::new(), chunk: 7, viewer: None }),
             hook: Mutex::new(None),
         })
     }
@@ -401,6 +421,11 @@ impl FakeRemote {
         self.seed(repo, STANDARD);
     }
 
+    /// Scripts Engine's viewer probe with a login or a failure, until changed again.
+    pub fn set_viewer(&self, reply: Result<String, RemoteError>) {
+        self.inner.lock().unwrap().viewer = Some(reply);
+    }
+
     /// The branch names the repository has; the first is its default branch. The fake lists the same files on each.
     pub fn set_heads(&self, repo: &str, heads: &[&str]) {
         self.with(repo, |r| r.heads = heads.iter().map(|h| (*h).to_string()).collect());
@@ -427,6 +452,10 @@ impl FakeRemote {
 
     pub fn fail_tree(&self, repo: &str, error: Option<RemoteError>) {
         self.with(repo, |r| r.tree_error = error);
+    }
+
+    pub fn fail_default_branch(&self, repo: &str, error: Option<RemoteError>) {
+        self.with(repo, |r| r.default_branch_error = error);
     }
 
     pub fn fail_commit(&self, repo: &str, error: Option<RemoteError>) {
@@ -513,10 +542,14 @@ impl FakeRemote {
             g.log.push(line.clone());
             g.tokens.push((kind.to_string(), token.map(|t| t.expose().to_string())));
         }
+        self.run_hook(&line);
+    }
+
+    fn run_hook(&self, line: &str) {
         // The hook runs without any lock held, so it may call back into the fake.
         let taken = self.hook.lock().unwrap().take();
         if let Some(mut hook) = taken {
-            hook(&line);
+            hook(line);
             let mut slot = self.hook.lock().unwrap();
             if slot.is_none() {
                 *slot = Some(hook);
@@ -526,6 +559,19 @@ impl FakeRemote {
 }
 
 impl Remote for Client {
+    fn viewer(&self, _token: &Secret, cancel: &AtomicBool) -> Result<String, RemoteError> {
+        {
+            let mut g = self.0.inner.lock().unwrap();
+            g.calls.viewer += 1;
+            g.log.push("viewer".to_owned());
+        }
+        self.0.run_hook("viewer");
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RemoteError::new(FailureKind::Cancelled, "cancelled"));
+        }
+        self.0.inner.lock().unwrap().viewer.clone().unwrap_or_else(|| Err(RemoteError::new(FailureKind::Local, "This fake GitHub client has no viewer reply.")))
+    }
+
     fn history(&self, repo: &RepoRef, pin: &str, rel: &str, page: u32, token: Option<&Secret>, cancel: &AtomicBool) -> Result<Vec<String>, RemoteError> {
         let fake = &self.0;
         fake.note("history", format!("history {}@{pin}:{}:{rel} page {page}", repo.label(), repo.path), token, |c| c.history += 1);
@@ -599,6 +645,9 @@ impl Remote for Client {
         let g = self.0.inner.lock().unwrap();
         let r = g.repos.get(&key(repo)).ok_or_else(|| not_found(&repo.label()))?;
         check_access(r, token, &repo.label())?;
+        if let Some(e) = &r.default_branch_error {
+            return Err(e.clone());
+        }
         Ok(r.heads.first().cloned().unwrap_or_else(|| "main".to_string()))
     }
 

@@ -25,22 +25,26 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CancelWaitableTimer, CreateMutexW, CreateWaitableTimerW, GetCurrentThread, INFINITE, SetThreadPriority, SetWaitableTimer, Sleep,
+    CancelWaitableTimer, CreateMutexW, CreateWaitableTimerW, GetCurrentThread, GetCurrentThreadId, INFINITE, SetThreadPriority, SetWaitableTimer, Sleep,
     THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 use windows_sys::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetWindowThreadProcessId, IDCANCEL, IsChild, IsDialogMessageW, KillTimer, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE,
-    MessageBoxW, MsgWaitForMultipleObjectsEx, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IDCANCEL, IsChild,
+    IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, MessageBoxW,
+    MsgWaitForMultipleObjectsEx, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
     RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
     WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT,
     WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::page::{self, Note};
-use super::{bench, dialogs, register_class, sentence, tray, trim_memory, window};
-use crate::app::{App, Done, Job, Order, SettingsSource, Shown, SourceDraft, UpdateState, perform_with_updates};
+use super::{bench, dialogs, github_auth_wizard, register_class, sentence, tray, trim_memory, window};
+use crate::app::{
+    App, Done, Job, Order, SettingsSource, Shown, SignInCandidate, SignInCompletion, SignInRecheck, SignInTarget, SignInUi, SignInUiFacts, SourceDraft,
+    UpdateState, after_sign_in, perform_with_updates, shown_sign_in_key,
+};
 use crate::autostart::BACKGROUND;
 use crate::board::{APP_NAME, Level, SourceView, span};
 use crate::cli::{Host, SystemHost};
@@ -48,6 +52,7 @@ use crate::config::{CONFIG_FILE, Config, Paths, instance_tag};
 use crate::engine::{Engine, EngineError, Stamp, stamp_of};
 use crate::interval::{Interval, UnixSecs, now_secs};
 use crate::replacement::VerifiedTray;
+use crate::signin::{ActionOrigin, AutoOpenKey, Opened};
 use crate::sources::{GlobalSettings, SourceConfig};
 use crate::win::{proc, wide, wide_os};
 
@@ -756,13 +761,20 @@ pub fn dismiss_source() {
         s.app.dismiss_source();
     });
 }
-/// The differences of a skill the worker read since this was last asked.
+/// The differences of a skill the worker read for the comparison still on screen.
 pub fn take_diff() -> Option<Shown> {
-    with_shell(|s| s.diff.take()).flatten()
+    with_shell(|s| s.diff.take().filter(|shown| s.app.diff_is_current(shown))).flatten()
+}
+
+pub(super) fn dismiss_diff() {
+    with_shell(|s| {
+        s.diff = None;
+        s.app.dismiss_diff();
+    });
 }
 
 /// The user asked for a job. Whatever they were told about the last one gives way to it.
-pub fn want(job: Job) -> bool {
+pub fn want(job: Job, origin: ActionOrigin) -> bool {
     let queued = with_shell(|s| {
         s.feedback = None;
         if matches!(job, Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::Remove { .. })
@@ -770,10 +782,100 @@ pub fn want(job: Job) -> bool {
         {
             s.cancel.store(true, Ordering::Relaxed);
         }
-        s.app.want(job)
+        s.app.want_from(job, origin)
     });
     kick();
     queued.unwrap_or(false)
+}
+
+pub(super) enum SignInFrom<'a> {
+    Draft(u64),
+    Source(&'a str),
+    Settings,
+}
+
+pub(super) fn sign_in(owner: HWND, from: SignInFrom<'_>) {
+    let Some(candidate) = with_shell(|s| match from {
+        SignInFrom::Draft(ticket) => s.app.draft_sign_in(ticket),
+        SignInFrom::Source(id) => s.app.source_sign_in(id),
+        SignInFrom::Settings => None,
+    }) else {
+        return;
+    };
+    if candidate.is_some() || matches!(from, SignInFrom::Settings) {
+        run_sign_in(owner, candidate.as_ref(), None);
+    }
+}
+
+pub(super) fn credentials_changed() {
+    with_shell(|s| s.app.credentials_changed());
+}
+
+fn leaving() -> bool {
+    SHUT_DOWN.with(Cell::get) || ENDING.with(Cell::get)
+}
+
+fn sign_in_window_facts(owner: HWND) -> SignInUiFacts {
+    let window_open = !owner.is_null();
+    let visible = window_open && unsafe { IsWindowVisible(owner) != 0 };
+    let minimized = visible && unsafe { IsIconic(owner) != 0 };
+    let foreground_is_owner = visible && !minimized && unsafe { GetForegroundWindow() == owner };
+    SignInUiFacts { window_open, visible, minimized, foreground_is_owner, ..SignInUiFacts::default() }
+}
+
+fn try_auto_sign_in(candidate: &SignInCandidate, startup_offer_open_or_pending: bool) {
+    let mut owner = null_mut();
+    let Some(ui) = SignInUi::for_auto_open(leaving(), || {
+        owner = window::window();
+        let dialog_open = !dialogs::active().is_null();
+        SignInUiFacts { dialog_open, menu_open: !dialog_open && menu_open(), startup_offer_open_or_pending, ..sign_in_window_facts(owner) }
+    }) else {
+        return;
+    };
+    let Some(Ok(key)) = with_shell(|s| s.app.auto_open_sign_in(candidate, ui)) else { return };
+    if sign_in_window_facts(owner).window_in_front() {
+        run_sign_in(owner, Some(candidate), Some(key));
+    }
+}
+
+fn run_sign_in(owner: HWND, candidate: Option<&SignInCandidate>, auto_key: Option<AutoOpenKey<SignInTarget>>) {
+    if leaving() || owner.is_null() || owner != window::window() {
+        return;
+    }
+    let opened = if auto_key.is_some() { Opened::ByItself } else { Opened::ByButton };
+    let outcome = github_auth_wizard::run(owner, github_auth_wizard::Request { need: candidate.map(|c| c.need.clone()), opened });
+    let result =
+        SignInCompletion { signed_in: outcome.signed_in, token_saved: outcome.token_saved, token_removed: outcome.token_removed, recheck: outcome.recheck };
+    let (changed, recheck) = after_sign_in(result, candidate.is_some());
+    let next = with_shell(|s| {
+        if let Some(key) = shown_sign_in_key(auto_key, outcome.shown) {
+            s.app.sign_in_auto_opened(key);
+        }
+        if changed {
+            s.app.credentials_changed();
+        }
+        if leaving() {
+            return None;
+        }
+        let next = match recheck? {
+            SignInRecheck::FailedJob => s.app.recheck_after_sign_in(candidate),
+            SignInRecheck::Settings => s.app.recheck_after_sign_in(None),
+        };
+        if next.is_some() {
+            s.feedback = None;
+        }
+        next
+    })
+    .flatten();
+    if let Some(Job::Diff { repo, skill, preview }) = &next {
+        window::recheck_diff(repo, skill, *preview);
+    }
+    if outcome.shown {
+        window::refresh_token_state();
+    }
+    if next.is_some() {
+        kick();
+    }
 }
 
 /// Shows `text` on the status line until the next thing the user asks for.
@@ -1109,6 +1211,17 @@ fn install_allowed(explicit_quit: bool, flushed: bool, saves_ok: bool, settings_
     explicit_quit && flushed && saves_ok && !settings_error
 }
 
+pub(super) fn menu_open() -> bool {
+    if MENU_OPEN.with(Cell::get) {
+        return true;
+    }
+    // Native menus also run a message loop, including the control layer's combos and row menus.
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let read = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) } != 0;
+    !read || info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE) != 0
+}
+
 fn show_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let menu = CreatePopupMenu();
@@ -1222,13 +1335,13 @@ fn on_tray(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
 }
 
 /// Opens the window, or brings it to the front. Someone is looking, so nothing waits for sign-in to settle.
-fn open_window() {
+fn open_window() -> bool {
     with_shell(|s| {
         s.app.user_here();
     });
     kick();
     window::open();
-    window::offer_startup_once();
+    window::offer_startup_once()
 }
 
 fn on_command(hwnd: HWND, id: usize) {
@@ -1243,9 +1356,11 @@ fn on_command(hwnd: HWND, id: usize) {
         CMD_SETTINGS if !ask.is_null() => unsafe {
             SetForegroundWindow(ask);
         },
-        CMD_SETTINGS => open_window(),
+        CMD_SETTINGS => {
+            open_window();
+        }
         CMD_CHECK => {
-            want(Job::Check(None));
+            want(Job::Check(None), ActionOrigin::TraySyncNow);
         }
         // The question is answered "cancel" first; then quitting is asked for again.
         CMD_QUIT if !ask.is_null() => unsafe {
@@ -1258,32 +1373,48 @@ fn on_command(hwnd: HWND, id: usize) {
         #[cfg(debug_assertions)]
         CMD_TEST_RESTART | CMD_TEST_RESTART_WRONG => {
             crate::updater::TEST_RESTART.store(if id == CMD_TEST_RESTART { 1 } else { 2 }, Ordering::Release);
-            want(Job::AppUpdate(crate::updater::Action::Install));
+            want(Job::AppUpdate(crate::updater::Action::Install), ActionOrigin::Other);
         }
         _ => {}
     }
+}
+
+/// `Some(true)` opens the first window, `Some(false)` considers the startup offer, and `None` does neither.
+fn initial_window_action(pending: &mut bool, leaving: bool) -> Option<bool> {
+    (!leaving).then(|| std::mem::take(pending))
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_KICK => on_kick(),
         WM_WORKER => {
-            let open_window_after_initial = with_shell(|s| {
+            let drained = with_shell(|s| {
                 while let Ok(done) = s.done.try_recv() {
                     s.on_done(done);
                 }
-                std::mem::take(&mut s.open_after_initial)
             });
             if restart(hwnd) {
                 return 0;
             }
-            if open_window_after_initial == Some(true) {
-                open_window();
-            } else if open_window_after_initial.is_none() {
+            if drained.is_none() {
                 unsafe { PostMessageW(hwnd, WM_WORKER, 0, 0) };
+                kick();
+                return 0;
             }
-            window::offer_startup_once();
+            let Some((candidate, initial_window)) =
+                with_shell(|s| (s.app.take_sign_in_candidate(), initial_window_action(&mut s.open_after_initial, leaving())))
+            else {
+                return 0;
+            };
+            let offer_has_priority = match initial_window {
+                Some(true) => open_window(),
+                Some(false) => window::offer_startup_once(),
+                None => false,
+            };
             kick();
+            if let Some(candidate) = candidate {
+                try_auto_sign_in(&candidate, offer_has_priority);
+            }
         }
         tray::WM_TRAY => on_tray(hwnd, wp, lp),
         WM_COMMAND => on_command(hwnd, wp & 0xFFFF),
@@ -1316,8 +1447,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if wp != 0 {
                 stop_handoff();
                 shutdown(false);
-            } else {
-                ENDING.with(|e| e.set(false));
+            } else if ENDING.with(|ending| ending.replace(false)) && !leaving() && with_shell(|s| s.open_after_initial).unwrap_or(true) {
+                // The worker may already be idle. Give its pending window the same chance to open as a fresh reply.
+                unsafe { PostMessageW(hwnd, WM_WORKER, 0, 0) };
             }
         }
         WM_CLOSE => {
@@ -1344,6 +1476,27 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signin_auto_open_stops_on_quit_or_session_end() {
+        for (quit, ending, expected) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+            let was_quitting = SHUT_DOWN.replace(quit);
+            let was_ending = ENDING.replace(ending);
+            let actual = leaving();
+            SHUT_DOWN.set(was_quitting);
+            ENDING.set(was_ending);
+            assert_eq!(actual, expected, "quitting: {quit}, ending the session: {ending}");
+        }
+    }
+
+    #[test]
+    fn cancelled_session_end_keeps_the_initial_window_due() {
+        let mut pending = true;
+        assert_eq!(initial_window_action(&mut pending, true), None, "no window or startup offer while leaving");
+        assert!(pending, "do not use up the first-window request while Windows can still cancel the session end");
+        assert_eq!(initial_window_action(&mut pending, false), Some(true), "open the first window when the session end is cancelled");
+        assert_eq!(initial_window_action(&mut pending, false), Some(false), "later replies only consider the startup offer");
+    }
 
     #[test]
     fn a_failed_completion_side_save_or_an_unclean_exit_never_authorizes_the_install_order() {

@@ -1817,7 +1817,7 @@ fn token(host: &dyn Host, out: &mut String, action: TokenAction) -> Result<i32, 
         TokenAction::Set => {
             let token = host.read_token().map_err(Fail::Failed)?;
             host.save_token(&token).map_err(Fail::Failed)?;
-            say!(out, "The token was saved in Windows Credential Manager as {}.", cred::TOKEN_TARGET);
+            say!(out, "The token was saved in Windows Credential Manager as {}.", cred::target());
             Ok(EXIT_OK)
         }
         TokenAction::Clear => {
@@ -1832,7 +1832,7 @@ fn token(host: &dyn Host, out: &mut String, action: TokenAction) -> Result<i32, 
             let (cfg, portable_directory) = load_config(host)?;
             let portable_mode = portable_directory.is_some();
             let available = if host.token_saved() {
-                say!(out, "Saved token: yes, in Windows Credential Manager ({}).", cred::TOKEN_TARGET);
+                say!(out, "Saved token: yes, in Windows Credential Manager ({}).", cred::target());
                 say!(out, "GitHub CLI: not asked; the saved token comes first.");
                 true
             } else {

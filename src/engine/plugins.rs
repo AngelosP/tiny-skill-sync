@@ -78,7 +78,7 @@ impl Engine {
                 return Err(RemoteError::new(FailureKind::TooLarge, "The plugin manifests reached this check's download limit."));
             }
             if pin.is_none() {
-                pin = Some(self.remote.commit(root, token, cancel)?);
+                pin = Some(self.read_commit(root, token, cancel)?);
             }
             download(self.remote.as_ref(), root, pin.as_deref().unwrap_or_default(), &file.path, file, token, cancel)
                 .inspect(|body| *spent += body.len() as u64)
@@ -99,9 +99,9 @@ impl Engine {
             return Err(failed("GitHub Copilot CLI was not found. Install it to add plugin sources."));
         }
         let root = RepoRef { path: "", ..RepoRef::of(source).map_err(failed)? };
-        let (reply, token, _) = self.request_tree(None, source, &root, None, cancel).map_err(|e| failed(e.message))?;
+        let (reply, token, _) = self.request_tree(None, source, &root, None, cancel)?;
         let TreeReply::Snapshot { snapshot, .. } = reply else { return Err(failed("GitHub returned no branch listing.")) };
-        let catalog = self.read_catalog(source, &root, &snapshot, token.as_deref(), (&mut 0, DEFAULT_MAX_DOWNLOAD), cancel).map_err(|e| failed(e.message))?;
+        let catalog = self.read_catalog(source, &root, &snapshot, token.as_deref(), (&mut 0, DEFAULT_MAX_DOWNLOAD), cancel)?;
         let names = catalog.plugins().keys().cloned().collect();
         let errors = catalog.rejected().iter().map(|r| format!("{}: {}", pathsafe::printable(&r.name), pathsafe::printable(&r.reason))).collect();
         Ok(SourcePreview { kind: SourceKind::Plugins, names, errors, destination: PreviewDestination::NotChecked, plugins: Some(catalog) })
@@ -304,7 +304,8 @@ impl Engine {
             root.branch.clone()
         } else {
             let at = RepoRef::of(lane).map_err(local)?;
-            self.remote.default_branch(&at, root.token.as_deref(), cancel)?
+            let token = root.token.as_deref();
+            self.remote.default_branch(&at, token, cancel).map_err(|e| e.for_repo(&at, token))?
         };
         let view = RepoConfig { branch, ..lane.clone() };
         let problems = view.problems();

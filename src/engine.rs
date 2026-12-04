@@ -16,9 +16,11 @@
 
 mod loose;
 mod plugins;
+mod probe;
 mod root;
 mod roots;
 mod source_preview;
+pub use probe::probe_token;
 pub use source_preview::LocationPreview;
 pub(crate) use source_preview::fresh_lane_ids;
 
@@ -44,6 +46,7 @@ use crate::pathsafe::{self, fold};
 use crate::reconcile::{self, Decision, DirtyInfo, Input, LocalState, OwnedView, Skip, UnmanagedState, Verdict};
 use crate::scheduler::Schedule;
 use crate::secret::Secret;
+use crate::signin::Need;
 use crate::source::SourceKind;
 use crate::state::{Fingerprint, Folder, HistorySearch, LocalEvidence, ManagedFile, OwnedSkill, Pending, State, VolumeId};
 use crate::text;
@@ -145,18 +148,44 @@ pub enum EngineError {
     /// Another check (the tray, or `tss`) is working right now.
     Busy,
     Failed(String),
+    /// A remote error for a direct job (such as a preview or diff), with the reason Engine found.
+    SignIn {
+        /// The unchanged error text for the CLI and the app.
+        message: String,
+        /// The sign-in context for this failure, not a credential.
+        need: Need,
+    },
+}
+
+impl EngineError {
+    /// The sign-in reason Engine attached to a direct job failure, if any.
+    pub fn need(&self) -> Option<&Need> {
+        match self {
+            Self::SignIn { need, .. } => Some(need),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EngineError::Busy => f.write_str("another check is running right now; try again in a moment"),
-            EngineError::Failed(why) => f.write_str(why),
+            EngineError::Failed(why) | EngineError::SignIn { message: why, .. } => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for EngineError {}
+
+impl From<RemoteError> for EngineError {
+    fn from(error: RemoteError) -> Self {
+        match error.need {
+            Some(need) => Self::SignIn { message: error.message, need },
+            None => Self::Failed(error.message),
+        }
+    }
+}
 
 fn failed(why: impl Into<String>) -> EngineError {
     EngineError::Failed(why.into())
@@ -172,11 +201,13 @@ pub struct Failure {
     pub message: String,
     /// GitHub asked us not to come back before this time.
     pub retry_at: Option<UnixSecs>,
+    /// Engine's sign-in reason for this failed lane check, never the token itself.
+    pub need: Option<Need>,
 }
 
 impl From<RemoteError> for Failure {
     fn from(e: RemoteError) -> Self {
-        Failure { kind: e.kind, message: e.message, retry_at: e.retry_at }
+        Failure { kind: e.kind, message: e.message, retry_at: e.retry_at, need: e.need }
     }
 }
 
@@ -193,6 +224,16 @@ pub enum Outcome {
     /// The check could not be completed. Nothing was deleted because of it.
     Failed(Failure),
     Cancelled,
+}
+
+impl Outcome {
+    /// The sign-in reason Engine returned with this failed check; absent on every other outcome.
+    pub fn need(&self) -> Option<&Need> {
+        match self {
+            Self::Failed(failure) => failure.need.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,8 +532,8 @@ impl Session {
         let shared = crate::portable::load_sources(dir).map_err(local)?;
         if shared.is_some() != *portable
             || match shared {
-                Some(active) => active != *expected,
-                None => Config::load_sources(&home.join(crate::config::CONFIG_FILE)).map_err(local)? != *expected,
+                Some(active) => !active.same_except_token_env(expected),
+                None => !Config::load_sources(&home.join(crate::config::CONFIG_FILE)).map_err(local)?.same_except_token_env(expected),
             }
         {
             return Err(local("the source settings changed; reload them and try again".into()));
@@ -513,7 +554,7 @@ impl Session {
     /// Finishes or undoes the changes a crash interrupted. Only a call that may write does it.
     fn recover(&mut self, cfg: &Config) -> Result<(), EngineError> {
         if self.access == Access::Write && self.state.has_pending() {
-            self.authorize().map_err(|e| failed(e.message))?;
+            self.authorize()?;
             match self.applier.recover(&mut self.state) {
                 Ok(notes) => self.notes = notes,
                 Err(e) => {
@@ -1462,7 +1503,10 @@ impl Engine {
         cancel: &AtomicBool,
         call: impl Fn(Option<&Secret>) -> Result<T, RemoteError>,
     ) -> Result<(T, Option<Arc<Secret>>, bool), RemoteError> {
-        let tree = |token: Option<&Arc<Secret>>| call(token.map(Arc::as_ref));
+        let request = |token: Option<&Arc<Secret>>| {
+            let token = token.map(Arc::as_ref);
+            call(token).map_err(|e| e.for_request(token, || Some(repo.repo.clone())))
+        };
         let remembered = s.as_ref().is_some_and(|s| {
             // Every lane of a source reads the same repository, so any lane that learned it is private counts.
             let mut ids = s.config.lane_ids(&repo.id);
@@ -1478,18 +1522,18 @@ impl Engine {
         };
         if repo.use_token {
             let token = token().map_err(|why| RemoteError::new(FailureKind::Auth, why))?;
-            return Ok((tree(Some(&token))?, Some(token), remembered));
+            return Ok((request(Some(&token))?, Some(token), remembered));
         }
         if remembered {
             if let Ok(token) = token() {
-                return Ok((tree(Some(&token))?, Some(token), true));
+                return Ok((request(Some(&token))?, Some(token), true));
             }
         }
-        match tree(None) {
+        match request(None) {
             Ok(reply) => Ok((reply, None, false)),
             Err(e) if matches!(e.kind, FailureKind::NotFound | FailureKind::RateLimited) && !cancel.load(Ordering::Relaxed) => match token() {
                 Ok(token) => {
-                    let reply = tree(Some(&token))?;
+                    let reply = request(Some(&token))?;
                     Ok((reply, Some(token), e.kind == FailureKind::NotFound))
                 }
                 Err(_) if e.kind == FailureKind::NotFound => Err(RemoteError { message: format!("{}. {SIGN_IN}", e.message), ..e }),
@@ -1511,12 +1555,16 @@ impl Engine {
         Ok((found, root.token))
     }
 
+    fn read_commit(&self, repo: &RepoRef, token: Option<&Secret>, cancel: &AtomicBool) -> Result<String, RemoteError> {
+        self.remote.commit(repo, token, cancel).map_err(|e| e.for_repo(repo, token))
+    }
+
     fn history_head(&self, s: &mut Session, repo: &RepoConfig, reference: &RepoRef, cancel: &AtomicBool) -> Result<String, RemoteError> {
         let authenticated = repo.use_token || s.state.repo(&repo.id).is_some_and(|r| r.needs_token);
         let token = if authenticated { Some(s.token(self.tokens.as_ref()).map_err(|why| RemoteError::new(FailureKind::Auth, why))?) } else { None };
-        match self.remote.commit(reference, token.as_deref(), cancel) {
+        match self.read_commit(reference, token.as_deref(), cancel) {
             Err(e) if token.is_none() && matches!(e.kind, FailureKind::NotFound | FailureKind::RateLimited) => match s.token(self.tokens.as_ref()) {
-                Ok(token) => self.remote.commit(reference, Some(&token), cancel),
+                Ok(token) => self.read_commit(reference, Some(&token), cancel),
                 Err(_) => Err(e),
             },
             answer => answer,
@@ -1536,7 +1584,7 @@ impl Engine {
         let report = RepoReport::new(repo);
         let repo_ref = match RepoRef::of(repo) {
             Ok(r) => r,
-            Err(why) => return report.fail(Failure { kind: FailureKind::Local, message: why, retry_at: None }),
+            Err(why) => return report.fail(Failure { kind: FailureKind::Local, message: why, retry_at: None, need: None }),
         };
         let source = source_key(repo);
         let same_source = s.state.repo(&repo.id).is_none_or(|r| r.source.is_empty() || r.source == source);
@@ -1567,7 +1615,7 @@ impl Engine {
             }
             let confirmed = (|| {
                 if commit.is_none() {
-                    commit = Some(self.remote.commit(&cx.repo_ref, cx.token.as_deref(), cancel)?);
+                    commit = Some(self.read_commit(&cx.repo_ref, cx.token.as_deref(), cancel)?);
                 }
                 crate::github::confirm_source_at(self.remote.as_ref(), repo, &found, commit.as_deref().unwrap_or_default(), cx.token.as_deref(), cancel)
             })();
@@ -1744,9 +1792,13 @@ impl Engine {
 
     fn pin_listing(&self, cx: &Ctx, commit: &mut Option<String>) -> Result<(), RemoteError> {
         if commit.is_none() {
-            *commit = Some(self.remote.commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
+            *commit = Some(self.read_commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
         }
-        let pinned = self.remote.historical_tree(&cx.repo_ref, commit.as_deref().unwrap_or_default(), "", cx.token.as_deref(), cx.cancel)?;
+        let token = cx.token.as_deref();
+        let pinned = self
+            .remote
+            .historical_tree(&cx.repo_ref, commit.as_deref().unwrap_or_default(), "", token, cx.cancel)
+            .map_err(|e| e.for_repo(&cx.repo_ref, token))?;
         if pinned.is_none_or(|t| t.truncated || t.sha != cx.tree) {
             return Err(changed_on_github(&cx.repo.path));
         }
@@ -1782,7 +1834,7 @@ impl Engine {
             return Err(RemoteError::new(FailureKind::TooLarge, "the comparison reached this check's download limit; it is not a no-match result"));
         }
         if commit.is_none() {
-            *commit = Some(self.remote.commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
+            *commit = Some(self.read_commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
         }
         let bytes = download(
             self.remote.as_ref(),
@@ -1864,12 +1916,13 @@ impl Engine {
     fn search_history(&self, s: &mut Session, cx: &Ctx, h: &mut HistorySearch, left: &mut usize) -> Result<Option<HistoricalProof>, RemoteError> {
         let rel = cx.dir(&h.name);
         let rel = rel.as_str();
+        let token = cx.token.as_deref();
         while *left > 0 && !h.complete {
             if cx.cancel.load(Ordering::Relaxed) {
                 return Err(RemoteError::new(FailureKind::Cancelled, "earlier-version search stopped"));
             }
             if h.offset == h.commits.len() {
-                let page = self.remote.history(&cx.repo_ref, &h.pin, rel, h.page, cx.token.as_deref(), cx.cancel)?;
+                let page = self.remote.history(&cx.repo_ref, &h.pin, rel, h.page, token, cx.cancel).map_err(|e| e.for_repo(&cx.repo_ref, token))?;
                 if page.is_empty() {
                     h.complete = true;
                     break;
@@ -1883,7 +1936,7 @@ impl Engine {
             }
             let id = h.commits[h.offset].clone();
             *left -= 1;
-            if let Some(snapshot) = self.remote.historical_tree(&cx.repo_ref, &id, rel, cx.token.as_deref(), cx.cancel)? {
+            if let Some(snapshot) = self.remote.historical_tree(&cx.repo_ref, &id, rel, token, cx.cancel).map_err(|e| e.for_repo(&cx.repo_ref, token))? {
                 if snapshot.truncated {
                     return Err(RemoteError::new(FailureKind::TooLarge, "GitHub cut a historical listing short"));
                 }
@@ -1983,7 +2036,7 @@ impl Engine {
                     .find(|k| k.name == d.name)
                     .ok_or_else(|| RemoteError::new(FailureKind::Protocol, format!("'{}' is missing from the listing", d.name)))?;
                 if commit.is_none() {
-                    *commit = Some(self.remote.commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
+                    *commit = Some(self.read_commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
                 }
                 let theirs = cx.theirs.get(&fold(&skill.name)).cloned().unwrap_or_default();
                 let applied = s.applier.catch_up(&mut s.state, id, skill, commit.as_deref().unwrap_or_default(), &theirs)?;
@@ -2013,7 +2066,7 @@ impl Engine {
                     s.ensure_preflight()?;
                 }
                 if commit.is_none() {
-                    *commit = Some(self.remote.commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
+                    *commit = Some(self.read_commit(&cx.repo_ref, cx.token.as_deref(), cx.cancel)?);
                 }
                 let commit = commit.as_deref().unwrap_or_default();
                 if d.verdict == Verdict::AdoptHistorical {
@@ -2040,7 +2093,7 @@ impl Engine {
                             bytes.set(bytes.get() + chunk.len() as u64);
                             sink(chunk)
                         })
-                        .map_err(|e| missing_means_changed(e, &file.path))
+                        .map_err(|e| missing_means_changed(e, &file.path).for_repo(&cx.repo_ref, cx.token.as_deref()))
                 };
                 let applied = s.applier.install(&mut s.state, id, skill, commit, Mode::Normal, &mut fetch, cx.cancel);
                 s.downloaded += bytes.get();
@@ -2063,14 +2116,14 @@ impl Engine {
         pathsafe::check_component(skill).map_err(|why| failed(why.to_string()))?;
         let mut s = self.begin_settled(cfg)?.ok_or_else(folder_changed)?;
         let result = if repo.kind.is_skills() {
-            s.authorize().map_err(|e| failed(e.message)).and_then(|()| {
+            s.authorize().map_err(EngineError::from).and_then(|()| {
                 if s.state.repo(repo_id).and_then(|r| r.skill(skill)).is_some_and(|k| k.pending.is_some()) {
                     return Err(failed("finish the interrupted change before resolving this skill"));
                 }
                 self.resolve_in(&mut s, repo, skill, how, cancel)
             })
         } else {
-            self.resolve_file(&mut s, repo, skill, how, cancel).map_err(|e| failed(e.message))
+            self.resolve_file(&mut s, repo, skill, how, cancel).map_err(EngineError::from)
         };
         if result.is_ok() && !repo.kind.is_skills() && how == Resolution::Overwrite {
             self.file_review = None;
@@ -2131,7 +2184,7 @@ impl Engine {
                     return Err(failed(problems.join("; ")));
                 }
                 let repo_ref = RepoRef::of(repo).map_err(failed)?;
-                let (found, token) = self.fresh_skills(s, repo, cancel).map_err(|f| failed(f.message))?;
+                let (found, token) = self.fresh_skills(s, repo, cancel)?;
                 let tree::SourceItems::Skills { skills, .. } = found.items() else { unreachable!("skills lane") };
                 let upstream = skills.iter().find(|k| fold(&k.name) == key);
                 let dir = upstream.and_then(|k| found.remote_path(&k.name)).unwrap_or(skill).to_owned();
@@ -2156,8 +2209,8 @@ impl Engine {
                         found.rejected().iter().chain(found.protected()).find(|r| fold(&r.name) == key).map(|r| format!(" ({})", r.reason)).unwrap_or_default();
                     return Err(failed(format!("'{skill}' cannot be installed from the repository{why}")));
                 };
-                s.ensure_preflight().map_err(|e| failed(e.message))?;
-                let commit = self.remote.commit(&repo_ref, token.as_deref(), cancel).map_err(|e| failed(e.message))?;
+                s.ensure_preflight()?;
+                let commit = self.read_commit(&repo_ref, token.as_deref(), cancel)?;
                 let backups_before = backups_in(&s.applier.work_dir);
                 let bytes = Cell::new(0u64);
                 let mut fetch = |file: &SkillFile, sink: &mut dyn FnMut(&[u8]) -> bool| -> Result<(), RemoteError> {
@@ -2167,12 +2220,12 @@ impl Engine {
                             bytes.set(bytes.get() + chunk.len() as u64);
                             sink(chunk)
                         })
-                        .map_err(|e| missing_means_changed(e, &file.path))
+                        .map_err(|e| missing_means_changed(e, &file.path).for_repo(&repo_ref, token.as_deref()))
                 };
                 let applied =
                     s.applier.install_with_review(&mut s.state, &repo.id, upstream, &commit, Mode::Overwrite, &mut fetch, cancel, review.map(|r| &r.local));
                 s.downloaded += bytes.get();
-                let applied = applied.inspect_err(|_| s.suspect = true).map_err(|e| failed(e.message))?;
+                let applied = applied.inspect_err(|_| s.suspect = true)?;
                 let backups: Vec<PathBuf> = backups_in(&s.applier.work_dir).into_iter().filter(|b| !backups_before.contains(b)).collect();
                 match applied {
                     // An overwrite never reports what was in the way: every backup is reported below.
@@ -2209,7 +2262,7 @@ impl Engine {
                     self.file_review = review;
                     report
                 })
-                .map_err(|e| failed(e.message))
+                .map_err(EngineError::from)
         };
         self.finish(s);
         result
@@ -2223,7 +2276,7 @@ impl Engine {
         let repo_ref = RepoRef::of(repo).map_err(failed)?;
         let dir = s.applier.skills_dir.join(skill);
         let here = here(&dir)?;
-        let (found, token) = self.fresh_skills(s, repo, cancel).map_err(|f| failed(f.message))?;
+        let (found, token) = self.fresh_skills(s, repo, cancel)?;
         let tree::SourceItems::Skills { skills, .. } = found.items() else { unreachable!("skills lane") };
         let key = fold(skill);
         let upstream = skills.iter().find(|k| fold(&k.name) == key);
@@ -2255,11 +2308,10 @@ impl Engine {
             } else {
                 budget -= file.size;
                 if commit.is_none() {
-                    commit = Some(self.remote.commit(&repo_ref, token.as_deref(), cancel).map_err(|e| failed(e.message))?);
+                    commit = Some(self.read_commit(&repo_ref, token.as_deref(), cancel)?);
                 }
                 let rel = if single { file.path.clone() } else { format!("{remote_dir}/{}", file.path) };
-                let bytes = download(self.remote.as_ref(), &repo_ref, commit.as_deref().unwrap_or_default(), &rel, file, token.as_deref(), cancel)
-                    .map_err(|e| failed(e.message))?;
+                let bytes = download(self.remote.as_ref(), &repo_ref, commit.as_deref().unwrap_or_default(), &rel, file, token.as_deref(), cancel)?;
                 Content::Bytes(bytes)
             };
             theirs.push((file.path.clone(), content));
@@ -2287,7 +2339,7 @@ impl Engine {
         let result = if repo.kind.is_skills() {
             preview_in(&s, repo_id, skill, cancel)
         } else {
-            self.view_file(&mut s, repo, skill, true, cancel).map(|(report, _)| report).map_err(|e| failed(e.message))
+            self.view_file(&mut s, repo, skill, true, cancel).map(|(report, _)| report).map_err(EngineError::from)
         };
         self.finish(s);
         result
@@ -2322,7 +2374,7 @@ impl Engine {
             }
             return self.conclude(s, result);
         }
-        s.authorize().map_err(|e| failed(e.message))?;
+        s.authorize()?;
         let mut report = RemoveReport::default();
         if let Some(record) = s.state.loose_sources().get(repo_id) {
             if delete_skills {
@@ -2477,7 +2529,7 @@ fn classify(decisions: &[Decision], run: &Run, dry_run: bool) -> Outcome {
     if !run.local_failures.is_empty() {
         let first = run.local_failures[0].clone();
         let more = if run.local_failures.len() > 1 { format!(" (and {} more)", run.local_failures.len() - 1) } else { String::new() };
-        return Outcome::Failed(Failure { kind: FailureKind::Local, message: format!("{first}{more}"), retry_at: None });
+        return Outcome::Failed(Failure { kind: FailureKind::Local, message: format!("{first}{more}"), retry_at: None, need: None });
     }
     let attention = decisions.iter().zip(&run.results).any(|(d, r)| d.verdict.needs_attention() || matches!(r, ApplyResult::Held(_)));
     let acted = decisions.iter().any(|d| d.verdict.is_action());
@@ -2529,7 +2581,7 @@ fn download(
     if over {
         return Err(changed());
     }
-    got.map_err(|e| missing_means_changed(e, &file.path))?;
+    got.map_err(|e| missing_means_changed(e, &file.path).for_repo(repo_ref, token))?;
     if blob_hex(&bytes) != file.blob {
         return Err(changed());
     }

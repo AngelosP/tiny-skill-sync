@@ -12,6 +12,15 @@
 //! * started by Windows at sign-in, settings load on the worker, but the first look at the disk and the first check
 //!   wait 30 seconds, so that Windows can finish starting and the network can come up, and then run as background
 //!   work. The user coming (the window, or a job they ask for) starts the look at once.
+//!
+//! | Sign-in wiring | Guarantee |
+//! | --- | --- |
+//! | `want_from`, `finished_origin` | Keep the strongest origin through coalescing without changing queue order. `want` has no foreground origin. |
+//! | `take_sign_in_candidate` | Take the latest failure once. A newer candidate replaces it; a newer result for its target clears it. |
+//! | `auto_open_sign_in`, `sign_in_auto_opened` | Check the current target and live `SignInUi`; record the returned key only if the wizard actually opens. |
+//! | `diff_is_current`, `dismiss_diff` | Show only the current comparison reply; invalidate it when the view goes away. |
+//! | `draft_sign_in`, `source_sign_in` | Get current failure context for the two sign-in buttons. |
+//! | `after_sign_in`, `credentials_changed`, `recheck_after_sign_in` | Apply the result after the wizard closes; Finish can queue a non-prompting follow-up. |
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -20,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::board::{Board, Health, Level, Row, SourceView, capitalized, preview_source_view, previewed_plugins, recorded_plugin_rows, source_label};
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, RepoConfig};
 use crate::engine::{
     Access, CheckTarget, DiffReport, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, ResolveReport, SkillFacts, Stamp,
     StartupReport, SyncOptions, SyncReport, VerifyReport, Which,
@@ -29,6 +38,7 @@ use crate::interval::{Interval, UnixSecs};
 use crate::location::{Location, Target};
 use crate::plugins::Choice;
 use crate::replacement::VerifiedTray;
+use crate::signin::{self, ActionOrigin, AutoOpenBlock, AutoOpenFacts, AutoOpenKey, Need, NeedKind};
 use crate::source::SourceKind;
 use crate::sources::{GlobalSettings, SourceConfig};
 use crate::state::State;
@@ -150,7 +160,13 @@ pub enum DraftStage {
     Reviewed(Arc<PreviewSnapshot>),
     /// The location is already a source, with this ID.
     AlreadySetUp(String),
-    Failed(String),
+    /// A preview or save of this draft failed; Wiring can read the original sign-in reason, if any.
+    Failed {
+        /// The unchanged message shown for the draft.
+        message: String,
+        /// Engine's context for the failed GitHub read.
+        need: Option<Need>,
+    },
     Saving,
 }
 
@@ -465,13 +481,24 @@ pub struct Order {
 pub enum Answer {
     Started(StartupReport),
     Looked(VerifyReport),
-    Checked { verified: Option<VerifyReport>, sync: SyncReport },
+    /// Per-lane outcomes retain any sign-in reasons Engine attached to the check failures.
+    Checked {
+        verified: Option<VerifyReport>,
+        sync: SyncReport,
+    },
     SettingsLoaded,
     SourcePreview(Arc<PreviewSnapshot>),
-    SourceSaved { source: SourceConfig, approved: Result<(), String> },
+    SourceSaved {
+        source: SourceConfig,
+        approved: Result<(), String>,
+    },
     Resolved(ResolveReport),
     PluginResolved(RepoReport),
-    Removed { source: String, label: String, lanes: Vec<(String, SourceKind, RemoveReport)> },
+    Removed {
+        source: String,
+        label: String,
+        lanes: Vec<(String, SourceKind, RemoveReport)>,
+    },
     Diffed(DiffReport),
     Flushed,
     Planned,
@@ -499,6 +526,7 @@ impl UpdateState {
 #[derive(Debug)]
 pub struct Done {
     pub job: Job,
+    /// Carries Engine's sign-in reasons in a job error or in the per-lane outcomes inside an answer.
     pub result: Result<Answer, EngineError>,
     pub next_wake: Option<UnixSecs>,
     pub last_checks: Vec<(String, UnixSecs)>,
@@ -508,7 +536,7 @@ pub struct Done {
     pub plugin_records: Vec<(String, Vec<Row>)>,
     /// Whether the last listing of each repository had no skills in it at all.
     pub lists_nothing: Vec<(String, bool)>,
-    /// Whether each repository was found to need the token.
+    /// Whether each repository was found to need the token. This is the last known access, not a new sign-in failure.
     pub private: Vec<(String, bool)>,
     /// The stamp of `state.json` as this job left it.
     pub stamp: Option<Stamp>,
@@ -790,6 +818,9 @@ pub struct Settled {
     pub stale_feedback: bool,
     /// "Show changes" finished.
     pub diff: Option<Shown>,
+    /// For Wiring: Engine's sign-in reason for another directly failed job, such as Resolve. Drafts, diffs and
+    /// individual lane checks keep theirs with the corresponding result instead.
+    pub need: Option<Need>,
     /// The tray may restart into an app update this job installed, if it installed one: the user asked for the
     /// install, or the schedule made it under the settings in use, and the app is not quitting.
     pub restart: bool,
@@ -798,10 +829,198 @@ pub struct Settled {
 /// What "Show changes" or Preview found for a skill, or why it could not be shown.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shown {
+    request: u64,
     pub repo: String,
     pub skill: String,
     pub preview: bool,
     pub result: Result<DiffReport, String>,
+    /// For Wiring: Engine's sign-in reason if the remote comparison failed; the display text is unchanged.
+    pub need: Option<Need>,
+}
+
+/// The source ID or the identity of the draft input, stable across retries of that input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInTarget {
+    Source(String),
+    Draft { ticket: u64, revision: u64 },
+}
+
+/// The failure that may open a wizard, and enough context to request a safe follow-up.
+#[derive(Debug)]
+pub struct SignInCandidate {
+    pub target: SignInTarget,
+    pub need: Need,
+    pub origin: ActionOrigin,
+    pub installed_source_preview: bool,
+    pub own_recheck: bool,
+    retry: SignInRetry,
+}
+
+impl SignInCandidate {
+    fn new(target: SignInTarget, need: Need, trigger: JobTrigger, retry: SignInRetry) -> Self {
+        let installed_source_preview = matches!(retry, SignInRetry::Diff { preview: true, .. });
+        Self { target, need, origin: trigger.origin, installed_source_preview, own_recheck: trigger.own_recheck, retry }
+    }
+}
+
+#[derive(Debug)]
+enum SignInRetry {
+    Draft(Arc<DraftInput>),
+    Source { config: SourceConfig, scope: Option<CheckTarget>, on_board: bool },
+    Diff { lane: RepoConfig, skill: String, preview: bool, request: u64 },
+}
+
+#[derive(Debug)]
+struct LatestSignIn {
+    candidate: Arc<SignInCandidate>,
+    taken: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SignInUiFacts {
+    pub window_open: bool,
+    pub visible: bool,
+    pub minimized: bool,
+    pub foreground_is_owner: bool,
+    pub dialog_open: bool,
+    pub menu_open: bool,
+    pub startup_offer_open_or_pending: bool,
+}
+
+impl SignInUiFacts {
+    pub fn window_in_front(self) -> bool {
+        self.window_open && self.visible && !self.minimized && self.foreground_is_owner
+    }
+}
+
+/// Live window facts to sample just before deciding whether to open the wizard.
+#[derive(Clone, Copy, Debug)]
+pub struct SignInUi {
+    pub window_open: bool,
+    pub window_in_front: bool,
+    pub dialog_or_menu_open: bool,
+    pub startup_offer_open_or_pending: bool,
+}
+
+impl SignInUi {
+    pub fn for_auto_open(leaving: bool, sample: impl FnOnce() -> SignInUiFacts) -> Option<Self> {
+        (!leaving).then(|| {
+            let facts = sample();
+            Self {
+                window_open: facts.window_open,
+                window_in_front: facts.window_in_front(),
+                dialog_or_menu_open: facts.dialog_open || facts.menu_open,
+                startup_offer_open_or_pending: facts.startup_offer_open_or_pending,
+            }
+        })
+    }
+}
+
+pub fn shown_sign_in_key(key: Option<AutoOpenKey<SignInTarget>>, shown: bool) -> Option<AutoOpenKey<SignInTarget>> {
+    key.filter(|_| shown)
+}
+
+/// What the dialog did before it closed, without any UI state or credential values.
+#[derive(Clone, Copy, Debug)]
+pub struct SignInCompletion {
+    pub signed_in: bool,
+    pub token_saved: bool,
+    pub token_removed: bool,
+    pub recheck: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInRecheck {
+    FailedJob,
+    Settings,
+}
+
+/// Returns whether credentials changed and what to recheck. A write counts even if the user closed the wizard early.
+pub fn after_sign_in(result: SignInCompletion, has_candidate: bool) -> (bool, Option<SignInRecheck>) {
+    let changed = result.signed_in || result.token_saved || result.token_removed;
+    let recheck = if has_candidate { result.recheck.then_some(SignInRecheck::FailedJob) } else { result.signed_in.then_some(SignInRecheck::Settings) };
+    (changed, recheck)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JobTrigger {
+    origin: ActionOrigin,
+    own_recheck: bool,
+    revision: u64,
+}
+
+impl JobTrigger {
+    const fn new(origin: ActionOrigin) -> Self {
+        Self { origin, own_recheck: false, revision: 0 }
+    }
+
+    fn merge(&mut self, other: Self) {
+        fn rank(origin: ActionOrigin) -> (bool, bool) {
+            // Ask the frozen rule about the origin alone, with all other gates open.
+            let foreground = signin::auto_open(AutoOpenFacts {
+                origin,
+                need: Some(NeedKind::TokenRefused),
+                target_current: true,
+                window_open: true,
+                window_in_front: true,
+                dialog_or_menu_open: false,
+                quitting: false,
+                startup_offer_open_or_pending: false,
+                already_opened: false,
+                installed_source_preview: false,
+                own_recheck: false,
+            })
+            .is_ok();
+            (foreground, origin != ActionOrigin::Other)
+        }
+        if self.origin != other.origin && rank(other.origin) > rank(self.origin) {
+            self.origin = other.origin;
+        }
+        self.own_recheck |= other.own_recheck;
+    }
+}
+
+/// Keep the existing read-only job queue surface. All mutations move the job and its trigger together.
+#[derive(Debug, Default)]
+struct JobQueue {
+    jobs: VecDeque<Job>,
+    triggers: VecDeque<JobTrigger>,
+}
+
+impl std::ops::Deref for JobQueue {
+    type Target = VecDeque<Job>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.jobs
+    }
+}
+
+impl JobQueue {
+    fn insert(&mut self, at: usize, job: Job, trigger: JobTrigger) {
+        self.jobs.insert(at, job);
+        self.triggers.insert(at, trigger);
+    }
+
+    fn pop_front(&mut self) -> Option<(Job, JobTrigger)> {
+        Some((self.jobs.pop_front()?, self.triggers.pop_front().expect("job trigger")))
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Job, JobTrigger) -> bool) {
+        self.jobs.retain(|job| {
+            let trigger = self.triggers.pop_front().expect("job trigger");
+            if keep(job, trigger) {
+                self.triggers.push_back(trigger);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn clear(&mut self) {
+        self.jobs.clear();
+        self.triggers.clear();
+    }
 }
 
 /// The state the UI thread keeps.
@@ -819,8 +1038,14 @@ pub struct App {
     draft: Option<SourceDraft>,
     next_ticket: u64,
     next_request: u64,
-    queue: VecDeque<Job>,
-    busy: Option<Job>,
+    queue: JobQueue,
+    busy: Option<(Job, JobTrigger)>,
+    finished_origin: ActionOrigin,
+    draft_revision: u64,
+    diff_request: Option<u64>,
+    latest_sign_in: Option<LatestSignIn>,
+    credential_generation: u64,
+    auto_opened: Vec<AutoOpenKey<SignInTarget>>,
     next_wake: Option<UnixSecs>,
     update_clock: Option<ClockState>,
     update_hold: UnixSecs,
@@ -838,7 +1063,7 @@ pub struct App {
     /// Windows started the app at sign-in, and its first look, still to come, is background work.
     at_sign_in: bool,
     /// Started at sign-in, the first look waits for the timer, or for the user to come.
-    sign_in_wait: bool,
+    sign_in_wait: Option<JobTrigger>,
     quitting: bool,
     state_stamp: Option<Stamp>,
     /// Said on the status line when the first look is done: this tray restarted into the update the one before it
@@ -849,6 +1074,8 @@ pub struct App {
 impl App {
     /// Startup is the first job.
     pub fn new(cfg: Config, skills_dir: PathBuf) -> App {
+        let mut queue = JobQueue::default();
+        queue.insert(0, Job::Startup, JobTrigger::new(ActionOrigin::Startup));
         App {
             board: Board::new(),
             cfg,
@@ -862,8 +1089,14 @@ impl App {
             draft: None,
             next_ticket: 0,
             next_request: 0,
-            queue: VecDeque::from([Job::Startup]),
+            queue,
             busy: None,
+            finished_origin: ActionOrigin::Other,
+            draft_revision: 0,
+            diff_request: None,
+            latest_sign_in: None,
+            credential_generation: 0,
+            auto_opened: Vec::new(),
             next_wake: None,
             update_clock: None,
             update_hold: 0,
@@ -876,7 +1109,7 @@ impl App {
             started: false,
             armed: None,
             at_sign_in: false,
-            sign_in_wait: false,
+            sign_in_wait: None,
             quitting: false,
             state_stamp: None,
             restart_note: None,
@@ -892,7 +1125,7 @@ impl App {
     }
 
     pub fn saving_source(&self) -> bool {
-        matches!(self.busy, Some(Job::SaveSource(..))) || self.draft.as_ref().is_some_and(|d| matches!(d.stage, DraftStage::Saving))
+        matches!(self.busy(), Some(Job::SaveSource(..))) || self.draft.as_ref().is_some_and(|d| matches!(d.stage, DraftStage::Saving))
     }
 
     /// Preview a location the user typed. A malformed location is refused at once; a bare `owner/repo` that is already a
@@ -918,7 +1151,7 @@ impl App {
         let read = matches!(stage, DraftStage::Loading);
         self.draft = Some(SourceDraft { input: input.clone(), settings, previous_preview: None, stage });
         if read {
-            self.want(Job::PreviewSource(input));
+            self.want_from(Job::PreviewSource(input), ActionOrigin::PreviewSource);
         }
         Ok(self.next_ticket)
     }
@@ -940,8 +1173,8 @@ impl App {
         draft.input = input.clone();
         draft.previous_preview = previous_preview;
         draft.stage = DraftStage::Loading;
-        self.queue.retain(|job| !matches!(job, Job::PreviewSource(_)));
-        self.want(Job::PreviewSource(input));
+        self.queue.retain(|job, _| !matches!(job, Job::PreviewSource(_)));
+        self.want_from(Job::PreviewSource(input), ActionOrigin::Retry);
         Ok(())
     }
 
@@ -970,12 +1203,13 @@ impl App {
         self.next_request += 1;
         let input = Arc::new(DraftInput { ticket, request: self.next_request, text: text.trim().to_string(), settings: settings.clone() });
         draft.input = input.clone();
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         draft.settings = settings;
         draft.previous_preview = None;
         draft.stage = known.map_or(DraftStage::Loading, DraftStage::AlreadySetUp);
-        self.queue.retain(|job| !matches!(job, Job::PreviewSource(_)));
+        self.queue.retain(|job, _| !matches!(job, Job::PreviewSource(_)));
         if matches!(draft.stage, DraftStage::Loading) {
-            self.want(Job::PreviewSource(input));
+            self.want_from(Job::PreviewSource(input), ActionOrigin::RepreviewDraft);
         }
         Ok(())
     }
@@ -993,6 +1227,7 @@ impl App {
         if draft.settings == before {
             return Ok(false);
         }
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         draft.settings.effective_policy(self.cfg.global()).map_err(|why| capitalized(&why))?;
 
         let rediscover = draft.settings.ignore_add != before.ignore_add
@@ -1008,8 +1243,8 @@ impl App {
             draft.input = input.clone();
             draft.previous_preview = previous_preview;
             draft.stage = DraftStage::Loading;
-            self.queue.retain(|job| !matches!(job, Job::PreviewSource(_)));
-            self.want(Job::PreviewSource(input));
+            self.queue.retain(|job, _| !matches!(job, Job::PreviewSource(_)));
+            self.want_from(Job::PreviewSource(input), ActionOrigin::RepreviewDraft);
         }
         Ok(true)
     }
@@ -1017,7 +1252,7 @@ impl App {
     pub fn dismiss_source(&mut self) {
         if !self.saving_source() {
             self.draft = None;
-            self.queue.retain(|job| !matches!(job, Job::PreviewSource(_)));
+            self.queue.retain(|job, _| !matches!(job, Job::PreviewSource(_)));
         }
     }
 
@@ -1032,7 +1267,8 @@ impl App {
         let job = Job::SaveSource(draft.input.clone(), preview.clone(), Box::new(draft.settings.clone()), approve_plugins);
         draft.previous_preview = Some(preview.clone());
         draft.stage = DraftStage::Saving;
-        self.want(job);
+        let origin = if approve_plugins { ActionOrigin::PluginApproval } else { ActionOrigin::AddAndKeepInSync };
+        self.want_from(job, origin);
         Ok(())
     }
 
@@ -1088,7 +1324,7 @@ impl App {
     }
 
     pub fn queue_initial_settings_load(&mut self) {
-        self.queue.push_front(Job::LoadSettings);
+        self.queue.insert(0, Job::LoadSettings, JobTrigger::new(ActionOrigin::Startup));
     }
 
     pub fn portable_mode(&self) -> bool {
@@ -1112,8 +1348,16 @@ impl App {
     pub(crate) fn reload_before_next_job(&mut self) {
         if !self.quitting {
             self.request_settings_reload();
-            self.queue.retain(|job| *job != Job::Plan);
-            self.queue.push_front(Job::Plan);
+            let mut trigger = JobTrigger::new(ActionOrigin::Other);
+            self.queue.retain(|job, old| {
+                if *job == Job::Plan {
+                    trigger.merge(old);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.queue.insert(0, Job::Plan, trigger);
         }
     }
 
@@ -1136,11 +1380,11 @@ impl App {
         self.settings_initialized = true;
         if moved {
             self.started = false;
-            if *during != Job::Startup && !self.sign_in_wait {
-                self.want(Job::Startup);
+            if *during != Job::Startup && self.sign_in_wait.is_none() {
+                self.want_from(Job::Startup, ActionOrigin::Startup);
             }
-        } else if !self.started && *during != Job::Startup && !self.sign_in_wait {
-            self.want(Job::Startup);
+        } else if !self.started && *during != Job::Startup && self.sign_in_wait.is_none() {
+            self.want_from(Job::Startup, ActionOrigin::Startup);
         }
     }
 
@@ -1153,14 +1397,14 @@ impl App {
         self.skills_dir = skills_dir;
         if moved {
             self.started = false;
-            self.want(Job::Startup);
+            self.want_from(Job::Startup, ActionOrigin::Startup);
         } else {
             self.want(Job::Plan);
         }
     }
 
     fn retain_current_work(&mut self, cfg: &Config, moved: bool) {
-        if moved || self.cfg != *cfg {
+        if self.draft.is_some() && (moved || !self.cfg.same_except_token_env(cfg)) {
             self.invalidate_draft();
         }
         if moved || self.cfg.app_update != cfg.app_update {
@@ -1171,7 +1415,10 @@ impl App {
                 self.board.forget_repo(&old.id);
             }
         }
-        self.queue.retain(|job| {
+        if moved {
+            self.diff_request = None;
+        }
+        self.queue.retain(|job, _| {
             job.target().is_none_or(|repo| {
                 if let Job::Check(Some(target)) = job {
                     return !moved && check_still_current(target, &self.cfg, cfg);
@@ -1196,8 +1443,9 @@ impl App {
 
     fn invalidate_draft(&mut self) {
         if let Some(draft) = self.draft.as_mut() {
-            draft.stage = DraftStage::Failed("The settings changed. Preview the source again.".into());
-            self.queue.retain(|j| !matches!(j, Job::PreviewSource(_) | Job::SaveSource(..)));
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+            draft.stage = DraftStage::Failed { message: "The settings changed. Preview the source again.".into(), need: None };
+            self.queue.retain(|j, _| !matches!(j, Job::PreviewSource(_) | Job::SaveSource(..)));
         }
     }
 
@@ -1207,7 +1455,7 @@ impl App {
             self.app_update_status = "Pending automatic install cancelled.".into();
         }
         self.staged_for_quit = None;
-        self.queue.retain(|job| !matches!(job, Job::ScheduledUpdate | Job::InstallOnQuit { .. }));
+        self.queue.retain(|job, _| !matches!(job, Job::ScheduledUpdate | Job::InstallOnQuit { .. }));
     }
 
     pub(crate) fn accepts_update(&self, done: &Done) -> bool {
@@ -1232,7 +1480,7 @@ impl App {
     }
 
     pub fn busy(&self) -> Option<&Job> {
-        self.busy.as_ref()
+        self.busy.as_ref().map(|(job, _)| job)
     }
 
     pub fn queued(&self) -> &VecDeque<Job> {
@@ -1252,10 +1500,35 @@ impl App {
         self.state_stamp
     }
 
-    /// Asks for a job. A job that one already waiting covers is dropped. Returns whether it was queued. A job the
-    /// user asks for ends the wait after sign-in: the first look runs before it.
+    /// Asks for a job without attributing it to a user action for sign-in purposes.
     pub fn want(&mut self, job: Job) -> bool {
-        if self.quitting || self.queue.contains(&job) {
+        self.want_from(job, ActionOrigin::Other)
+    }
+
+    /// Asks for a job, returning whether it was queued. A waiting job that covers it takes its origin if stronger.
+    pub fn want_from(&mut self, job: Job, origin: ActionOrigin) -> bool {
+        self.want_job(job, JobTrigger::new(origin))
+    }
+
+    fn want_job(&mut self, job: Job, mut trigger: JobTrigger) -> bool {
+        if self.quitting {
+            return false;
+        }
+        match &job {
+            Job::Diff { .. } => {
+                self.next_request += 1;
+                trigger.revision = self.next_request;
+                self.diff_request = Some(trigger.revision);
+            }
+            Job::PreviewSource(_) | Job::SaveSource(..) => trigger.revision = self.draft_revision,
+            _ => {}
+        }
+        if let Some(at) = self.queue.iter().position(|old| *old == job) {
+            let waiting = &mut self.queue.triggers[at];
+            waiting.merge(trigger);
+            if matches!(job, Job::Diff { .. }) {
+                waiting.revision = trigger.revision;
+            }
             return false;
         }
         if matches!(job, Job::Check(_)) {
@@ -1264,35 +1537,64 @@ impl App {
         if job.by_user() {
             self.user_here();
         }
-        let has = |q: &VecDeque<Job>, f: fn(&Job) -> bool| q.iter().any(f);
         let covered = match &job {
-            Job::Poll | Job::Check(Some(_)) => has(&self.queue, |j| *j == Job::Check(None)),
-            // The first look after sign-in is still to come, and it looks anyway.
-            Job::Look => self.sign_in_wait || has(&self.queue, |j| matches!(j, Job::Startup | Job::Look | Job::Check(None))),
-            Job::Plan => !self.queue.is_empty(),
-            _ => false,
+            Job::Poll | Job::Check(Some(_)) => self.queue.iter().position(|j| *j == Job::Check(None)),
+            Job::Look => {
+                // The first look after sign-in is still to come, and it looks anyway.
+                if let Some(waiting) = &mut self.sign_in_wait {
+                    waiting.merge(trigger);
+                    return false;
+                }
+                self.queue.iter().position(|j| matches!(j, Job::Startup | Job::Look | Job::Check(None)))
+            }
+            Job::Plan => (!self.queue.is_empty()).then_some(0),
+            _ => None,
         };
-        if covered {
+        if let Some(at) = covered {
+            self.queue.triggers[at].merge(trigger);
             return false;
         }
         if job == Job::Check(None) {
-            self.queue.retain(|j| !matches!(j, Job::Poll | Job::Look | Job::Check(_)));
+            self.queue.retain(|j, old| {
+                if matches!(j, Job::Poll | Job::Look | Job::Check(_)) {
+                    trigger.merge(old);
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        if job == Job::Startup {
-            self.sign_in_wait = false;
+        let at = if job == Job::Startup {
+            if let Some(waiting) = self.sign_in_wait.take() {
+                trigger.merge(waiting);
+            }
             self.board.set_waiting(false);
-            self.queue.push_front(job);
+            0
         } else if matches!(job, Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::Remove { .. }) {
-            let at = self
-                .queue
+            self.queue
                 .iter()
                 .position(|j| !matches!(j, Job::Startup | Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::Remove { .. }))
-                .unwrap_or(self.queue.len());
-            self.queue.insert(at, job);
+                .unwrap_or(self.queue.len())
         } else {
-            self.queue.push_back(job);
-        }
+            self.queue.len()
+        };
+        self.queue.insert(at, job, trigger);
         true
+    }
+
+    /// The origin reported by the last call to `finish` (initially `Other`).
+    pub fn finished_origin(&self) -> ActionOrigin {
+        self.finished_origin
+    }
+
+    /// A comparison reply still belongs to the view the window requested, even if the same item was reopened.
+    pub fn diff_is_current(&self, shown: &Shown) -> bool {
+        self.diff_request == Some(shown.request)
+    }
+
+    /// The window stopped showing the comparison. A late reply must not prompt for it.
+    pub fn dismiss_diff(&mut self) {
+        self.diff_request = None;
     }
 
     /// The next order for the worker, unless it is still working on one.
@@ -1301,17 +1603,17 @@ impl App {
             return None;
         }
         // A preview never carries a pending settings write. Settle existing edits first.
-        let job = if (self.reload_settings_pending || !self.config_saves.is_empty())
+        let (job, trigger) = if (self.reload_settings_pending || !self.config_saves.is_empty())
             && matches!(self.queue.front(), Some(Job::PreviewSource(_) | Job::SaveSource(..)))
         {
-            Job::Plan
+            (Job::Plan, JobTrigger::new(ActionOrigin::Other))
         } else {
             self.queue.pop_front()?
         };
         if job.shows_work() {
             self.board.set_working(true);
         }
-        self.busy = Some(job.clone());
+        self.busy = Some((job.clone(), trigger));
         self.armed = None;
         let background = matches!(job, Job::Poll | Job::ScheduledUpdate) || (matches!(job, Job::LoadSettings | Job::Startup) && self.at_sign_in);
         let reload_settings = std::mem::take(&mut self.reload_settings_pending);
@@ -1338,7 +1640,8 @@ impl App {
 
     /// Takes in what the worker sent back.
     pub fn finish(&mut self, done: Done, now: UnixSecs) -> Settled {
-        self.busy = None;
+        let trigger = self.busy.take().filter(|(job, _)| *job == done.job).map_or(JobTrigger::new(ActionOrigin::Other), |(_, trigger)| trigger);
+        self.finished_origin = trigger.origin;
         self.board.set_working(false);
         let before = self.health();
         let mut settled = Settled::default();
@@ -1365,10 +1668,12 @@ impl App {
         }
         let by_user = job.by_user();
         let mut checked = None;
+        let mut plugin_checked = None;
 
         for (id, rows) in done.plugin_records {
             self.board.note_recorded_plugins(&id, rows);
         }
+        let need = done.result.as_ref().err().and_then(EngineError::need).cloned();
         match done.result {
             Err(e) if matches!(job, Job::PreviewSource(_) | Job::SaveSource(..)) => {
                 let (input, failed_preview) = match &job {
@@ -1382,7 +1687,7 @@ impl App {
                         draft.settings.enabled = false;
                         draft.previous_preview = Some(preview);
                     }
-                    draft.stage = DraftStage::Failed(text.clone());
+                    draft.stage = DraftStage::Failed { message: text.clone(), need };
                     settled.feedback = Some(text);
                 }
             }
@@ -1394,13 +1699,14 @@ impl App {
                     self.update_hold = now.saturating_add(FAILURE_BACKOFF);
                 }
             }
-            Err(e) if matches!(job, Job::Diff { .. }) => settled.diff = shown(&job, Err(capitalized(&e.to_string()))),
+            Err(e) if matches!(job, Job::Diff { .. }) => settled.diff = shown(&job, trigger.revision, Err(capitalized(&e.to_string())), need),
             Err(EngineError::Busy) => match job {
                 Job::Startup | Job::Poll => self.hold(now + BUSY_RETRY),
                 _ if by_user => settled.feedback = Some(capitalized(&EngineError::Busy.to_string())),
                 _ => {}
             },
-            Err(EngineError::Failed(why)) => {
+            Err(EngineError::Failed(why) | EngineError::SignIn { message: why, .. }) => {
+                settled.need = need;
                 if by_user {
                     if let Job::ResolvePlugin { repo, .. } = &job {
                         if self.cfg.find(repo).is_some_and(|r| r.kind == SourceKind::Plugins) {
@@ -1414,7 +1720,7 @@ impl App {
                     self.board.note_failure(now, Some(&why));
                     self.hold(now + backoff(self.failures));
                     if job == Job::LoadSettings {
-                        self.queue.retain(|queued| *queued != Job::Startup);
+                        self.queue.retain(|queued, _| *queued != Job::Startup);
                     }
                 }
             }
@@ -1471,7 +1777,7 @@ impl App {
                                 match approved {
                                     Ok(()) => {
                                         settled.feedback = Some(format!("Added {label} [{id}]."));
-                                        self.want(Job::check_source(id));
+                                        self.want_job(Job::check_source(id), trigger);
                                     }
                                     Err(why) => {
                                         self.board.say(now, Level::Error, why.clone());
@@ -1502,9 +1808,7 @@ impl App {
                             self.board.note_verify(report, now);
                         }
                         self.board.note_source_sync(&sync, now, &self.cfg);
-                        if by_user {
-                            checked = Some(sync);
-                        }
+                        checked = Some(sync);
                     }
                     Answer::Resolved(report) => {
                         if let Job::Resolve { repo, skill, how } = &job {
@@ -1531,6 +1835,7 @@ impl App {
                             self.board.say(now, level, text.clone());
                             settled.feedback = Some(text);
                         }
+                        plugin_checked = Some(report);
                     }
                     Answer::Removed { source, label, lanes } => {
                         let (text, attention) = removed_text(&label, &lanes);
@@ -1541,7 +1846,7 @@ impl App {
                         settled.feedback = Some(text);
                         settled.removed = Some(source);
                     }
-                    Answer::Diffed(report) => settled.diff = shown(&job, Ok(report)),
+                    Answer::Diffed(report) => settled.diff = shown(&job, trigger.revision, Ok(report), None),
                     Answer::SettingsLoaded => {}
                     Answer::Flushed | Answer::Planned => {}
                 }
@@ -1552,7 +1857,7 @@ impl App {
             if let Err(error) = save.result {
                 if save.revert_on_failure && self.cfg == save.requested {
                     self.cfg = save.before;
-                    self.queue.retain(|queued| !matches!(queued, Job::Check(_)));
+                    self.queue.retain(|queued, _| !matches!(queued, Job::Check(_)));
                 }
                 let text = format!("Settings could not be saved: {}", capitalized(&error));
                 self.board.say(now, Level::Error, text.clone());
@@ -1600,12 +1905,203 @@ impl App {
         if job == Job::Poll {
             self.hold(now + MIN_POLL_GAP);
         }
+        let reports = checked.as_ref().map(|sync| sync.repos.as_slice()).or_else(|| plugin_checked.as_ref().map(std::slice::from_ref));
+        self.note_sign_in_outcome(&job, trigger, &settled, reports.unwrap_or_default());
         // Told once the board knows all the job brought back, so that it never says all is well when it is not.
-        if let Some(sync) = checked {
+        if let Some(sync) = checked.filter(|_| by_user) {
             settled.feedback = Some(summary(&sync, self.health() == Health::Ok, &self.cfg));
         }
         settled.stale_feedback = settled.feedback.is_none() && self.health() != before;
         settled
+    }
+
+    fn note_sign_in_outcome(&mut self, job: &Job, trigger: JobTrigger, settled: &Settled, reports: &[RepoReport]) {
+        let candidate = match job {
+            Job::PreviewSource(input) | Job::SaveSource(input, ..) => self
+                .draft
+                .as_ref()
+                .filter(|draft| draft.input == *input && trigger.revision == self.draft_revision)
+                .and_then(|draft| Self::draft_failure(draft, trigger)),
+            Job::Diff { .. } => settled.diff.as_ref().and_then(|shown| {
+                let need = shown.need.clone()?;
+                let lane = self.cfg.find(&shown.repo)?;
+                need_matches_repo(&need, &lane.repo).then(|| {
+                    SignInCandidate::new(
+                        SignInTarget::Source(lane.source.clone()),
+                        need,
+                        trigger,
+                        SignInRetry::Diff { lane: lane.clone(), skill: shown.skill.clone(), preview: shown.preview, request: shown.request },
+                    )
+                })
+            }),
+            _ => {
+                if let Some(need) = &settled.need {
+                    self.direct_sign_in(job, need, trigger)
+                } else if let Job::ResolvePlugin { repo, .. } = job {
+                    // A plugin choice can fail inside a report rather than as an EngineError.
+                    self.cfg
+                        .find_source(repo)
+                        .zip(reports.first().and_then(|report| report.outcome.need()))
+                        .and_then(|(source, need)| Self::source_failure(source, need.clone(), trigger, None, true))
+                } else {
+                    self.checked_sign_in(job, reports, trigger)
+                }
+            }
+        };
+        if let Some(candidate) = candidate {
+            self.latest_sign_in = Some(LatestSignIn { candidate: Arc::new(candidate), taken: false });
+        } else if self.latest_sign_in.as_ref().is_some_and(|last| match &last.candidate.target {
+            SignInTarget::Draft { ticket, .. } => matches!(job, Job::PreviewSource(input) | Job::SaveSource(input, ..) if input.ticket == *ticket),
+            SignInTarget::Source(id) => job
+                .target()
+                .into_iter()
+                .chain(reports.iter().map(|r| r.repo_id.as_str()))
+                .any(|repo| self.cfg.find_source(repo).is_some_and(|source| source.id == *id)),
+        }) {
+            self.latest_sign_in = None;
+        }
+    }
+
+    fn draft_failure(draft: &SourceDraft, trigger: JobTrigger) -> Option<SignInCandidate> {
+        let DraftStage::Failed { need: Some(need), .. } = &draft.stage else { return None };
+        let target = SignInTarget::Draft { ticket: draft.input.ticket, revision: trigger.revision };
+        Some(SignInCandidate::new(target, need.clone(), trigger, SignInRetry::Draft(draft.input.clone())))
+    }
+
+    fn source_failure(source: &SourceConfig, need: Need, trigger: JobTrigger, scope: Option<CheckTarget>, on_board: bool) -> Option<SignInCandidate> {
+        need_matches_repo(&need, &source.repo).then(|| {
+            SignInCandidate::new(SignInTarget::Source(source.id.clone()), need, trigger, SignInRetry::Source { config: source.clone(), scope, on_board })
+        })
+    }
+
+    fn direct_sign_in(&self, job: &Job, need: &Need, trigger: JobTrigger) -> Option<SignInCandidate> {
+        let source = if let Some(id) = job.target() {
+            self.cfg.find_source(id)?
+        } else {
+            let repo = need.repo.as_deref()?;
+            let mut matching = self.cfg.sources().iter().filter(|s| s.enabled && s.repo.eq_ignore_ascii_case(repo));
+            let source = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            source
+        };
+        Self::source_failure(source, need.clone(), trigger, recheck_scope(job, &source.id), false)
+    }
+
+    fn checked_sign_in(&self, job: &Job, reports: &[RepoReport], trigger: JobTrigger) -> Option<SignInCandidate> {
+        if !reports.iter().any(|r| r.outcome.need().is_some()) {
+            return None;
+        }
+        // A visible need must be from this check. Do not give the new origin to a failure that was merely left on the board.
+        self.board.source_views(&self.cfg, 0).into_iter().find_map(|view| {
+            let need = view.need?;
+            let source = self.cfg.sources().iter().find(|source| source.id == view.id)?;
+            let reported =
+                reports.iter().any(|report| report.outcome.need() == Some(&need) && self.cfg.find(&report.repo_id).is_some_and(|lane| lane.source == view.id));
+            if !reported {
+                return None;
+            }
+            Self::source_failure(source, need, trigger, recheck_scope(job, &view.id), true)
+        })
+    }
+
+    /// Transfer the latest job's candidate to the shell once, even if it decides not to open the wizard.
+    pub fn take_sign_in_candidate(&mut self) -> Option<Arc<SignInCandidate>> {
+        let last = self.latest_sign_in.as_mut().filter(|last| !last.taken)?;
+        last.taken = true;
+        Some(last.candidate.clone())
+    }
+
+    /// Context for the sign-in button on the failed draft card.
+    pub fn draft_sign_in(&self, ticket: u64) -> Option<SignInCandidate> {
+        let draft = self.draft.as_ref().filter(|draft| draft.input.ticket == ticket)?;
+        let trigger = JobTrigger { revision: self.draft_revision, ..JobTrigger::new(ActionOrigin::Other) };
+        Self::draft_failure(draft, trigger)
+    }
+
+    /// Context for the sign-in button on a saved source, even if the failure was from a background check.
+    pub fn source_sign_in(&self, id: &str) -> Option<SignInCandidate> {
+        let source = self.cfg.sources().iter().find(|source| source.id == id)?;
+        let need = self.board.source_views(&self.cfg, 0).into_iter().find(|view| view.id == id)?.need?;
+        Self::source_failure(source, need, JobTrigger::new(ActionOrigin::Other), Some(CheckTarget::Source(id.to_owned())), true)
+    }
+
+    /// Re-evaluate the live gates without using up the key. Pass the successful key to `sign_in_auto_opened` only after an actual open.
+    pub fn auto_open_sign_in(&self, candidate: &SignInCandidate, ui: SignInUi) -> Result<AutoOpenKey<SignInTarget>, AutoOpenBlock> {
+        let key = AutoOpenKey { target: candidate.target.clone(), need: candidate.need.kind, credential_generation: self.credential_generation };
+        signin::auto_open(AutoOpenFacts {
+            origin: candidate.origin,
+            need: Some(candidate.need.kind),
+            target_current: self.latest_sign_in.as_ref().is_some_and(|last| std::ptr::eq(last.candidate.as_ref(), candidate))
+                && self.sign_in_target_current(candidate),
+            window_open: ui.window_open,
+            window_in_front: ui.window_in_front,
+            dialog_or_menu_open: ui.dialog_or_menu_open,
+            quitting: self.quitting,
+            startup_offer_open_or_pending: ui.startup_offer_open_or_pending,
+            already_opened: self.auto_opened.contains(&key),
+            installed_source_preview: candidate.installed_source_preview,
+            own_recheck: candidate.own_recheck,
+        })?;
+        Ok(key)
+    }
+
+    pub fn sign_in_auto_opened(&mut self, key: AutoOpenKey<SignInTarget>) {
+        if key.credential_generation == self.credential_generation && !self.auto_opened.contains(&key) {
+            self.auto_opened.push(key);
+        }
+    }
+
+    /// Report a successful sign-in (including from Settings) or another credential change.
+    pub fn credentials_changed(&mut self) {
+        self.credential_generation = self.credential_generation.wrapping_add(1);
+        self.auto_opened.clear();
+    }
+
+    fn sign_in_target_current(&self, candidate: &SignInCandidate) -> bool {
+        match &candidate.retry {
+            SignInRetry::Draft(input) => {
+                candidate.target == SignInTarget::Draft { ticket: input.ticket, revision: self.draft_revision }
+                    && self.draft.as_ref().is_some_and(|draft| {
+                        draft.input == *input && matches!(&draft.stage, DraftStage::Failed { need: Some(need), .. } if need == &candidate.need)
+                    })
+            }
+            SignInRetry::Source { config, on_board, .. } => {
+                self.cfg.sources().contains(config)
+                    && (!on_board
+                        || self.board.source_views(&self.cfg, 0).iter().any(|view| view.id == config.id && view.need.as_ref() == Some(&candidate.need)))
+            }
+            SignInRetry::Diff { lane, request, .. } => self.diff_request == Some(*request) && self.cfg.find(&lane.id) == Some(lane),
+        }
+    }
+
+    /// After Finish, queue (or coalesce) a normal-priority, non-prompting follow-up. For a returned `Job::Diff`, put
+    /// the matching comparison back into its loading state before dispatching. No failed write choice is replayed.
+    pub fn recheck_after_sign_in(&mut self, candidate: Option<&SignInCandidate>) -> Option<Job> {
+        if self.quitting {
+            return None;
+        }
+        let job = if let Some(candidate) = candidate {
+            if !self.sign_in_target_current(candidate) {
+                return None;
+            }
+            match &candidate.retry {
+                SignInRetry::Draft(input) => {
+                    self.draft.as_mut()?.stage = DraftStage::Loading;
+                    Job::PreviewSource(input.clone())
+                }
+                SignInRetry::Source { scope, .. } => Job::Check(scope.clone()),
+                SignInRetry::Diff { lane, skill, preview, .. } => Job::Diff { repo: lane.id.clone(), skill: skill.clone(), preview: *preview },
+            }
+        } else {
+            if !self.board.source_views(&self.cfg, 0).iter().any(|view| view.need.is_some()) {
+                return None;
+            }
+            Job::Check(None)
+        };
+        self.want_job(job.clone(), JobTrigger { own_recheck: true, ..JobTrigger::new(ActionOrigin::Other) });
+        Some(job)
     }
 
     fn note_app_update(&mut self, result: Result<String, String>, now: UnixSecs, settled: &mut Settled) {
@@ -1668,13 +2164,13 @@ impl App {
         }
         if now >= self.not_before {
             if !self.started {
-                self.want(Job::Startup);
+                self.want_from(Job::Startup, ActionOrigin::Startup);
             } else if self.next_wake.is_some_and(|wake| wake <= now) {
-                self.want(Job::Poll);
+                self.want_from(Job::Poll, ActionOrigin::ScheduledPoll);
             }
         }
         if self.update_due(now).is_some_and(|at| at <= now) {
-            self.want(Job::ScheduledUpdate);
+            self.want_from(Job::ScheduledUpdate, ActionOrigin::ScheduledPoll);
         }
     }
 
@@ -1691,32 +2187,36 @@ impl App {
         self.at_sign_in = true;
         self.hold(now + SIGN_IN_GRACE);
         self.update_hold = self.update_hold.max(now + SIGN_IN_GRACE);
-        if self.queue.contains(&Job::Startup) {
-            self.queue.retain(|job| *job != Job::Startup);
-            self.sign_in_wait = true;
-            self.board.set_waiting(true);
-        }
+        self.queue.retain(|job, trigger| {
+            if *job == Job::Startup {
+                self.sign_in_wait = Some(trigger);
+                self.board.set_waiting(true);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// The user opened the window or asked for a job. A first look still waiting after sign-in starts now, at full
     /// speed, since they are waiting for it. A check the timer starts still gives the network its time.
     pub fn user_here(&mut self) {
-        if self.sign_in_wait {
+        if self.sign_in_wait.is_some() {
             self.at_sign_in = false;
-            self.want(Job::Startup);
+            self.want_from(Job::Startup, ActionOrigin::Startup);
         }
     }
 
     /// Nothing more starts; the queue ends with saving what is waiting to be saved.
     pub fn quit(&mut self) {
         self.queue.clear();
-        self.queue.push_back(Job::Flush);
+        self.queue.insert(0, Job::Flush, JobTrigger::new(ActionOrigin::Other));
         self.quitting = true;
     }
 
     pub(crate) fn finish_on_quit(&mut self, clean_and_flushed: bool, before: Instant) -> bool {
         if clean_and_flushed && self.quitting && self.has_quit_update() && self.is_idle() && Instant::now() < before {
-            self.queue.push_back(Job::InstallOnQuit { before });
+            self.queue.insert(0, Job::InstallOnQuit { before }, JobTrigger::new(ActionOrigin::Other));
             true
         } else {
             false
@@ -1753,14 +2253,27 @@ fn removed_text(label: &str, lanes: &[(String, SourceKind, RemoveReport)]) -> (S
     (text, attention)
 }
 
+fn need_matches_repo(need: &Need, repo: &str) -> bool {
+    need.repo.as_deref().is_none_or(|name| name.eq_ignore_ascii_case(repo))
+}
+
+fn recheck_scope(job: &Job, source: &str) -> Option<CheckTarget> {
+    match job {
+        Job::Check(Some(lane @ CheckTarget::Lane(_))) => Some(lane.clone()),
+        Job::Check(_) | Job::Poll => Some(CheckTarget::Source(source.to_owned())),
+        // A retry can check what is safe now; it cannot re-use consent for a failed choice.
+        _ => None,
+    }
+}
+
 fn backoff(failures: u32) -> UnixSecs {
     let doublings = failures.saturating_sub(1).min(16);
     (FAILURE_BACKOFF << doublings).min(MAX_FAILURE_BACKOFF)
 }
 
-fn shown(job: &Job, result: Result<DiffReport, String>) -> Option<Shown> {
+fn shown(job: &Job, request: u64, result: Result<DiffReport, String>, need: Option<Need>) -> Option<Shown> {
     match job {
-        Job::Diff { repo, skill, preview } => Some(Shown { repo: repo.clone(), skill: skill.clone(), preview: *preview, result }),
+        Job::Diff { repo, skill, preview } => Some(Shown { request, repo: repo.clone(), skill: skill.clone(), preview: *preview, result, need }),
         _ => None,
     }
 }
@@ -1837,7 +2350,7 @@ mod tests {
     }
 
     fn failed_check(label: &str, message: &str) -> SyncReport {
-        let outcome = Outcome::Failed(Failure { kind: FailureKind::Network, message: message.to_string(), retry_at: None });
+        let outcome = Outcome::Failed(Failure { kind: FailureKind::Network, message: message.to_string(), retry_at: None, need: None });
         checked(vec![repo_report(label, outcome)])
     }
 
@@ -1898,7 +2411,7 @@ mod tests {
             _ => (Outcome::Unchanged, true),
         });
         assert_eq!(summary(&agent_waits, false, &cfg), "Checked: some agents need your attention");
-        let lost = Failure { kind: FailureKind::Network, message: "the connection was lost".into(), retry_at: None };
+        let lost = Failure { kind: FailureKind::Network, message: "the connection was lost".into(), retry_at: None, need: None };
         let failed = checked(
             kinds.iter().map(|&k| RepoReport { repo_id: source.lanes.id(k).unwrap().into(), ..repo_report("lane", Outcome::Failed(lost.clone())) }).collect(),
         );
@@ -1921,6 +2434,83 @@ mod tests {
         app.want(choice.clone());
         assert_eq!(app.next_order().unwrap().job, choice);
         assert!(app.next_order().is_none(), "only one worker owns the engine");
+    }
+
+    fn signin_empty_queue() -> App {
+        let mut app = App::new(Config::default(), PathBuf::from("unused"));
+        app.queue.clear();
+        app
+    }
+
+    fn signin_expect_origin(app: &mut App, job: Job, origin: ActionOrigin) {
+        let order = app.next_order().expect("job expected");
+        assert_eq!(order.job, job);
+        app.finish(app_update_done(order.job, app.update_generation, Ok(Answer::Planned)), 0);
+        assert_eq!(app.finished_origin(), origin);
+    }
+
+    #[test]
+    fn signin_job_merges_keep_the_strongest_origin_in_both_arrival_orders() {
+        use ActionOrigin::*;
+        let scoped = Job::check_source("s".into());
+        for (first, second) in [(TraySyncNow, SourceTryAgain), (SourceTryAgain, TraySyncNow)] {
+            let mut app = signin_empty_queue();
+            assert!(app.want_from(scoped.clone(), first));
+            assert!(!app.want_from(scoped.clone(), second));
+            signin_expect_origin(&mut app, scoped.clone(), SourceTryAgain);
+            assert!(app.is_idle());
+        }
+        for covered in [Job::Poll, scoped, Job::Look] {
+            for (first, second) in [(TraySyncNow, SourceTryAgain), (SourceTryAgain, TraySyncNow)] {
+                let mut app = signin_empty_queue();
+                assert!(app.want_from(Job::Check(None), first));
+                assert!(!app.want_from(covered.clone(), second));
+                signin_expect_origin(&mut app, Job::Check(None), SourceTryAgain);
+                assert!(app.is_idle());
+
+                let mut app = signin_empty_queue();
+                assert!(app.want_from(covered.clone(), first));
+                assert!(app.want_from(Job::Check(None), second));
+                signin_expect_origin(&mut app, Job::Check(None), SourceTryAgain);
+                assert!(app.is_idle());
+            }
+        }
+    }
+
+    #[test]
+    fn signin_origins_travel_through_plan_coverage_and_delayed_startup_without_reordering() {
+        use ActionOrigin::*;
+        let mut app = App::new(Config::default(), PathBuf::from("unused"));
+        assert!(!app.want_from(Job::Look, WindowSyncNow));
+        app.started_by_windows(0);
+        assert!(!app.want_from(Job::Look, TraySyncNow));
+        assert!(app.queued().is_empty());
+        app.user_here();
+        assert!(!app.want_from(Job::Plan, Other));
+        signin_expect_origin(&mut app, Job::Startup, WindowSyncNow);
+
+        let keep = Job::Resolve { repo: "s".into(), skill: "alpha".into(), how: Resolution::KeepMine };
+        assert!(app.want_from(Job::Poll, BackgroundPoll));
+        assert!(app.want_from(keep.clone(), Resolve));
+        assert!(!app.want_from(Job::Plan, SourceTryAgain));
+        signin_expect_origin(&mut app, keep, Resolve);
+        signin_expect_origin(&mut app, Job::Poll, BackgroundPoll);
+
+        assert!(app.want_from(Job::Plan, Retry));
+        app.reload_before_next_job();
+        signin_expect_origin(&mut app, Job::Plan, Retry);
+    }
+
+    #[test]
+    fn signin_real_startup_and_timer_jobs_report_non_foreground_origins() {
+        let mut app = App::new(Config::default(), PathBuf::from("unused"));
+        app.queue_initial_settings_load();
+        signin_expect_origin(&mut app, Job::LoadSettings, ActionOrigin::Startup);
+        signin_expect_origin(&mut app, Job::Startup, ActionOrigin::Startup);
+        app.started = true;
+        app.next_wake = Some(0);
+        app.on_timer(0);
+        signin_expect_origin(&mut app, Job::Poll, ActionOrigin::ScheduledPoll);
     }
 
     #[test]

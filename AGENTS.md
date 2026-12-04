@@ -12,9 +12,18 @@ These rules keep that from happening. Read [ARCHITECTURE.md](ARCHITECTURE.md) be
 - Never run GitHub Copilot CLI against `%USERPROFILE%\.copilot` or `%LOCALAPPDATA%\copilot`, even for a list.
   Tests and live runs that launch it must set both `COPILOT_HOME` and `COPILOT_CACHE_HOME` to separate throwaway
   folders and set `COPILOT_AUTO_UPDATE=false`. Check both paths before starting; do not inherit real ones.
-- Never run `tss token set` or `tss token clear`, and never start the app with the real settings. The saved GitHub token
-  is shared by every copy of the app.
-- Never print, log or save a token.
+- Never run `tss token set` or `tss token clear`, and never start the app with the real settings.
+  Copies without test isolation share the real saved GitHub token.
+- No script may print, log or save a token, even a test token. This rule also applies outside scripts.
+  A fake sign-in tool may send a made-up, token-shaped value only to the app's private pipe, never a real token.
+- Tests and live runs of GitHub sign-in itself (the wizard, `gh auth login` or Git's credential flow) never start
+  the real `gh`, Git or Git Credential Manager, or use the real saved token. Use the fake fixture programs and
+  disposable Windows Credential Manager targets: `TSS_HOME` or `TSS_TEST_ROOT` selects
+  `tiny-skill-sync-test:github-token-<tag>` for that folder. Unit tests use a test target even without those variables.
+  `Remove-TestCredentials` in `scripts\common.ps1` only removes credentials with the `tiny-skill-sync-test:` prefix.
+- Other live scenarios run app copies with `TSS_NO_SAVED_TOKEN=1`. When the app needs the developer's GitHub CLI
+  sign-in, it may use only the [read-only stand-in](CONTRIBUTING.md#sign-in-isolation). It never uses real Git for
+  sign-in. The harness's GitHub preflight and fixture work are separate.
 - Never write Windows' startup keys (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and
   `...\Explorer\StartupApproved\Run`): never run `tss startup on` or `off`, nor turn the Start with Windows switch or
   accept its offer, in a copy without `TSS_HOME`. Copies with `TSS_HOME` and the tests keep their entry under

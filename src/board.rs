@@ -26,6 +26,7 @@ use crate::pathsafe::{fold, printable};
 use crate::plugins::{Choice, Operation, Status};
 use crate::reconcile::{Hold, LocalState, Skip, Verdict};
 use crate::seen::Seen;
+use crate::signin::Need;
 use crate::source::{PreviewDestination, SourceKind};
 use crate::sources::SourceConfig;
 use crate::state::PluginSourceState;
@@ -259,6 +260,8 @@ pub struct SourceView {
     pub enabled: bool,
     pub status: String,
     pub detail: Option<String>,
+    /// Engine's sign-in reason for the lane failure shown here, for Wiring and Wizard look.
+    pub need: Option<Need>,
     pub level: Level,
     pub last_check: Option<UnixSecs>,
     pub private: bool,
@@ -342,6 +345,7 @@ pub fn preview_source_view(preview: &LocationPreview) -> SourceView {
         enabled: preview.source.enabled,
         status: String::new(),
         detail: preview.inventory.marketplace_problem.clone(),
+        need: None,
         level: Level::Ok,
         last_check: None,
         private: preview.source.use_token,
@@ -501,32 +505,41 @@ fn plugin_capabilities(details: &crate::inventory::PluginDetails) -> String {
     if names.is_empty() { "nothing declared".to_string() } else { names.join(", ") }
 }
 
+struct LaneStatus<'a> {
+    level: Level,
+    status: String,
+    detail: Option<String>,
+    attention: usize,
+    empty: bool,
+    need: Option<&'a Need>,
+}
+
 /// The status of a source from its lanes that sync: an error first, then every row that needs attention, then the
 /// worst lane. A lane whose listing had nothing in it does not count while another lane has something, unless its last
 /// check failed. When the listing has items only of types that are off, the source is "Sync off", not "Nothing found".
-fn worst_of(label: &str, lanes: Vec<(Level, String, Option<String>, usize, bool)>, off_listed: bool) -> (Level, String, Option<String>) {
-    let some = lanes.iter().any(|l| !l.4);
+fn worst_of(label: &str, lanes: Vec<LaneStatus<'_>>, off_listed: bool) -> (Level, String, Option<String>, Option<Need>) {
+    let some = lanes.iter().any(|l| !l.empty);
     if !some && off_listed {
-        return (Level::Ok, "Sync off".to_string(), None);
+        return (Level::Ok, "Sync off".to_string(), None, None);
     }
     if !some && lanes.len() > 1 {
-        return (Level::Attention, "Nothing found".to_string(), Some(format!("Nothing to sync was found in {label}. Check the branch and folder.")));
+        return (Level::Attention, "Nothing found".to_string(), Some(format!("Nothing to sync was found in {label}. Check the branch and folder.")), None);
     }
-    let lanes: Vec<_> = lanes.into_iter().filter(|l| !(some && l.4)).collect();
-    if let Some(failed) = lanes.iter().find(|l| l.0 == Level::Error) {
-        return (Level::Error, failed.1.clone(), failed.2.clone());
+    let lanes: Vec<_> = lanes.into_iter().filter(|l| !(some && l.empty)).collect();
+    if let Some(failed) = lanes.iter().find(|l| l.level == Level::Error) {
+        return (Level::Error, failed.status.clone(), failed.detail.clone(), failed.need.cloned());
     }
-    let attention: usize = lanes.iter().map(|l| l.3).sum();
+    let attention: usize = lanes.iter().map(|l| l.attention).sum();
     if attention > 0 {
-        return (Level::Attention, format!("Needs attention ({attention})"), None);
+        return (Level::Attention, format!("Needs attention ({attention})"), None, None);
     }
-    if let Some(worst) = lanes.iter().find(|l| l.0 == Level::Attention) {
-        return (Level::Attention, worst.1.clone(), worst.2.clone());
+    if let Some(worst) = lanes.iter().find(|l| l.level == Level::Attention) {
+        return (Level::Attention, worst.status.clone(), worst.detail.clone(), None);
     }
-    match lanes.iter().find(|l| l.1 != "Up to date") {
-        Some(other) => (Level::Ok, other.1.clone(), other.2.clone()),
-        None if lanes.is_empty() => (Level::Ok, "Not checked yet".to_string(), None),
-        None => (Level::Ok, "Up to date".to_string(), None),
+    match lanes.iter().find(|l| l.status != "Up to date") {
+        Some(other) => (Level::Ok, other.status.clone(), other.detail.clone(), None),
+        None if lanes.is_empty() => (Level::Ok, "Not checked yet".to_string(), None, None),
+        None => (Level::Ok, "Up to date".to_string(), None, None),
     }
 }
 
@@ -1071,7 +1084,7 @@ impl Board {
 
     pub(crate) fn note_plugin_failure(&mut self, id: &str, message: &str) {
         self.repos.entry(id.to_owned()).or_default().check =
-            Some(Outcome::Failed(Failure { kind: FailureKind::Local, message: message.to_owned(), retry_at: None }));
+            Some(Outcome::Failed(Failure { kind: FailureKind::Local, message: message.to_owned(), retry_at: None, need: None }));
     }
 
     pub(crate) fn has_plugin_rows(&self, id: &str) -> bool {
@@ -1250,7 +1263,6 @@ impl Board {
         let types = source.effective_types(cfg.global());
         let seen = self.seen.get(&source.id);
         let mut kinds = Vec::new();
-        // (level, status, detail, attention rows, lists nothing and has no rows)
         let mut lanes = Vec::new();
         let mut last_check = None;
         let mut private = source.use_token;
@@ -1270,7 +1282,8 @@ impl Board {
                     let listed_none = board.is_some_and(|b| b.lists_nothing) || seen.is_some_and(|s| s.summary.found[index] == 0);
                     let empty = listed_none && view.skills.is_empty() && view.level != Level::Error;
                     let attention = view.skills.iter().filter(|r| r.level >= Level::Attention).count();
-                    lanes.push((view.level, view.status.clone(), view.detail.clone(), attention, empty));
+                    let need = board.and_then(|b| b.check.as_ref()).and_then(Outcome::need);
+                    lanes.push(LaneStatus { level: view.level, status: view.status.clone(), detail: view.detail.clone(), attention, empty, need });
                     (view.skills, view.status, view.level)
                 }
                 None => {
@@ -1300,8 +1313,8 @@ impl Board {
                 level,
             });
         }
-        let (level, status, detail) =
-            if !source.enabled { (Level::Ok, "Disabled".to_string(), None) } else { worst_of(&source_label(source), lanes, off_listed) };
+        let (level, status, detail, need) =
+            if !source.enabled { (Level::Ok, "Disabled".to_string(), None, None) } else { worst_of(&source_label(source), lanes, off_listed) };
         SourceView {
             id: source.id.clone(),
             label: source_label(source),
@@ -1312,6 +1325,7 @@ impl Board {
             enabled: source.enabled,
             status,
             detail,
+            need,
             level,
             last_check,
             private,
@@ -1731,7 +1745,7 @@ mod tests {
     }
 
     fn failure(kind: FailureKind) -> Failure {
-        Failure { kind, message: "it went wrong".to_string(), retry_at: None }
+        Failure { kind, message: "it went wrong".to_string(), retry_at: None, need: None }
     }
 
     fn failed(kind: FailureKind) -> Outcome {
@@ -1836,6 +1850,26 @@ mod tests {
         let view = board.source_views(&cfg, NOW).remove(0);
         assert_eq!(view.level, Level::Error, "a type that could not be checked is the worst");
         assert_eq!(board.health(&cfg), Health::Error);
+    }
+
+    #[test]
+    fn source_signin_need_follows_the_lane_failure_shown() {
+        let cfg = mixed();
+        let mut board = Board::new();
+        let need = Need { kind: crate::signin::NeedKind::TokenRefused, repo: Some("o/s".into()) };
+        let auth = Outcome::Failed(Failure { need: Some(need.clone()), ..failure(FailureKind::Auth) });
+        board.note_sync(&sync_of(vec![report("s", failed(FailureKind::Network), vec![]), report("s-agents", auth, vec![])]), NOW);
+
+        let source = |b: &Board| b.source_views(&cfg, NOW).remove(0);
+        let view = source(&board);
+        assert_eq!((view.status.as_str(), view.need), ("No connection", None));
+
+        board.note_sync(&sync_of(vec![report("s", Outcome::Unchanged, vec![])]), NOW);
+        let view = source(&board);
+        assert_eq!((view.status.as_str(), view.need), ("Access refused", Some(need)));
+
+        board.note_sync(&sync_of(vec![report("s-agents", Outcome::Unchanged, vec![])]), NOW);
+        assert!(source(&board).need.is_none());
     }
 
     #[test]
@@ -2312,7 +2346,8 @@ mod tests {
 
     #[test]
     fn a_wait_asked_for_by_github_is_explained_while_it_lasts() {
-        let limited = |retry_at| Outcome::Failed(Failure { kind: FailureKind::RateLimited, message: "Limit reached.".to_string(), retry_at: Some(retry_at) });
+        let limited =
+            |retry_at| Outcome::Failed(Failure { kind: FailureKind::RateLimited, message: "Limit reached.".to_string(), retry_at: Some(retry_at), need: None });
         assert_eq!(view(&after(limited(NOW + 600), Vec::new())).detail.as_deref(), Some("Limit reached. Next try in 10 minutes."));
         assert_eq!(view(&after(limited(NOW - 1), Vec::new())).detail.as_deref(), Some("Limit reached."), "a wait that is over is not mentioned");
         assert_eq!(view(&after(limited(NOW), Vec::new())).detail.as_deref(), Some("Limit reached."), "nor one that ends this very second");

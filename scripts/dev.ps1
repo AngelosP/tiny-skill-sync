@@ -11,12 +11,12 @@
   tss      Run the command line on the sandbox: scripts\dev.ps1 tss status
   dry-run  Show what a check would change. Options: -Repo OWNER/NAME -UseToken -Release
   bench    Measure startup, memory, CPU and disk use against the budgets. Options: see scripts\bench.ps1
-  e2e      Run the real app against real GitHub test repositories and check what it does. Options: see scripts\e2e.ps1
+  e2e      Check the real app against GitHub test repositories or a local fixture. Options: see scripts\e2e.ps1
   soak     Leave the app running for an hour or so against a test repository and measure it. Options: see scripts\soak.ps1
   demo     Make the captioned README GIF with throwaway fixture data. Options: -Python PATH -SkipBuild
   clean    Close the sandbox copy and any copy a live script left running, delete the sandbox, test leftovers in %TEMP%,
-           the test startup entries (HKCU\Software\tiny-skill-sync-test) and bench results. Keeps target\ (use
-           'cargo clean' for that).
+           the test startup entries (HKCU\Software\tiny-skill-sync-test), test credentials (tiny-skill-sync-test:*)
+           and bench results. Keeps target\ (use 'cargo clean' for that).
   logo     Write the logo files in assets\ again from src\logo.rs (the exes' icon, the PNGs, the SVG, the favicon).
   help     This text.
 
@@ -81,7 +81,9 @@ switch ($Task) {
             ForEach-Object { Remove-Item -Force $_.FullName; $gone += $_.FullName }
         # The startup entries of tests and scripts: never Windows' own Run key.
         if (Test-Path $TestRegistryRoot) { Remove-Item -Recurse -Force $TestRegistryRoot; $gone += $TestRegistryRoot }
-        if ($gone.Count -eq 0) { 'Nothing to clean.' } else { $gone | ForEach-Object { "Deleted $_" } }
+        $credentials = Remove-TestCredentials
+        if ($credentials -gt 0) { "Deleted $credentials test credential(s)." }
+        if ($gone.Count -eq 0 -and $credentials -eq 0) { 'Nothing to clean.' } else { $gone | ForEach-Object { "Deleted $_" } }
     }
     { $_ -in 'help', '/?' } {
         Get-Help $PSCommandPath -Detailed | Out-Host

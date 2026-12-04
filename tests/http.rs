@@ -17,13 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use common::{FakeTokens, World, config, only, repo, sync_all};
+use common::{FakeRemote, FakeTokens, World, canary_token, config, only, repo, sync_all};
 use serde_json::json;
+use tiny_skill_sync::board::Board;
 use tiny_skill_sync::config::RepoConfig;
 use tiny_skill_sync::engine::{Engine, Outcome, SyncReport};
 use tiny_skill_sync::github::{FailureKind, GitHubRemote, Remote, RemoteError, RepoRef, TreeReply, now_epoch};
 use tiny_skill_sync::hash::blob_hex;
 use tiny_skill_sync::secret::Secret;
+use tiny_skill_sync::signin::{Need, NeedKind};
 use tiny_skill_sync::win::http::{Client, HttpError, Request, Url};
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -526,6 +528,98 @@ fn matching_heads_reject_invalid_incomplete_and_unbounded_answers() {
     assert!((now + 123..=now_epoch() + 123).contains(&e.retry_at.unwrap()));
     assert!(remote.matching_heads(&repo, "absent", None, &go()).unwrap().is_empty());
     assert_eq!(server.seen().iter().filter(|req| req.target.contains("/loop?")).count(), 20);
+}
+
+#[test]
+fn signin_engine_viewer_sends_one_bearer_get_and_never_follows_a_redirect() {
+    let raw = FakeServer::start(|_| answer(200, r#"{"login":"wrong-origin"}"#));
+    let redirect = format!("{}/not-github", raw.base());
+    let requests = AtomicUsize::new(0);
+    let api = FakeServer::start(move |_| {
+        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+            answer(200, r#"{"id":42,"login":"test-user"}"#)
+        } else {
+            answer(302, "").header("Location", &redirect)
+        }
+    });
+    let remote = GitHubRemote::with_bases(&format!("{}/api", api.base()), &raw.base()).unwrap();
+    let candidate = canary_token();
+    assert!(matches!(remote.viewer(&Secret::new("not a GitHub token"), &go()), Err(e) if e.kind == FailureKind::Auth));
+    assert!(api.seen().is_empty());
+
+    assert!(remote.viewer(&candidate, &go()).is_ok_and(|login| login == "test-user"));
+    assert!(matches!(remote.viewer(&candidate, &go()), Err(e) if e.kind == FailureKind::Redirect && e.status == Some(302)));
+    let authorization = format!("Bearer {}", candidate.expose());
+    let seen = api.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r.method == "GET" && r.target == "/api/user" && r.header("authorization") == Some(authorization.as_str())));
+    assert!(raw.seen().is_empty(), "the redirect target must not receive any request or credential");
+}
+
+#[test]
+fn signin_engine_viewer_requires_a_bounded_json_object_and_keeps_auth_status() {
+    let requests = AtomicUsize::new(0);
+    let api = FakeServer::start(move |request| match requests.fetch_add(1, Ordering::SeqCst) {
+        0 => answer(200, " ".repeat(80 * 1024)).chunked(true),
+        1 => answer(200, "not JSON"),
+        2 => answer(200, r#"["test-user"]"#),
+        3 => answer(200, json!({"login": request.header("authorization").unwrap_or("").trim_start_matches("Bearer ")}).to_string()),
+        4 => answer(401, json!({"message": request.header("authorization")}).to_string()),
+        5 => answer(403, "{}"),
+        _ => answer(403, r#"{"message":"You have exceeded a secondary rate limit."}"#).header("Retry-After", "17"),
+    });
+    let remote = api.remote();
+    let candidate = canary_token();
+    let start = now_epoch();
+    for (kind, status, need) in [
+        (FailureKind::TooLarge, None, None),
+        (FailureKind::Protocol, None, None),
+        (FailureKind::Protocol, None, None),
+        (FailureKind::Protocol, None, None),
+        (FailureKind::Auth, Some(401), Some(NeedKind::TokenRefused)),
+        (FailureKind::Auth, Some(403), Some(NeedKind::AccessDenied)),
+        (FailureKind::RateLimited, Some(403), Some(NeedKind::RateLimited { authenticated: true })),
+    ] {
+        let Err(e) = remote.viewer(&candidate, &go()) else { panic!("the viewer response must be rejected") };
+        assert!(!format!("{e} {e:?}").contains(candidate.expose()), "the viewer leaked a credential");
+        assert_eq!((e.kind, e.status, e.need), (kind, status, need.map(|kind| Need { kind, repo: None })));
+        if kind == FailureKind::RateLimited {
+            assert!((start + 17..=now_epoch() + 17).contains(&e.retry_at.unwrap()));
+        } else {
+            assert!(e.retry_at.is_none());
+        }
+    }
+}
+
+#[test]
+fn signin_engine_echoed_credentials_do_not_reach_errors_activity_or_disk() {
+    let api = FakeServer::start(|req| {
+        let sent = req.header("authorization").unwrap_or("");
+        let detail = if req.target == "/api/user" { sent.to_owned() } else { format!("{}{sent}", "x".repeat(140)) };
+        answer(403, json!({"message": detail}).to_string())
+    });
+    let candidate = canary_token();
+    let w = World::new("signin-http-report");
+    let fake = FakeRemote::new();
+    fake.seed_standard(common::REPO);
+    let cfg = config(vec![RepoConfig { use_token: true, ..repo("fx", common::REPO, "skills") }]);
+    let tokens = FakeTokens::some(candidate.expose());
+    sync_all(&mut w.engine_with(&fake, &tokens), &cfg);
+    let before = w.snapshot();
+
+    let mut engine = engine(&w, api.remote(), &tokens);
+    let report = sync_all(&mut engine, &cfg);
+    let mut board = Board::default();
+    board.note_sync(&report, 10);
+    let source = &board.source_views(&cfg, 10)[0];
+    assert_eq!(source.need, Some(Need { kind: NeedKind::AccessDenied, repo: Some(common::REPO.into()) }));
+    let direct = engine.diff(&cfg, "fx", "alpha", &go()).unwrap_err();
+    let preview = engine.preview_location(&cfg, common::REPO, true, &go()).unwrap_err();
+    let seen = format!("{report:?} {source:?} {direct} {direct:?} {preview} {preview:?} {:?}", board.messages().collect::<Vec<_>>());
+    let prefix = &candidate.expose()[..10];
+    assert!(!seen.contains(prefix), "even a truncated credential must not reach errors or Activity");
+    assert!(seen.contains("GitHub refused access") && seen.contains(&"x".repeat(140)));
+    assert_eq!(w.snapshot(), before);
 }
 
 #[test]

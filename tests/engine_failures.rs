@@ -3,15 +3,20 @@
 mod common;
 
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
-use tiny_skill_sync::config::RepoConfig;
-use tiny_skill_sync::engine::{ApplyResult, Engine, EngineError, Failure, Outcome, RepoReport, Resolution, SyncOptions, Which};
-use tiny_skill_sync::github::{FailureKind, Remote, RemoteError, RepoRef, TreeReply};
+use tiny_skill_sync::app::{self, Answer, App, Job, SettingsSource};
+use tiny_skill_sync::board::Board;
+use tiny_skill_sync::config::{Config, RepoConfig, save_token_env};
+use tiny_skill_sync::engine::{ApplyResult, Engine, EngineError, Failure, Outcome, RepoReport, Resolution, SyncOptions, Which, probe_token};
+use tiny_skill_sync::github::{self, FailureKind, Remote, RemoteError, RepoRef, TreeReply};
 use tiny_skill_sync::reconcile::Verdict;
 use tiny_skill_sync::secret::Secret;
+use tiny_skill_sync::signin::{Need, NeedKind, ProbeResult};
+use tiny_skill_sync::win::http::Response;
 
 const ALL_KINDS: [FailureKind; 10] = [
     FailureKind::Auth,
@@ -126,6 +131,245 @@ fn no_error_from_github_is_ever_read_as_a_deletion_or_changes_anything() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RetrySite {
+    Check,
+    HistoryHead,
+    SourcePreview,
+    LocationPreview,
+}
+
+fn github_failure(status: u16, secondary: bool, authenticated: bool) -> RemoteError {
+    let mut response = Response { status, ..Response::default() };
+    if secondary {
+        response.error_body = br#"{"message":"You have exceeded a secondary rate limit."}"#.to_vec();
+    } else if status == 429 {
+        response.headers = vec![("retry-after".into(), "720".into())];
+    }
+    github::failure(&response, REPO, authenticated, T0)
+}
+
+fn check_during_settings_edit(job: Job, edit: impl FnOnce(&Path) + Send + 'static) -> (World, RepoReport) {
+    let w = World::new("settings-during-check");
+    let path = w.paths().config_file();
+    let mut cfg = standard_config();
+    cfg.skills_dir = Some(w.skills.to_string_lossy().into_owned());
+    cfg.save(&path).unwrap();
+    let remote = FakeRemote::new();
+    remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V1);
+    let (mut engine, _) = w.engine_at(&remote, &FakeTokens::none());
+    let mut app = App::new(cfg, w.skills.clone());
+    app.set_settings_source(SettingsSource::new(path.clone(), w.root.clone()));
+    let order = app.next_order().unwrap();
+    let mut done = app::perform(&mut engine, &order, &cancel_flag());
+    assert!(matches!(done.result, Ok(Answer::Started(_))), "{:?}", done.result);
+    app.settings_reloaded(done.settings.take().unwrap().result.unwrap(), &done.job);
+    app.finish(done, T0);
+
+    let mut edit = Some(edit);
+    remote.on_call(move |call| {
+        if call.starts_with("tree ")
+            && let Some(edit) = edit.take()
+        {
+            edit(&path);
+        }
+    });
+    assert!(app.want(job));
+    let order = app.next_order().unwrap();
+    let done = app::perform(&mut engine, &order, &cancel_flag());
+    let Ok(Answer::Checked { mut sync, .. }) = done.result else { panic!("expected a completed check: {:?}", done.result) };
+    assert_eq!(sync.repos.len(), 1, "{sync:?}");
+    (w, sync.repos.pop().unwrap())
+}
+
+#[test]
+fn engine_rejects_a_source_change_during_a_portable_check() {
+    use tiny_skill_sync::portable;
+
+    let w = World::new("portable-settings-during-check");
+    let path = w.paths().config_file();
+    let mut cfg = standard_config();
+    cfg.skills_dir = Some(w.skills.to_string_lossy().into_owned());
+    cfg.save(&path).unwrap();
+    portable::export(&w.root, &cfg).unwrap();
+    let exported = portable::load_sources(&w.root).unwrap().unwrap();
+    portable::save_changes(&w.root, &exported, &cfg).unwrap();
+
+    let remote = FakeRemote::new();
+    remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V1);
+    let (mut engine, _) = w.engine_at(&remote, &FakeTokens::none());
+    let mut app = App::new(cfg.clone(), w.skills.clone());
+    app.set_settings_source(SettingsSource::new(path, w.root.clone()));
+    let order = app.next_order().unwrap();
+    let mut done = app::perform(&mut engine, &order, &cancel_flag());
+    let loaded = done.settings.take().unwrap().result.unwrap();
+    assert!(loaded.portable);
+    app.settings_reloaded(loaded, &done.job);
+    app.finish(done, T0);
+
+    let dir = w.root.clone();
+    let mut updated = cfg.clone();
+    updated.edit(|sources, _| sources[0].branch = "other".into());
+    let mut updated = Some(updated);
+    remote.on_call(move |call| {
+        if call.starts_with("tree ")
+            && let Some(updated) = updated.take()
+        {
+            portable::save_changes(&dir, &cfg, &updated).unwrap();
+        }
+    });
+    assert!(app.want(Job::Check(None)));
+    let done = app::perform(&mut engine, &app.next_order().unwrap(), &cancel_flag());
+    let Ok(Answer::Checked { sync, .. }) = done.result else { panic!("expected a completed check") };
+    let Outcome::Failed(failure) = &only(&sync).outcome else { panic!("a stale portable source was not rejected") };
+    assert_eq!(failure.kind, FailureKind::Local);
+    assert_eq!(failure.message, "the source settings changed; reload them and try again");
+    assert!(w.skill_names().is_empty(), "the stale source must not reach the disk");
+}
+
+#[test]
+fn engine_settings_change_during_check_allows_a_new_sign_in_variable_name() {
+    for job in [Job::Poll, Job::Check(None)] {
+        let (w, report) = check_during_settings_edit(job.clone(), |path| save_token_env(path, "FIXTURE_GITHUB_NAME").unwrap());
+        assert!(matches!(report.outcome, Outcome::Synced), "{job:?}: {:?}", report.outcome);
+        assert_eq!(w.read("alpha/SKILL.md"), ALPHA_V1);
+        assert_eq!(Config::load_sources(&w.paths().config_file()).unwrap().token_env.as_deref(), Some("FIXTURE_GITHUB_NAME"));
+    }
+}
+
+#[test]
+fn engine_settings_change_during_check_still_blocks_source_and_other_changes() {
+    for change in ["source", "global rules", "skills folder", "default interval", "app updates"] {
+        let (w, report) = check_during_settings_edit(Job::Check(None), move |path| {
+            save_token_env(path, "FIXTURE_GITHUB_NAME").unwrap();
+            let mut cfg = Config::load_sources(path).unwrap();
+            match change {
+                "source" => cfg.edit(|sources, _| sources[0].branch = "other".into()),
+                "global rules" => cfg.edit(|_, global| global.include_repo_items = !global.include_repo_items),
+                "skills folder" => cfg.skills_dir = Some(path.with_file_name("another-skills").to_string_lossy().into_owned()),
+                "default interval" => cfg.default_interval = tiny_skill_sync::interval::Interval::parse("6h").unwrap(),
+                "app updates" => cfg.app_update.enabled = !cfg.app_update.enabled,
+                _ => unreachable!(),
+            }
+            cfg.save(path).unwrap();
+        });
+        let failed = failure(&report);
+        assert_eq!(failed.kind, FailureKind::Local, "{change}");
+        assert_eq!(failed.message, "the source settings changed; reload them and try again", "{change}");
+        assert!(w.skill_names().is_empty(), "the stale {change} must not reach the disk");
+    }
+}
+
+#[test]
+fn signin_engine_retry_sites_keep_the_final_request_reason_and_installed_files() {
+    use NeedKind::*;
+    type Inject = fn(&FakeRemote, &str, Option<RemoteError>);
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Http(u16),
+        Network,
+    }
+    use Reply::*;
+    let failed_attempt = |reply, first, authenticated| match reply {
+        Http(status) => github_failure(status, first == 429 && status == 403, authenticated),
+        Network => error(FailureKind::Network),
+    };
+    for site in [RetrySite::Check, RetrySite::HistoryHead, RetrySite::SourcePreview, RetrySite::LocationPreview] {
+        // First HTTP status, optional retry failure, forced token, and final classification.
+        for (first, retry, forced, kind, need_kind, words, deadline) in [
+            (404, None, false, FailureKind::NotFound, Some(NotFoundWithoutToken), "could not find", None),
+            (404, Some(Http(404)), false, FailureKind::NotFound, Some(NotFoundWithToken), "sign-in cannot see it", None),
+            (404, Some(Http(401)), false, FailureKind::Auth, Some(TokenRefused), "did not accept the token", None),
+            (403, None, false, FailureKind::Auth, Some(AccessDenied), "refused access", None),
+            (401, None, false, FailureKind::Auth, Some(TokenRefused), "did not accept the token", None),
+            (401, None, true, FailureKind::Auth, Some(TokenRefused), "did not accept the token", None),
+            (429, None, false, FailureKind::RateLimited, Some(RateLimited { authenticated: false }), "gh auth login", Some(T0 + 720)),
+            (
+                429,
+                Some(Http(429)),
+                false,
+                FailureKind::RateLimited,
+                Some(RateLimited { authenticated: true }),
+                "request limit has been reached",
+                Some(T0 + 720),
+            ),
+            (429, Some(Http(403)), false, FailureKind::RateLimited, Some(RateLimited { authenticated: true }), "request limit has been reached", Some(T0 + 60)),
+            (503, None, false, FailureKind::Server, None, "having problems", None),
+            (404, Some(Network), false, FailureKind::Network, None, "Network, on purpose", None),
+        ] {
+            let w = World::new("signin-retry");
+            let remote = FakeRemote::new();
+            remote.seed_standard(REPO);
+            let candidate = canary_token();
+            let tokens = if forced || retry.is_some() { FakeTokens::some(candidate.expose()) } else { FakeTokens::none() };
+            let (mut engine, _) = w.engine_at(&remote, &tokens);
+            let cfg = config(vec![RepoConfig { use_token: forced, ..repo("fx", REPO, "skills") }]);
+            let source = cfg.find("fx").unwrap();
+            if matches!(site, RetrySite::HistoryHead) {
+                w.write("unowned/SKILL.md", "hand-written");
+                remote.put(REPO, "skills/unowned/SKILL.md", "from GitHub");
+            }
+            sync_all(&mut engine, &cfg);
+            assert!(w.exists("gamma/SKILL.md"));
+            if matches!(site, RetrySite::HistoryHead) {
+                assert!(w.state().repo("fx").unwrap().searches["unowned"].complete);
+            }
+            remote.reset();
+            remote.remove(REPO, "skills/gamma");
+            let before = w.snapshot();
+            let (prefix, fail): (&str, Inject) = match site {
+                RetrySite::Check | RetrySite::SourcePreview => ("tree ", FakeRemote::fail_tree),
+                RetrySite::HistoryHead => ("commit ", FakeRemote::fail_commit),
+                RetrySite::LocationPreview => ("default_branch ", FakeRemote::fail_default_branch),
+            };
+            let mut attempts = std::iter::once(Http(first)).chain(retry);
+            let scripted = Arc::downgrade(&remote);
+            let mut authenticated = forced;
+            remote.on_call(move |line| {
+                assert!(line.starts_with(prefix), "unexpected request after a failure");
+                let reply = attempts.next().expect("an unexpected retry");
+                fail(&scripted.upgrade().unwrap(), REPO, Some(failed_attempt(reply, first, authenticated)));
+                authenticated = true;
+            });
+
+            let expected = need_kind.map(|kind| Need { kind, repo: Some(REPO.into()) });
+            let message = match site {
+                RetrySite::Check | RetrySite::HistoryHead => {
+                    let report = sync_all(&mut engine, &cfg);
+                    let lane = only(&report);
+                    let f = failure(lane);
+                    assert_eq!((f.kind, f.retry_at, lane.outcome.need()), (kind, deadline, expected.as_ref()));
+                    if let Some(at) = deadline {
+                        assert_eq!(engine.schedule().retry_of("fx").unwrap().not_before, at.max(T0 + tiny_skill_sync::scheduler::BACKOFF_FIRST_SECS));
+                    }
+                    let mut board = Board::default();
+                    board.note_sync(&report, T0);
+                    assert_eq!(board.source_views(&cfg, T0)[0].need, expected);
+                    f.message.clone()
+                }
+                RetrySite::SourcePreview | RetrySite::LocationPreview => {
+                    let e = if matches!(site, RetrySite::SourcePreview) {
+                        engine.preview_source(&cfg, source, &cancel_flag()).unwrap_err()
+                    } else {
+                        engine.preview_location(&cfg, REPO, forced, &cancel_flag()).unwrap_err()
+                    };
+                    assert_eq!(e.need(), expected.as_ref());
+                    e.to_string()
+                }
+            };
+            let last = retry.unwrap_or(Http(first));
+            let unchanged = failed_attempt(last, first, forced || retry.is_some()).message;
+            assert!(message.starts_with(&unchanged) && message.contains(words), "{site:?}: {message}");
+            let hint = matches!(last, Http(429)) && !forced && retry.is_none()
+                || matches!(last, Http(404)) && retry.is_none() && !matches!(site, RetrySite::HistoryHead);
+            assert_eq!(message.contains("gh auth login"), hint, "{site:?}");
+            let sent: Vec<_> = remote.tokens_seen().iter().map(|(_, token)| token.is_some()).collect();
+            assert_eq!(sent, if retry.is_some() { vec![false, true] } else { vec![forced] }, "{site:?}");
+            assert_eq!(w.snapshot(), before, "{site:?}: a failed read is not a deletion");
+        }
+    }
+}
+
 #[test]
 fn a_rate_limit_is_waited_out_for_as_long_as_github_asks() {
     let mut s = Setup::installed("rate");
@@ -156,7 +400,9 @@ fn a_folder_that_vanished_upstream_is_an_error_not_a_deletion() {
 
     let report = s.sync();
 
-    assert_eq!(failure(only(&report)).kind, FailureKind::NotFound);
+    let f = failure(only(&report));
+    assert_eq!(f.kind, FailureKind::NotFound);
+    assert!(f.need.is_none(), "a complete listing proved the folder absent, not a sign-in failure");
     assert_eq!(s.w.snapshot(), before, "three installed skills are not 'removed upstream' just because their folder is gone");
 
     // It comes back exactly as it was: the stored ETag still matches, and nothing needs doing.
@@ -345,6 +591,7 @@ fn a_file_the_listing_names_that_is_not_in_the_commit_is_a_change_on_github_not_
 
     let f = failure(only(&report));
     assert_eq!(f.kind, FailureKind::Changed, "{}", f.message);
+    assert!(f.need.is_none(), "a missing pinned file is not a request to sign in");
     assert!(f.message.contains("references/guide.md") && f.message.contains("changed on GitHub") && !f.message.contains("private"), "{}", f.message);
     // Shown as a sentence (first letter capitalized), the message must still name the file as GitHub does.
     let shown = tiny_skill_sync::board::capitalized(&f.message);
@@ -367,6 +614,154 @@ fn names(map: &std::collections::BTreeMap<String, String>) -> Vec<&str> {
 // ---------------------------------------------------------------------------------------------------------------------
 // Tokens
 // ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn signin_engine_probe_checks_identity_then_visibility_with_the_candidate() {
+    let fake = FakeRemote::new();
+    let candidate = canary_token();
+    fake.seed_standard(REPO);
+    fake.make_private(REPO, candidate.expose());
+    fake.set_viewer(Ok("test-user".into()));
+    let remote = fake.client();
+    let probe = |repo| probe_token(remote.as_ref(), &candidate, repo, &cancel_flag());
+    let accepted = |can_read_repo| ProbeResult::Accepted { login: "test-user".into(), can_read_repo };
+    assert_eq!(probe(None), accepted(None));
+    assert_eq!(fake.log(), ["viewer"]);
+
+    fake.reset();
+    assert_eq!(probe(Some(REPO)), accepted(Some(true)));
+    assert_eq!(fake.log(), ["viewer".to_owned(), format!("default_branch {REPO}")]);
+    assert!(fake.tokens_seen().iter().any(|(call, token)| call == "default_branch" && token.as_deref() == Some(candidate.expose())));
+
+    fake.fail_default_branch(REPO, Some(github_failure(404, false, true)));
+    assert_eq!(probe(Some(REPO)), accepted(Some(false)));
+
+    fake.reset();
+    let credential_in_repository = format!("o/{}", candidate.expose());
+    assert!(matches!(probe(Some(&credential_in_repository)), ProbeResult::CouldNotCheck(_)));
+    assert_eq!(fake.log(), ["viewer"], "the candidate must never become part of a URL");
+}
+
+#[test]
+fn signin_engine_probe_does_not_confuse_rejection_with_an_inconclusive_check() {
+    let fake = FakeRemote::new();
+    let candidate = canary_token();
+    fake.seed_standard(REPO);
+    let remote = fake.client();
+    assert!(matches!(probe_token(remote.as_ref(), &Secret::new("ordinary-value"), Some(REPO), &cancel_flag()), ProbeResult::CouldNotCheck(_)));
+    assert!(fake.log().is_empty(), "the shape check must happen before any request");
+    assert!(matches!(probe_token(remote.as_ref(), &candidate, Some(REPO), &AtomicBool::new(true)), ProbeResult::CouldNotCheck(_)));
+    assert!(fake.log().is_empty());
+
+    for viewer in [false, true] {
+        for (kind, status, reject) in [
+            (FailureKind::Auth, Some(401), true),
+            (FailureKind::Auth, Some(403), true),
+            (FailureKind::RateLimited, Some(403), false),
+            (FailureKind::Network, None, false),
+            (FailureKind::Server, Some(503), false),
+            (FailureKind::TooLarge, None, false),
+            (FailureKind::Protocol, None, false),
+        ] {
+            fake.reset();
+            let error = RemoteError { status, ..RemoteError::new(kind, format!("https://user:{}@nowhere.invalid", candidate.expose())) };
+            if viewer {
+                fake.set_viewer(Err(error));
+                fake.fail_default_branch(REPO, None);
+            } else {
+                fake.set_viewer(Ok("test-user".into()));
+                fake.fail_default_branch(REPO, Some(error));
+            }
+            let got = probe_token(remote.as_ref(), &candidate, Some(REPO), &cancel_flag());
+            assert!(!format!("{got:?}").contains(candidate.expose()), "the probe leaked a credential");
+            if reject {
+                assert_eq!(got, ProbeResult::Rejected);
+            } else {
+                let ProbeResult::CouldNotCheck(message) = got else { panic!("a failed check is not a rejection or acceptance") };
+                assert!(message.starts_with(|c: char| c.is_ascii_uppercase()) && !message.contains("://"));
+            }
+            assert_eq!(fake.log().len(), if viewer { 1 } else { 2 }, "a failed viewer must not try the repository");
+            assert!(fake.log().iter().all(|line| !line.contains(candidate.expose())));
+        }
+    }
+
+    fake.set_viewer(Ok(candidate.expose().to_owned()));
+    assert!(matches!(probe_token(remote.as_ref(), &candidate, None, &cancel_flag()), ProbeResult::CouldNotCheck(_)));
+    fake.set_viewer(Ok("test-user".into()));
+    fake.fail_default_branch(REPO, None);
+    let cancel = Arc::new(cancel_flag());
+    let stop = Arc::clone(&cancel);
+    fake.on_call(move |line| {
+        if line.starts_with("default_branch ") {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(probe_token(remote.as_ref(), &candidate, Some(REPO), &cancel), ProbeResult::CouldNotCheck(_)));
+}
+
+#[test]
+fn signin_engine_diff_and_overwrite_keep_auth_errors_but_installed_preview_stays_offline() {
+    use NeedKind::*;
+    let s = Setup::installed("signin-followup");
+    let cfg = config(vec![private("fx", REPO)]);
+    let candidate = canary_token();
+    let mut engine = s.w.engine_with(&s.remote, &FakeTokens::some(candidate.expose()));
+    s.remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V2);
+    s.w.write("alpha/SKILL.md", "hand-written");
+    let before = s.w.snapshot();
+    let path = "skills/alpha/SKILL.md";
+    let reason = |kind| Need { kind, repo: Some(REPO.into()) };
+    let cancel = cancel_flag();
+    for (status, at_commit, expected, words) in [
+        (401, true, Some(reason(TokenRefused)), "did not accept the token"),
+        (403, false, Some(reason(AccessDenied)), "refused access"),
+        (404, false, None, "changed on GitHub while SKILL.md was being read"),
+    ] {
+        let error = github_failure(status, false, true);
+        s.remote.fail_commit(REPO, at_commit.then_some(error.clone()));
+        s.remote.fail_file(REPO, path, (!at_commit).then_some(error));
+        let diff = engine.diff(&cfg, "fx", "alpha", &cancel).unwrap_err();
+        let overwrite = engine.resolve(&cfg, "fx", "alpha", Resolution::Overwrite, &cancel).unwrap_err();
+        for e in [diff, overwrite] {
+            assert_eq!(e.need(), expected.as_ref());
+            assert!(e.to_string().contains(words), "{e}");
+        }
+        assert_eq!(s.w.snapshot(), before);
+    }
+
+    s.remote.fail_tree(REPO, Some(github_failure(401, false, true)));
+    let address = format!("https://github.com/{REPO}/tree/main/skills");
+    let e = engine.preview_location(&cfg, &address, true, &cancel).unwrap_err();
+    assert_eq!(e.need(), Some(&reason(TokenRefused)), "the listing after a successful branch lookup keeps its own reason");
+    s.remote.reset();
+    assert!(engine.preview(&cfg, "fx", "alpha", &cancel).is_ok_and(|report| report.here && !report.files.is_empty()));
+    assert!(s.remote.log().is_empty(), "the installed copy is entirely offline");
+    assert_eq!(s.w.snapshot(), before);
+}
+
+#[test]
+fn signin_viewer_uses_the_scripted_reply_with_an_in_memory_candidate() {
+    use tiny_skill_sync::github::{FixedToken, TokenProvider};
+    use tiny_skill_sync::secret::Secret;
+
+    let fake = FakeRemote::new();
+    let client = fake.client();
+    let candidate = "ghp_probe_fixture";
+    let provider = FixedToken::new(Secret::new(candidate));
+    let viewer = || {
+        let token = provider.token().unwrap();
+        assert!(token.expose() == candidate, "the provider changed the candidate");
+        client.viewer(&token, &cancel_flag())
+    };
+
+    fake.set_viewer(Ok("test-user".into()));
+    assert_eq!(viewer().unwrap(), "test-user");
+    fake.set_viewer(Err(RemoteError::new(FailureKind::Auth, "GitHub rejected the candidate")));
+    assert_eq!(viewer().unwrap_err().kind, FailureKind::Auth);
+    assert_eq!(fake.calls().viewer, 2);
+    assert_eq!(fake.log(), ["viewer", "viewer"]);
+    assert!(fake.tokens_seen().is_empty(), "the viewer must not record a candidate");
+}
 
 #[test]
 fn a_repository_that_wants_a_token_fails_before_any_request_when_there_is_none() {
@@ -556,6 +951,7 @@ fn a_remembered_private_repository_is_tried_without_the_token_once_there_is_none
     let f = failure(only(&sync_with(&mut engine, &cfg, SyncOptions { ignore_etag: true, ..SyncOptions::default() }))).clone();
     assert_eq!(f.kind, FailureKind::NotFound);
     assert!(f.message.contains("gh auth login"), "{}", f.message);
+    assert_eq!(f.need, Some(Need { kind: NeedKind::NotFoundWithoutToken, repo: Some(REPO.into()) }));
     assert_eq!(w.snapshot(), before, "nothing changed, and it is still remembered as private");
 
     // It was made public: read without a token, and no longer remembered as private.

@@ -1317,10 +1317,10 @@ fn the_token_is_saved_shown_and_cleared() {
 
     expect(&tss(&host, "token set"), 2, &["no token was given"]);
     *host.typed.lock().unwrap() = Some("ghp_example".to_string());
-    expect(&tss(&host, "token set"), 0, &["saved in Windows Credential Manager"]);
+    expect(&tss(&host, "token set"), 0, &[&format!("saved in Windows Credential Manager as {}.", tiny_skill_sync::win::cred::target())]);
     assert_eq!(host.saved.lock().unwrap().as_deref(), Some("ghp_example"));
     let ran = tss(&host, "token");
-    expect(&ran, 0, &["Saved token: yes", "GitHub CLI: not asked"]);
+    expect(&ran, 0, &[&format!("Saved token: yes, in Windows Credential Manager ({}).", tiny_skill_sync::win::cred::target()), "GitHub CLI: not asked"]);
     assert!(!ran.out.contains("ghp_example"), "the token is never shown:\n{ran:?}");
 
     expect(&tss(&host, "token clear"), 0, &["The saved token was removed."]);

@@ -8,6 +8,7 @@
 mod bench;
 pub mod control;
 pub mod dialogs;
+mod github_auth_wizard;
 pub mod page;
 pub mod paint;
 pub mod shell;
