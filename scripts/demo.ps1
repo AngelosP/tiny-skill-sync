@@ -7,8 +7,8 @@
   the automatic-update scene really waits for a five-minute scheduled check.
   Two more public repositories, AngelosP/team-copilot-skills and
   AngelosP/copilot-agents-and-rules, are only read (from main) so the window shows
-  several sources and kinds; the last scene measures the app's memory and CPU after
-  its window closes and fails above the bench budget.
+  several sources and kinds; the last two scenes close the window and show the app's
+  memory, CPU and disk use measured in the tray, failing above the bench budget.
   Only the app's own windows are captured (PrintWindow), never the desktop.
   Raw frames stay in bench\out for review; dev.ps1 clean removes them.
 .PARAMETER Python
@@ -81,9 +81,9 @@ function Assert-DemoFolder([string]$Repo, [string]$Path, [string]$Dir) {
 }
 
 # $Focus is a control, or screen bounds "left,top,right,bottom"; $Arrow is the side its arrow comes from (demo_gif.py,
-# ARROW_SIDES).
+# ARROW_SIDES). -TrayIcon puts the enlarged healthy tray icon beside the footer.
 function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [string]$Caption,
-                        $Focus, [string]$Arrow, [string]$Footer, [int]$Duration = 4000) {
+                        $Focus, [string]$Arrow, [string]$Footer, [int]$Duration = 4000, [switch]$TrayIcon) {
     Assert-Demo ([TssLive]::Ping($Window, 2000) -ge 0) 'the demo window responds'
     [void](Wait-Live { -not [TssLive]::Pending($Window) } 'the window to finish painting' 10 100)
     Start-Sleep -Milliseconds 400
@@ -119,9 +119,16 @@ function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [strin
     $scenes.Add([ordered]@{
         shot = "$Name.png"; heading = $Heading; caption = $Caption; footer = $Footer; duration = $Duration
         focus = @(($b[0] - $bounds[0]), ($b[1] - $bounds[1]), ($b[2] - $bounds[0]), ($b[3] - $bounds[1]))
-        arrow = $Arrow; tray = ($Name -eq '07-tray')
+        arrow = $Arrow; tray = [bool]$TrayIcon
     })
     Write-Host "Captured $Name."
+}
+
+# The process's I/O operations so far, read the way scripts\bench.ps1 reads them.
+function Get-IoOps([Diagnostics.Process]$P) {
+    $q = Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -Filter ("IDProcess={0}" -f $P.Id)
+    if (-not $q) { throw "Windows lists no counters for process $($P.Id)." }
+    [pscustomobject]@{ Read = [int64]$q.IOReadOperationsPersec; Write = [int64]$q.IOWriteOperationsPersec; Other = [int64]$q.IOOtherOperationsPersec }
 }
 
 try {
@@ -176,6 +183,14 @@ try {
     Click-Ui $offer $AskPanel $AskId.Cancel
     [void](Wait-Live { (Find-Ask $tray) -eq [IntPtr]::Zero } 'Not now to close the offer')
     [void][TssLive]::SetWindowPos($win, [IntPtr]::Zero, 0, 0, 940, 620, 0x16)
+    # A check keeps the settings locked until it ends, and a preview asked for meanwhile is refused: the dialog closes
+    # and only the status line says why. So the first check of the two saved sources finishes first.
+    [void](Wait-Live {
+        $hero = Read-Hero $win
+        $hero.Title -eq 'All items are up to date' -and $hero.Sub -match 'next check in' -and
+        (Test-Path -LiteralPath (Join-Path $skills 'plan-small-changes\SKILL.md'))
+    } 'the first check of the saved sources' 120 -Explain { $hero = Read-Hero $win; "headline: '$($hero.Title)'; status: '$($hero.Sub)'" })
+    Assert-Demo (Wait-Quiet $report) 'the app finished its first check'
     Click-Ui $win $UiPanel.Nav $UiId.NavAdd
     $ask = Wait-Live { $h = Find-Ask $tray; if ($h -ne [IntPtr]::Zero) { $h } } 'Add repository'
     Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) "https://github.com/$fixture/tree/$branch/demo-skills"
@@ -195,7 +210,7 @@ try {
         } 'the shared source preview' 60 -Explain {
             $open = Find-Ask $tray
             $dialog = if ($open -ne [IntPtr]::Zero) { Read-Shown $open $AskPanel } else { 'closed' }
-            "dialog: $dialog; page: $(Read-Shown $win $UiPanel.Page)"
+            "dialog: $dialog; status: '$((Read-Hero $win).Sub)'; page: $(Read-Shown $win $UiPanel.Page)"
         }
         if ($state -eq 'ready') { break }
         $wizard = Find-TokenWizard $tray
@@ -232,6 +247,25 @@ try {
     Save-DemoScene $win '02-installed' 'Your skills are ready for Copilot' 'Installed on disk, next to agents and instructions from two more repos.' `
         (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
 
+    # The source with agents and instructions, with its list of the four types open.
+    $kinds = @($nav | Where-Object Repo -eq $agentsAndRules)[0].Kinds
+    Assert-Demo ($kinds -match '\bAgents 2\b' -and $kinds -match '\bInstructions 2\b') "the list shows the agents and instructions source's counts ($kinds)"
+    [void](Open-Repo $win $agentsIndex)
+    if ((Read-Ui $win $UiPanel.Page $UiId.SectionWhat) -match '^What to sync, collapsed\.') { Click-Ui $win $UiPanel.Page $UiId.SectionWhat }
+    [void](Wait-Live {
+        (Read-Ui $win $UiPanel.Page $UiId.SectionWhat) -match '^What to sync, expanded\.' -and
+        (Find-Ui $win $UiPanel.Page ($UiId.SourceType + 3)) -ne [IntPtr]::Zero
+    } 'What to sync to open' 5 50)
+    $what = Read-Ui $win $UiPanel.Page $UiId.SectionWhat
+    Assert-Demo ($what.EndsWith('Skills on; Agents on; Instructions on; Plugins on')) "every type syncs ($what)"
+    $typeTop = @([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SourceType)) -split ',')
+    $typeEnd = @([TssLive]::Bounds((Get-Ui $win $UiPanel.Page ($UiId.SourceType + 3))) -split ',')
+    $types = ($typeTop[0], $typeTop[1], $typeEnd[2], $typeEnd[3]) -join ','
+    Save-DemoScene $win '03-everything' 'Not just skills' 'Agents, instructions and plugins sync the same way; each type can be turned off.' `
+        $types 'left' 'This repo brings 2 agents and 2 instructions. Plugins install through GitHub Copilot CLI.' 5000
+    Close-WhatToSync $win
+    [void](Open-Repo $win $demoIndex)
+
     $updated = "# Review checklist`n`nCheck the happy path.`nCheck error messages too.`n"
     $polls = Get-MarkCount $report 'job-poll'
     $checks = Get-MarkCount $report 'job-check'
@@ -248,7 +282,7 @@ try {
     })
     Assert-Demo ((Get-MarkCount $report 'job-check') -eq $checks) 'the update arrived without a manual check'
     Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'the scheduled update matches GitHub on disk'
-    Save-DemoScene $win '03-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
+    Save-DemoScene $win '04-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
         (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' '5-minute wait shortened. The usual default is once a day.'
 
     $localReview = Join-Path $skills 'review-notes\SKILL.md'
@@ -277,13 +311,13 @@ try {
     if (-not $edited) { $held += " (it showed: $shown)" }
     Assert-Demo ($null -ne $edited) $held
     Close-WhatToSync $win
-    Save-DemoScene $win '04-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
+    Save-DemoScene $win '05-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
         (Get-Ui $win $UiPanel.Page $edited.Id) 'left' 'Sync now used here to show the conflict without another wait.'
     Click-Ui $win $UiPanel.Page ($edited.Id + 2)
     [void](Wait-Live { Read-Ui $win $UiPanel.Files $UiId.File } 'Show changes')
     Assert-Demo ((Read-Ui $win $UiPanel.Files $UiId.File) -match '^SKILL.md') 'Show changes compares the edited file'
     Assert-Demo ((Read-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) -eq 'Keep my version') 'the selected action keeps the local version'
-    Save-DemoScene $win '05-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
+    Save-DemoScene $win '06-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
         (Get-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) 'below-left' 'Keep my version stops managing this skill; the others still sync.' 5000
     Click-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)
     [void](Wait-Live { (Read-Hero $win).Title -eq 'All items are up to date' } 'the resolution to finish')
@@ -292,41 +326,53 @@ try {
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'Keep my version preserved the edit'
     Assert-Demo ([IO.File]::ReadAllText((Join-Path $skills 'write-tests\SKILL.md')) -eq $tests) 'the other skill is unchanged'
     Close-WhatToSync $win
-    Save-DemoScene $win '06-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
+    Save-DemoScene $win '07-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
         (Get-Ui $win $UiPanel.Page $kept.Id) 'left' 'review-notes keeps your words; write-tests still follows GitHub.'
 
     [void](Open-Repo $win $agentsIndex)
     Close-WhatToSync $win
     $close = [TssLive]::CloseButton($win)
     Assert-Demo ($close -ne '') 'the window has a close button'
-    Save-DemoScene $win '07-tray' 'Close the window; it keeps working' 'It waits in the tray.' `
-        $close 'below' 'Measured in this recording.' 5000
+    Save-DemoScene $win '08-tray' 'Close the window; it keeps working' 'Closing only hides it. It keeps checking from the tray.' `
+        $close 'below' 'Green tray icon: all is well (enlarged).' -TrayIcon
     Close-Window $tray
     [void](Wait-Live { (Find-LiveWindow $tray.Id $WINDOW_CLASS) -eq [IntPtr]::Zero } 'the window to close' 10 100)
     Assert-Demo (-not $tray.HasExited -and (Find-LiveWindow $tray.Id $TRAY_CLASS) -ne [IntPtr]::Zero) 'the app keeps running in the tray'
-    # As the bench measures an idle app: no job for a few seconds, then CPU time over a stretch with no job (a due
-    # scheduled check would add some, so try again) and the trimmed working set.
+    # As the bench measures an idle app: no job for a few seconds, then CPU time and I/O over a stretch with no job (a
+    # due scheduled check would add some, so try again) and the trimmed working set.
     $idle = $null
     for ($try = 1; $try -le 3 -and -not $idle; $try++) {
         Assert-Demo (Wait-Quiet $report) 'the app finished its work'
         Start-Sleep -Seconds 1
+        $io = Get-IoOps $tray
         $tray.Refresh()
         $cpu = $tray.TotalProcessorTime
         $memory = $tray.WorkingSet64
         $marks = @(Read-Marks $report).Count
         Start-Sleep -Seconds 10
         $tray.Refresh()
-        if ($tray.TotalProcessorTime -eq $cpu -and @(Read-Marks $report).Count -eq $marks) {
+        $after = Get-IoOps $tray
+        $busy = "CPU $(($tray.TotalProcessorTime - $cpu).TotalMilliseconds) ms, I/O read/write/other " +
+            "$($after.Read - $io.Read)/$($after.Write - $io.Write)/$($after.Other - $io.Other), marks $(@(Read-Marks $report).Count - $marks)"
+        Write-Host "Idle try ${try}: $busy"
+        if ($tray.TotalProcessorTime -eq $cpu -and @(Read-Marks $report).Count -eq $marks -and
+            $after.Read -eq $io.Read -and $after.Write -eq $io.Write -and $after.Other -eq $io.Other) {
             $idle = [pscustomobject]@{ KiB = [int64]([math]::Max($memory, $tray.WorkingSet64) / 1KB) }
         }
     }
-    Assert-Demo ($null -ne $idle) 'the closed app used no CPU for 10 s'
+    Assert-Demo ($null -ne $idle) 'the closed app used no CPU and did no I/O for 10 s'
     Assert-Demo ($idle.KiB -le 2048) "the closed app's working set ($($idle.KiB) KiB) is within the 2 MiB bench budget"
     $mib = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $idle.KiB / 1024)
-    $scenes[6]['caption'] = "In the tray it uses $mib MiB of memory and no CPU while it waits."
-    $scenes[6]['footer'] = 'Measured in this recording, 10 s after closing. Green tray icon: all is well (enlarged).'
+    $scenes.Add([ordered]@{
+        card = [ordered]@{
+            title = '10 seconds in the tray, between checks'
+            figures = @(, @("$mib MiB", 'memory')) + @(, @('0 ms', 'CPU time')) + @(, @('0', 'disk reads or writes'))
+        }
+        heading = "Light enough to forget it's there"; caption = "Between checks it needs $mib MiB of memory, and no CPU or disk."
+        footer = 'Measured in this recording, after the window closed. Memory: RAM in use (working set).'; duration = 5000; tray = $false
+    })
     $manifest = Join-Path $shots 'story.json'
-    [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject $scenes.ToArray() -Depth 5), $utf8)
+    [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject $scenes.ToArray() -Depth 8), $utf8)
     $first = Join-Path $shots 'demo.gif'
     $second = Join-Path $shots 'repeat.gif'
     Invoke-Native $Python @("$PSScriptRoot\demo_gif.py", $manifest, $first)

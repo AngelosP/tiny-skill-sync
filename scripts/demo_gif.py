@@ -34,6 +34,28 @@ def text(draw, xy, words, face, color, max_width=900):
     draw.text(xy, words, font=face, fill=color)
 
 
+def centred(draw, middle, top, words, face, color, max_width):
+    text(draw, (middle - draw.textlength(words, font=face) / 2, top), words, face, color, max_width)
+
+
+def card(image, draw, content):
+    """A scene without a screenshot: the enlarged healthy tray icon, a title, and up to four measured figures."""
+    figures = content["figures"]
+    if not 1 <= len(figures) <= 4:
+        raise ValueError("A card needs one to four figures")
+    top = 108 + (600 - 430) // 2
+    draw.rounded_rectangle((120, top, 840, top + 430), radius=16, fill="#1b2836", outline="#344453", width=2)
+    with Image.open(LOGO) as logo:
+        icon = logo.convert("RGBA").resize((96, 96), Image.Resampling.LANCZOS)
+    image.paste(icon, ((SIZE[0] - 96) // 2, top + 64), icon)
+    centred(draw, SIZE[0] // 2, top + 182, content["title"], font(26, True), "#ffffff", 680)
+    column = 720 // len(figures)
+    for slot, (value, label) in enumerate(figures):
+        middle = 120 + column * slot + column // 2
+        centred(draw, middle, top + 260, value, font(48, True), "#83c7ff", column - 24)
+        centred(draw, middle, top + 336, label, font(19), "#e0e8ef", column - 24)
+
+
 def arrow(image, box, side, back, length=84, head=30, head_width=36, shaft=14, gap=4, edge=3, scale=4):
     """An orange arrow with a dark edge, `back` pixels further out than its resting place, drawn at `scale` times the
     size and reduced so its slanted edges are smooth."""
@@ -70,16 +92,19 @@ def compose(scene, source, index, count, back):
     text(draw, (24, 31), scene["heading"], font(28, True), "#ffffff")
     text(draw, (24, 70), scene["caption"], font(19), "#e0e8ef")
 
-    shot = source.copy()
-    shot.thumbnail((936, 600), Image.Resampling.LANCZOS)
-    x, y = (SIZE[0] - shot.width) // 2, 108 + (600 - shot.height) // 2
-    image.paste(shot, (x, y))
-    scale = shot.width / source.width
-    left, top, right, bottom = scene["focus"]
-    if not (0 <= left < right <= source.width and 0 <= top < bottom <= source.height):
-        raise ValueError("The arrow's target is outside the captured window")
-    box = (x + left * scale, y + top * scale, x + right * scale, y + bottom * scale)
-    arrow(image, box, scene["arrow"], back)
+    if source is None:
+        card(image, draw, scene["card"])
+    else:
+        shot = source.copy()
+        shot.thumbnail((936, 600), Image.Resampling.LANCZOS)
+        x, y = (SIZE[0] - shot.width) // 2, 108 + (600 - shot.height) // 2
+        image.paste(shot, (x, y))
+        scale = shot.width / source.width
+        left, top, right, bottom = scene["focus"]
+        if not (0 <= left < right <= source.width and 0 <= top < bottom <= source.height):
+            raise ValueError("The arrow's target is outside the captured window")
+        box = (x + left * scale, y + top * scale, x + right * scale, y + bottom * scale)
+        arrow(image, box, scene["arrow"], back)
 
     if scene["tray"]:
         with Image.open(LOGO) as logo:
@@ -126,10 +151,16 @@ def shared_palette(firsts, general=224, reserved=32, min_pixels=64, min_chroma=6
 
 def encode(manifest, output):
     scenes = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    if len(scenes) != 7:
-        raise ValueError("The demo needs seven scenes")
-    frames, durations = [], []
+    if len(scenes) != 9:
+        raise ValueError("The demo needs nine scenes")
+    frames, durations, firsts = [], [], []
     for index, scene in enumerate(scenes):
+        firsts.append(len(frames))
+        if "card" in scene:
+            # Nothing moves on a card, and the GIF writer would merge identical frames anyway.
+            frames.append(compose(scene, None, index, len(scenes), 0))
+            durations.append(scene["duration"])
+            continue
         shot_path = manifest.parent / scene["shot"]
         if shot_path.resolve().parent != manifest.parent.resolve():
             raise ValueError("A shot must be beside the manifest")
@@ -139,10 +170,10 @@ def encode(manifest, output):
             for back, duration in zip(ARROW_STEPS, (150, 150, 150, scene["duration"] - 450)):
                 frames.append(compose(scene, source.convert("RGB"), index, len(scenes), back))
                 durations.append(duration)
-    if not 20_000 <= sum(durations) <= 30_000 or min(durations) <= 0:
-        raise ValueError("The GIF must last 20-30 seconds")
+    if not 30_000 <= sum(durations) <= 45_000 or min(durations) <= 0:
+        raise ValueError("The GIF must last 30-45 seconds")
 
-    palette = shared_palette([frames[index * 4] for index in range(len(scenes))])
+    palette = shared_palette([frames[first] for first in firsts])
     encoded = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]
     output.parent.mkdir(parents=True, exist_ok=True)
     pending = output.with_suffix(".tmp")

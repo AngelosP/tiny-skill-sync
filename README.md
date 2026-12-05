@@ -7,7 +7,7 @@ instructions and plugins there and shows them before anything is saved.
 This small Windows tray app checks on a schedule, updates unchanged copies and holds files with your edits.
 You decide what happens next.
 
-![Demo: add a GitHub folder next to two other sources, install skills, receive an update, inspect a held edit, keep your version, and close the window while the app keeps working from the tray.](docs/demo.gif)
+![Demo: add a GitHub folder next to two other sources, install skills, see that agents, instructions and plugins sync too, receive an update, inspect a held edit, keep your version, close the window while the app keeps working from the tray, and see the memory, CPU and disk it used there.](docs/demo.gif)
 
 *Real app, throwaway demo data. The five-minute scheduled wait is shortened.
 [Read the demo as text](#what-the-demo-shows).*
@@ -84,12 +84,17 @@ Skill downloads are copied, never run.
    agents and instructions.
 2. Its skills appear in the app and are verified on disk in an isolated copy of the Copilot folders, next to the
    other sources' skills, agents and instructions.
-3. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
-4. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
-5. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
-6. Close the window. The app keeps working from the tray; the demo measures its memory and CPU there and fails if
-   they go over the [benchmark budget](docs/GUIDE.md#measured-cost). The solid green tray icon, shown enlarged,
-   means all is well.
+3. Open the source with agents and instructions, and its **What to sync** list: skills, agents, instructions and
+   plugins all sync the same way, and each type can be turned off. Plugins install through GitHub Copilot CLI; the
+   demo repositories have none.
+4. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
+5. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
+6. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
+7. Close the window. The app keeps working from the tray. The solid green tray icon, shown enlarged, means all is
+   well.
+8. The last panel shows what the app used in the tray over 10 seconds between checks, measured during that
+   recording: its memory (working set), CPU time and disk reads or writes. The demo fails if the memory goes over
+   the [benchmark budget](docs/GUIDE.md#measured-cost) or if the app used any CPU or did any I/O.
 
 ## More
 
