@@ -415,16 +415,11 @@ mountains and **Sync now** change colour with it. The heading and the choices in
 Blue and other accents use brighter, more vivid shades in dark mode.
 
 The logo beside the main heading matches the [tray icon](#the-tray-icon) in both colour and fill, and changes with
-it. Faint, tilted icons for skills, agents, instructions and plugins fill the open sky in staggered rows. They also run
-along the left edge and above and beside the logo and the heading, like an outline around them, and they keep a small
-gap from the logo, the text, the buttons and the mountains. Longer text only removes icons; none of the others move.
-Under the logo and the text there is room for only one row of small icons, so a single tidy line of them, about a third
-smaller than the others, runs along the bottom of the band from the left edge to where the mountains rise. In
-**Show changes** and **Preview** there is no room left of **Back**, so the larger icons run along the top and in the
-space beside the text, and the bottom line still passes under **Back**. In a narrow **Show changes** window the line
-under the skill's name moves down under the choices, and the bottom line leaves that stretch empty.
+it. Four small rounded tiles with the icons for skills, agents, instructions and plugins sit just left of **Sync now**.
+They are only there when the heading and the line under it leave room; in a narrow window they are left out so the
+words are never cut off. **Show changes** and **Preview** have no tiles.
 In Windows high contrast, the band uses the system window colour with a line
-in the system text colour. The artwork is hidden, and **Sync now** uses the system highlight and text colours.
+in the system text colour. The mountains are hidden, and **Sync now** uses the system highlight and text colours.
 
 The band says how everything is in one sentence ("All skills are up to date", "1 skill needs your
 attention", "1 source can't be read"); when your sources hold more than one type, it says "items" ("All items are up

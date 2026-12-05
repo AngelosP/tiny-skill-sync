@@ -771,9 +771,7 @@ everything they show.
   become pixels at the window's DPI. A control has no background of its own: it asks its parent to draw what is under
   it into the same bitmap (`WM_PAINTBG`), so its corners blend with the card beneath. In the header, `Deco::BandPrint`
   draws five overlapping mountain layers against a flat sky. Each ridge has its own peaks and slopes. The picture
-  is positioned relative to the band, not to the control being repainted, so the ridges and scattered glyphs line up
-  behind the controls. The glyphs blend into the sky through small grayscale masks from the same icon font
-  as the lists. Each glyph, tilt and size is rasterized once per DPI; closing the window releases the masks.
+  is positioned relative to the band, not to the control being repainted, so the ridges line up behind the controls.
   Text in a clear ink is not drawn.
 - **`theme.rs`** holds the Windows 11 light and dark colours and the high contrast colours. It follows the app mode the
   user chose in Windows (`AppsUseLightTheme`) and the accent colour, as the seven shades Windows derives from it
@@ -785,8 +783,8 @@ everything they show.
   from the Windows accent. In dark mode, blue and other accents use brighter, more vivid shades.
   **Sync now** uses the Windows accent, with distinct hover and pressed shades and a focus ring in its lettering colour.
   The header text and the choices in Show changes stay neutral. The status logo keeps the tray's colour and fill, not the accent.
-  In Windows high contrast the band uses Window with a WindowText line, without mountains or decorative type icons;
-  its primary buttons use Highlight and HighlightText.
+  In Windows high contrast the band uses Window with a WindowText line, without mountains; its primary buttons use
+  Highlight and HighlightText.
   On the pages, buttons, switches and links still use the accent colours (`Accent`, `AccentText`, `OnAccent`).
   There the palette targets 3:1 for buttons and 4.5:1 for links, including on hovered or selected rows.
   The check-dot is a soft mid-green disc (a muted sage in dark mode) with a thin edge: its check reads 3:1 on the
@@ -860,31 +858,12 @@ A window procedure can be entered again while it runs (a control notifies its pa
 it). So the UI state lives in thread-local `RefCell`s borrowed only with `try_borrow_mut`, and no borrow is held across a
 call that runs a message loop (a question, the tray menu, `DestroyWindow`).
 
-The main header (`page::hero`) holds the tray status logo, a title, the line under it and **Sync now**. The logo
-shows the app's health; the check-dots in the list show the status of individual entries. The four type glyphs form
-a faint pattern in the sky (`page::monogram`): three staggered rows of full-size marks and, under them, one straight
-line of smaller marks along the bottom of the band. Each row starts with a mark in a column along the left edge, so
-the pattern also runs over and beside the logo and heading, like an outline. Each header lists what the marks must
-keep clear of: the logo, every button, and each line of lettering by its measured ink (`Out::ink`), which also frees
-the space beside a shorter line. A full-size mark whose ink would come within 5 DIPs of any of them is left out whole;
-a small one needs 3. The rows, line, step, jitter, kinds and tilts do not depend on the text, so longer text only
-removes marks and never moves a neighbour.
-
-The bottom line exists because the far-left mountains leave only about 15 DIPs of sky under the lettering, and a
-full-size mark with its clearances needs about 23. Its marks are the same four glyphs at icon size 8 (about 10 by 9
-pixels of ink at 100% scale, against 14 by 13), in 12 DIP stamps on one height (70 DIPs down), 24 DIPs apart, the
-first one 6 DIPs from the left edge, with no jitter, so it reads as a line. It runs under the logo and the caption
-(or Back) and stops where the mountains rise, by the same ridge check as the rows but with no spare room: the stamp
-is bigger than its ink, which leaves a bare pixel. A test checks that on real pixels across window widths and every
-DPI from 96 to 192, and icon size 9 fails it, so 8 is the largest size that fits. In a narrow Show changes, the
-sentence moves down under the choices and is in the line's way, so the marks under it are left out.
-
-In Show changes and Preview, Back keeps a 12 DIP margin from the left edge and its own 5 DIP clearance, so those two
-headers have no column of full-size marks down the left edge (at most one, at the top, where it clears Back); the
-bottom line still runs under Back, and their top row and the space beside the text still get marks. The ridge check,
-which also leaves a mark out, uses the same five hill profiles as the painter, at their maximum wave height across the
-stamp, with room for pixel rounding and the soft ridge edges (none for the bottom line). The marks are decorations,
-not controls.
+The main header (`page::hero`) holds the tray status logo, a title, the line under it, a row of four type tiles and
+**Sync now**. The logo shows the app's health; the check-dots in the list show the status of individual entries. The
+tiles are small rounded squares, one each for skills, agents, instructions and plugins (`kind_glyph`, in that order),
+just left of **Sync now**: 32 DIPs square, 8 apart, ending 16 DIPs from the button. They are decorations, not
+controls. They show only where the longer of the title and the line under it still ends 16 DIPs before the first tile;
+otherwise the row is left out and the words keep the room. Show changes and Preview have no tiles.
 
 The band's title says how everything is in one line, the worst first: a problem of the app, sources that can't be read,
 items that need you, sources that need you, the first check still to come, or all up to date. The line under it says

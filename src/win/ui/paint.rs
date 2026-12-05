@@ -12,9 +12,8 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FIXED, GGO_GRAY8_BITMAP,
-    GLYPHMETRICS, GdiFlush, GetGlyphOutlineW, GetTextFaceW, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, MAT2, OPAQUE, SRCCOPY, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor,
+    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, GdiFlush, GetTextFaceW, HBITMAP,
+    HDC, HFONT, HGDIOBJ, LOGFONTW, OPAQUE, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
 
@@ -27,30 +26,6 @@ pub type Rect = [i32; 4];
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BandArt {
     Hills,
-    Mark { ch: char, clockwise: bool, size: u8 },
-}
-
-#[derive(Default)]
-struct Mask {
-    w: i32,
-    h: i32,
-    stride: usize,
-    dots: Vec<u8>,
-}
-
-impl Mask {
-    fn layout(w: u32, h: u32) -> Option<(i32, i32, usize, usize)> {
-        let (w, h) = (i32::try_from(w).ok()?, i32::try_from(h).ok()?);
-        let stride = (w.checked_add(3)? & !3) as usize;
-        Some((w, h, stride, stride.checked_mul(h as usize)?))
-    }
-
-    fn from_gdi(w: u32, h: u32, dots: Vec<u8>) -> Self {
-        match Self::layout(w, h) {
-            Some((w, h, stride, size)) if size > 0 && size <= dots.len() => Self { w, h, stride, dots },
-            _ => Self::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,7 +160,6 @@ thread_local! {
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
     static FONTS: RefCell<Vec<(Font, u32, HFONT)>> = const { RefCell::new(Vec::new()) };
     static LOGOS: RefCell<Vec<(crate::logo::Look, i32, HICON)>> = const { RefCell::new(Vec::new()) };
-    static MARKS: RefCell<Vec<(BandArt, u32, Mask)>> = const { RefCell::new(Vec::new()) };
     /// A DC for measuring text when nothing is being drawn.
     static MEASURE_DC: RefCell<HDC> = const { RefCell::new(null_mut()) };
 }
@@ -255,7 +229,6 @@ pub fn font(font: Font, dpi: u32) -> HFONT {
 
 /// Frees the bitmap, fonts and logos. They are made again when something is drawn.
 pub fn release() {
-    MARKS.with(|m| *m.borrow_mut() = Vec::new());
     if let Some(c) = CANVAS.with(|c| c.borrow_mut().take()) {
         unsafe {
             SelectObject(c.dc, c.old);
@@ -465,12 +438,6 @@ pub fn hill(k: usize, v: f32) -> f32 {
     hill_profile(k, v, f32::sin)
 }
 
-/// Upper bound for all five hills from this distance leftwards. The lift and the extra peak at the right only
-/// decrease with distance; taking each wave at its crest also covers peaks between pixel centres at any DPI.
-pub(super) fn hill_ceiling(v: f32) -> f32 {
-    (0..5).map(|k| hill_profile(k, v, |_| 1.0)).fold(0.0, f32::max)
-}
-
 fn hill_profile(k: usize, v: f32, wave: impl FnOnce(f32) -> f32) -> f32 {
     let lift = 0.12 + 0.88 * (1.0 - smooth(150.0, 470.0, v));
     let height = match k {
@@ -483,67 +450,9 @@ fn hill_profile(k: usize, v: f32, wave: impl FnOnce(f32) -> f32) -> f32 {
     height * lift
 }
 
-/// Render a type glyph once per angle and DPI. GDI supplies antialiased coverage (0..64), with no backing rectangle.
-fn mark_mask(dpi: u32, ch: char, clockwise: bool, size: u8) -> Mask {
-    let fixed = |n: i32| FIXED { value: (n >> 16) as i16, fract: n as u16 };
-    // Rotation by +/-25 degrees in GDI's signed 16.16 format.
-    let (cos, sin) = (fixed(59396), if clockwise { 27697 } else { -27697 });
-    let matrix = MAT2 { eM11: cos, eM12: fixed(sin), eM21: fixed(-sin), eM22: cos };
-    let dc = measure_dc();
-    let f = font(Font::Icon(size), dpi);
-    unsafe {
-        let old = SelectObject(dc, f);
-        let mut m: GLYPHMETRICS = zeroed();
-        let len = GetGlyphOutlineW(dc, ch as u32, GGO_GRAY8_BITMAP, &mut m, 0, null_mut(), &matrix);
-        let mut mask = Mask::default();
-        if len != u32::MAX && len != 0 && Mask::layout(m.gmBlackBoxX, m.gmBlackBoxY).is_some_and(|(_, _, _, bytes)| bytes == len as usize) {
-            let mut dots = vec![0; len as usize];
-            if GetGlyphOutlineW(dc, ch as u32, GGO_GRAY8_BITMAP, &mut m, len, dots.as_mut_ptr().cast(), &matrix) == len {
-                mask = Mask::from_gdi(m.gmBlackBoxX, m.gmBlackBoxY, dots);
-            }
-        }
-        SelectObject(dc, old);
-        mask
-    }
-}
-
-fn band_mark(at: Rect, ch: char, clockwise: bool, size: u8) {
-    let ink = color(Role::BandMark);
-    if ink >> 24 == 0 {
-        return;
-    }
-    CANVAS.with(|cell| {
-        let cell = cell.borrow();
-        let Some(c) = cell.as_ref() else { return };
-        let (l, t, r, b) = edges(c, at);
-        MARKS.with(|marks| {
-            let art = BandArt::Mark { ch, clockwise, size };
-            let mut marks = marks.borrow_mut();
-            let index = marks.iter().position(|(a, d, _)| *a == art && *d == c.dpi).unwrap_or_else(|| {
-                marks.push((art, c.dpi, mark_mask(c.dpi, ch, clockwise, size)));
-                marks.len() - 1
-            });
-            let m = &marks[index].2;
-            let (left, top) = (l + (r - l - m.w) / 2, t + (b - t - m.h) / 2);
-            unsafe { GdiFlush() };
-            for y in 0.max(t).max(top)..c.h.min(b).min(top + m.h) {
-                let row = unsafe { std::slice::from_raw_parts_mut(c.bits.add(y as usize * c.cap.0 as usize), c.cap.0 as usize) };
-                for x in 0.max(l).max(left)..c.w.min(r).min(left + m.w) {
-                    let coverage = m.dots[(y - top) as usize * m.stride + (x - left) as usize];
-                    let px = &mut row[x as usize];
-                    *px = blend(*px, ink, u32::from(coverage) * (ink >> 24) / 64);
-                }
-            }
-        });
-    });
-}
-
-/// Measured from the artwork, not the repaint rectangle, so a child sees the same hills and glyphs. No picture in high contrast.
+/// Measured from the artwork, not the repaint rectangle, so a child sees the same hills. No picture in high contrast.
 pub fn band_print(at: Rect, art: BandArt) {
-    if let BandArt::Mark { ch, clockwise, size } = art {
-        band_mark(at, ch, clockwise, size);
-        return;
-    }
+    let BandArt::Hills = art;
     let Some(hills) = theme::hills() else { return };
     CANVAS.with(|cell| {
         let cell = cell.borrow();
@@ -747,14 +656,6 @@ pub(super) fn pixels() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_glyph_bitmap_needs_enough_bytes_for_all_its_padded_rows() {
-        assert_eq!(Mask::from_gdi(5, 2, vec![0; 16]).w, 5);
-        for (w, h) in [(5, 2), (u32::MAX, 1), (4, u32::MAX)] {
-            assert!(Mask::from_gdi(w, h, vec![0; 15]).dots.is_empty(), "{w} by {h}");
-        }
-    }
 
     #[test]
     fn the_distance_is_negative_inside_and_grows_outside_a_rounded_corner() {

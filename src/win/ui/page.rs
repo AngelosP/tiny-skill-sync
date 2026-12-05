@@ -316,13 +316,6 @@ impl<'a> Out<'a> {
         (self.fit)(text, font, 0).0
     }
 
-    /// Where the letters of a one-line label really are: the measured text, in the rows of its box that have ink (a
-    /// title's start 7 DIPs down and are 20 high, a caption's start 4 down and are 12 high, as measured in the fonts).
-    fn ink(&self, [x, y, w, _]: Rect, text: &str, font: Font) -> Rect {
-        let (down, high) = if font == Font::Title { (7, 20) } else { (4, 12) };
-        [x, y + down, self.width(text, font).min(w), high]
-    }
-
     fn button_width(&self, text: &str, glyph: Option<char>) -> i32 {
         self.width(text, Font::Body) + 24 + if glyph.is_some() { 22 } else { 0 }
     }
@@ -453,17 +446,27 @@ pub fn hero(h: &Hero, health: board::Health, can_sync: bool, w: i32, fit: Fit) -
     let bw = o.button_width(SYNC_NOW, Some(glyph::SYNC));
     let bx = w - PAD_X - bw;
     o.button(Btn { enabled: can_sync, ..btn(id::SYNC, SYNC_NOW, Kind::BandSync, Some(glyph::SYNC)) }, bx, in_band(32), 32);
-    let (tw, top) = ((bx - 16 - 78).max(0), in_band(28 + 16));
+    // The four types sit in a row just left of Sync, but only where the words keep their whole length and a gap.
+    let tiles_x = bx - 16 - KIND_TILES_W;
+    let words = o.width(&h.title, Font::Title).max(o.width(&h.sub, Font::Caption));
+    let tiles = 78 + words + 16 <= tiles_x;
+    let (tw, top) = (((if tiles { tiles_x } else { bx }) - 16 - 78).max(0), in_band(28 + 16));
     let (title, sub) = ([78, top, tw, 28], [78, top + 28, tw, 16]);
-    // The icon leaves a blank DIP all round its tile.
-    let logo = [mark[0] + 1, mark[1] + 1, mark[2] - 2, mark[3] - 2];
-    let mut keep_out = vec![logo, o.ink(title, &h.title, Font::Title), o.ink(sub, &h.sub, Font::Caption)];
-    keep_out.extend(o.s.items.iter().map(|i| i.at));
-    o.s.decos.extend(monogram(w, &keep_out));
+    if tiles {
+        for (i, kind) in KINDS.into_iter().enumerate() {
+            let at = [tiles_x + i as i32 * (KIND_TILE + KIND_TILE_GAP), in_band(KIND_TILE), KIND_TILE, KIND_TILE];
+            o.fill(at, 7, Role::Band, Role::BandEdge);
+            o.glyph([at[0], at[1], KIND_TILE, KIND_TILE], kind_glyph(kind), 16, Role::AccentText);
+        }
+    }
     o.label(id::HERO_TITLE, title, &h.title, Font::Title, Role::BandText);
     o.label(id::HERO_SUB, sub, &h.sub, Font::Caption, Role::BandCaption);
     o.done(HERO_H)
 }
+
+const KIND_TILE: i32 = 32;
+const KIND_TILE_GAP: i32 = 8;
+const KIND_TILES_W: i32 = 4 * KIND_TILE + 3 * KIND_TILE_GAP;
 
 fn source_mark(v: &SourceView) -> Mark {
     match v.level {
@@ -1980,58 +1983,6 @@ pub fn band(w: i32) -> [Deco; 3] {
     ]
 }
 
-fn overlaps([x, y, w, h]: Rect, [ox, oy, ow, oh]: Rect) -> bool {
-    x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
-}
-
-/// Three staggered rows of icons anchored to the band, each starting at the left edge, and under them one straight line of
-/// smaller icons along the bottom, so the pattern also runs around the logo and the words and under them. A mark whose
-/// ink would come within 5 DIPs (3 for a small one) of a `keep_out` box (the logo, a line of letters, a button) is left
-/// out whole, never moving its neighbours as the words change. An empty `keep_out` gives the whole unobstructed field,
-/// which the tests compare with; the headers always pass their real list.
-pub(super) fn monogram(w: i32, keep_out: &[Rect]) -> impl Iterator<Item = Deco> + '_ {
-    const SIZE: i32 = 16;
-    const STEP: i32 = 30;
-    const FONT: u8 = 12;
-    const OFFSETS: [(i32, i32); 5] = [(0, 1), (3, -1), (-2, 0), (1, 2), (-3, -1)];
-    const TOPS: [i32; 3] = [3, 23, 43];
-    const LINE_FIRST: i32 = 6;
-    const LINE_STEP: i32 = 24;
-    const LINE_TOP: i32 = 70;
-    const LINE_SIDE: i32 = 12;
-    const LINE_MARGIN: i32 = 3;
-    // The largest icon size that leaves a bare pixel between a mark and the mountains.
-    const LINE_FONT: u8 = 8;
-    // The four icons of every row, tilted one way and the other, whatever the icon size.
-    let mark = |at, col: usize, row: usize, size| Deco::BandPrint {
-        at,
-        art: BandArt::Mark { ch: kind_glyph(KINDS[(col + row * 3) % KINDS.len()]), clockwise: (col / 4 + row) % 2 == 0, size },
-    };
-    // A stamp is kept if its room (`clear`) touches no box, it is 8 DIPs from the right edge, and it stands `reserve` DIPs
-    // (for pixel rounding and the antialiased ridge) above the highest the hills can be there.
-    let kept = move |[x, y, side, _]: Rect, clear, reserve| {
-        let right = w - (x + side);
-        right >= 8 && !keep_out.iter().any(|k| overlaps(clear, *k)) && (HERO_H - y - side - reserve) as f32 > super::paint::hill_ceiling((right - 1) as f32)
-    };
-    let rows = TOPS.into_iter().enumerate().flat_map(move |(row, top)| {
-        let staggered = 4 + row as i32 % 2 * STEP / 2;
-        std::iter::once(4).chain((staggered + STEP..w).step_by(STEP as usize)).enumerate().filter_map(move |(col, column)| {
-            let (dx, dy) = OFFSETS[(col + row * 2) % OFFSETS.len()];
-            let at = [column + dx, top + dy, SIZE, SIZE];
-            // The ink of the four icons fills 14 by 13 DIPs of the stamp, from 1 in, and keeps 5 DIPs clear all round.
-            kept(at, [at[0] - 4, at[1] - 4, 24, 23], 3).then(|| mark(at, col, row, FONT))
-        })
-    });
-    // The line is straight and even, and goes on as the next row for kinds and tilts. Its ink stays inside its stamp,
-    // and its room is the stamp and a margin all round.
-    let line = std::iter::once(LINE_FIRST).chain((LINE_FIRST + LINE_STEP..w).step_by(LINE_STEP as usize)).enumerate().filter_map(move |(col, x)| {
-        let at = [x, LINE_TOP, LINE_SIDE, LINE_SIDE];
-        let room = LINE_SIDE + 2 * LINE_MARGIN;
-        kept(at, [x - LINE_MARGIN, LINE_TOP - LINE_MARGIN, room, room], 0).then(|| mark(at, col, TOPS.len(), LINE_FONT))
-    });
-    rows.chain(line)
-}
-
 const LAYER_RADIUS: i32 = 8;
 
 /// The raised layer to the right of the splitter, then the band. The layer starts under the band, so the band hides
@@ -2188,11 +2139,6 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
     o.glyph([56 + repo_w + 8, top, 12, 28], glyph::CHEVRON_RIGHT, 12, Role::BandCaption);
     let sx = 56 + repo_w + 28;
     let title_w = (right - 8 - sx).max(0);
-    // The first line of letters runs from the repository through the chevron to the end of the title.
-    let first = o.ink([sx, top, title_w, 28], &skill, Font::Title);
-    let mut keep_out = vec![[56, first[1], first[0] + first[2] - 56, first[3]], o.ink(sub_at, &sub, Font::Caption)];
-    keep_out.extend(o.s.items.iter().map(|i| i.at));
-    o.s.decos.extend(monogram(w, &keep_out));
     o.label(id::TITLE, [sx, top, title_w, 28], skill, Font::Title, Role::BandText);
     o.label(id::SUB, sub_at, sub, Font::Caption, Role::BandCaption);
     let files = v.files();
@@ -3205,248 +3151,31 @@ pub(super) mod tests {
                 }
                 for d in &s.decos {
                     let [_, y, _, dh] = deco_at(d);
-                    let mark = matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. });
-                    assert!(mark || y == title.at[1] && dh == title.at[3] || y >= DIFF_TOP, "{what} at {w}: {d:?} is beside the title or in a card's header");
+                    assert!(y == title.at[1] && dh == title.at[3] || y >= DIFF_TOP, "{what} at {w}: {d:?} is beside the title or in a card's header");
                 }
             }
         }
     }
 
     #[test]
-    fn sky_pattern_has_staggered_whole_marks_above_every_ridge() {
-        for w in [640, 980, 1400] {
-            let marks: Vec<_> = monogram(w, &[]).collect();
-            assert!(!marks.iter().any(|d| matches!(d, Deco::Fill { .. })), "no discs behind the glyphs");
-            let boxes: Vec<_> = marks.iter().map(deco_at).collect();
-            // The full-size icons, and the small ones of the bottom line, which has fewer marks in a narrow window.
-            for size in [12, 8].into_iter().filter(|s| *s == 12 || w >= 980) {
-                for kind in KINDS {
-                    for clockwise in [true, false] {
-                        let want = BandArt::Mark { ch: kind_glyph(kind), clockwise, size };
-                        assert!(
-                            marks.iter().any(|d| matches!(d, Deco::BandPrint { art, .. } if *art == want)),
-                            "{kind:?}, tilted {clockwise}, size {size} at {w}"
-                        );
-                    }
-                }
-            }
-            for (i, &at) in boxes.iter().enumerate() {
-                assert!(at[0] >= 0 && at[1] > 0 && at[0] + at[2] <= w && at[1] + at[3] < HERO_H);
-                assert!(!boxes[..i].iter().any(|b| overlaps(at, *b)));
-                // A small stamp has its ink inside it, so it only has to stay above the ridges, not a DIP clear of them.
-                let spare = if at[2] == 16 { 1.0 } else { 0.0 };
-                for x in at[0]..=at[0] + at[2] {
-                    for k in 0..5 {
-                        assert!(
-                            (at[1] + at[3]) as f32 + spare < HERO_H as f32 - super::super::paint::hill(k, (w - x) as f32),
-                            "{at:?} crosses ridge {k} at {x}"
-                        );
-                    }
-                }
-            }
-            for third in 0..3 {
-                assert!(boxes.iter().any(|at| at[0] * 3 / w == third), "empty horizontal third {third}");
-                assert!(boxes.iter().any(|at| at[1] * 3 / HERO_H == third), "empty vertical third {third}");
-            }
-        }
-    }
-
-    fn is_small(d: &Deco) -> bool {
-        matches!(d, Deco::BandPrint { art: BandArt::Mark { size: 8, .. }, .. })
-    }
-
-    #[test]
-    fn the_bottom_line_is_one_even_row_of_small_marks_that_runs_to_where_the_hills_rise() {
-        for w in [640, 767, 980, 1400] {
-            let small: Vec<Rect> = monogram(w, &[]).filter(is_small).map(|d| deco_at(&d)).collect();
-            assert!(small.len() >= 7, "{} small marks at {w}", small.len());
-            // One line: stamps 12 DIPs square at one height, from the left edge, 24 DIPs apart, none missing.
-            assert!(small.iter().enumerate().all(|(k, at)| *at == [6 + 24 * k as i32, 70, 12, 12]), "not one even line at {w}: {small:?}");
-            // It stops only where the mountains rise: they reach its height within four marks of its end.
-            let end = small.last().map_or(0, |at| at[0] + at[2]);
-            let reach = |x: i32| (0..5).any(|k| super::super::paint::hill(k, (w - x) as f32) >= 8.0);
-            assert!((end..end + 96).any(reach), "the line stops short of the hills at {w}");
-            // The upper marks keep their three rows, 16 DIPs square, give or take their jitter; none is where the line is.
-            for at in monogram(w, &[]).filter(|d| !is_small(d)).map(|d| deco_at(&d)) {
-                assert!(
-                    at[2] == 16 && [3, 23, 43].iter().any(|top| (top - 1..=top + 2).contains(&at[1])),
-                    "{at:?} is not in one of the three upper rows at {w}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sky_pattern_is_dense_in_the_space_beside_a_typical_heading() {
-        // How many marks a header has, and how many of them are in the bottom line, at 980 and at 1400 DIPs.
-        let counts_of = |marks: Vec<&Deco>| (marks.len(), marks.into_iter().filter(|d| is_small(d)).count());
-        let h = hero_of(&[], None, "", false, NOW);
-        let counts = [980, 1400].map(|w| counts_of(marks_of(&hero(&h, board::Health::Ok, true, w, &caption_fit))));
-        assert!(counts[0].0 >= 70 && counts[1].0 >= 128, "980- and 1400-DIP headers: {counts:?}");
-        // Nothing but the hills ends the line: it runs under the logo and the sentence, so nearly all of it is there.
-        assert!(counts[0].1 >= 19 && counts[1].1 >= 37, "bottom line of the 980- and 1400-DIP headers: {counts:?}");
-        let choices = diff_of("a\n", "b\n");
-        let preview = DiffView { preview: true, ..choices.clone() };
-        let counts = [&choices, &preview].map(|v| [980, 1400].map(|w| counts_of(marks_of(&diff_head(v, &diff_layout(w, 600, NAV_W), &caption_fit)))));
-        assert!(counts.iter().all(|c| c[0].0 >= 61 && c[1].0 >= 120), "Show changes and Preview at 980 and 1400 DIPs: {counts:?}");
-        assert!(counts.iter().all(|c| c[0].1 >= 19 && c[1].1 >= 37), "bottom line of Show changes and Preview at 980 and 1400 DIPs: {counts:?}");
-    }
-
-    /// The rows and columns the letters of a one-line label fill, from its box, measured with the real fonts: a title's
-    /// ink starts 7 DIPs down and is 20 high, a caption's starts 4 down and is 12 high.
-    fn letters([x, y, w, _]: Rect, text: &str, font: Font) -> Rect {
-        let (down, high) = if font == Font::Title { (7, 20) } else { (4, 12) };
-        [x, y + down, caption_fit(text, font, 0).0.min(w), high]
-    }
-
-    /// What the pattern must keep away from, read off a finished header: the logo (its icon leaves a blank DIP all
-    /// round), the letters of every line, the chevron and every button. Only what is in the band counts.
-    fn kept_clear(s: &Surface) -> Vec<Rect> {
-        let decos = s.decos.iter().filter_map(|d| match d {
-            Deco::Logo { at: [x, y, w, h], .. } => Some([x + 1, y + 1, w - 2, h - 2]),
-            Deco::Text { at, text, font, .. } => Some(letters(*at, text, *font)),
-            Deco::Glyph { at: [x, y, w, h], size, .. } => Some([*x, y + (h - i32::from(*size)) / 2, *w, i32::from(*size)]),
-            _ => None,
-        });
-        let items = s.items.iter().filter_map(|i| match i.look {
-            Look::Button { .. } => Some(i.at),
-            Look::Text { font, .. } => Some(letters(i.at, &i.text, font)),
-            _ => None,
-        });
-        decos.chain(items).filter(|b| b[1] < HERO_H).collect()
-    }
-
-    fn marks_of(s: &Surface) -> Vec<&Deco> {
-        s.decos.iter().filter(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { .. }, .. })).collect()
-    }
-
-    /// The ink of a mark and the DIPs it keeps clear all round. An icon of the three upper rows fills 14 by 13 DIPs of its
-    /// 16 by 16 stamp from 1 in and keeps 5 clear; a small one of the bottom line stays inside its 12 by 12 stamp, which
-    /// is measured as a whole, and keeps 3 clear.
-    fn ink_and_gap(mark: &Deco) -> Rect {
-        let [x, y, side, _] = deco_at(mark);
-        if side == 16 { [x - 4, y - 4, 24, 23] } else { [x - 3, y - 3, 18, 18] }
-    }
-
-    /// The first line of a Show changes header, from the repository through the chevron to the end of the skill's name: the
-    /// pattern keeps clear of it as one run of letters, not of its separate pieces.
-    fn first_line(s: &Surface) -> Option<Rect> {
-        let repository = s.decos.iter().find_map(|d| match d {
-            Deco::Text { at, text, font: Font::Title, .. } if at[1] < HERO_H => Some(letters(*at, text, Font::Title)),
-            _ => None,
-        })?;
-        let name = s.items.iter().find(|i| i.id == id::TITLE)?;
-        let name = letters(name.at, &name.text, Font::Title);
-        Some([repository[0], name[1], name[0] + name[2] - repository[0], name[3]])
-    }
-
-    #[test]
-    fn sky_pattern_flows_around_the_logo_the_lettering_and_the_buttons_on_all_three_headers() {
+    fn the_hero_shows_the_four_types_left_of_sync_and_drops_them_before_they_touch_the_words() {
         let short = hero_of(&[], None, "", false, NOW);
-        let long_title = Hero { title: "long title ".repeat(30), ..short.clone() };
-        let long_sub = Hero { sub: "long details ".repeat(30), ..short.clone() };
-        let choices = diff_of("a\n", "b\n");
-        let preview = DiffView { preview: true, ..choices.clone() };
-        let long_name = DiffView { skill: "long skill name ".repeat(16), ..preview.clone() };
-        for w in [640, 767, 980, 1400] {
-            let l = diff_layout(w, 600, NAV_W);
-            let field: Vec<_> = monogram(w, &[]).collect();
-            let main = hero(&short, board::Health::Ok, true, w, &caption_fit);
-            for (what, s) in [
-                ("hero", main.clone()),
-                ("hero with a long title", hero(&long_title, board::Health::Attention, false, w, &caption_fit)),
-                ("hero with a long sentence", hero(&long_sub, board::Health::Attention, false, w, &caption_fit)),
-                ("diff header", diff_head(&choices, &l, &caption_fit)),
-                ("preview header", diff_head(&preview, &l, &caption_fit)),
-                ("preview of a long name", diff_head(&long_name, &l, &caption_fit)),
-            ] {
-                let keep = kept_clear(&s);
-                if w == 1400 && ["hero", "diff header", "preview header"].contains(&what) {
-                    for kind in KINDS {
-                        let drawn = marks_of(&s).iter().any(|d| matches!(d, Deco::BandPrint { art: BandArt::Mark { ch, .. }, .. } if *ch == kind_glyph(kind)));
-                        assert!(drawn, "{what}: no {kind:?} mark at 1400");
-                    }
-                }
-                let marks = marks_of(&s);
-                for &mark in &marks {
-                    assert!(field.contains(mark), "{what} at {w}: {mark:?} is not in the unobstructed pattern, so a neighbour moved");
-                    let near = keep.iter().find(|k| overlaps(ink_and_gap(mark), **k));
-                    assert!(near.is_none(), "{what} at {w}: {mark:?} is closer than its clearance to {near:?}");
-                }
-                // And no mark is left out without a reason: each one missing from the pattern is within its clearance of something.
-                let reasons: Vec<Rect> = keep.iter().copied().chain(first_line(&s)).collect();
-                assert!(field.len() > marks.len(), "{what} at {w}: nothing was left out");
-                for gone in field.iter().filter(|f| !marks.contains(f)) {
-                    assert!(reasons.iter().any(|k| overlaps(ink_and_gap(gone), *k)), "{what} at {w}: {gone:?} was left out with nothing within its clearance");
-                }
-            }
-
-            let marks: Vec<Rect> = marks_of(&main).into_iter().map(deco_at).collect();
-            let logo = main.decos.iter().find(|d| matches!(d, Deco::Logo { .. })).map(deco_at).unwrap();
-            let (title, sub) = (item(&main, id::HERO_TITLE), item(&main, id::HERO_SUB));
-            let (title, sub) = (letters(title.at, &title.text, Font::Title), letters(sub.at, &sub.text, Font::Caption));
-            let (title_end, sub_end) = (title[0] + title[2], sub[0] + sub[2]);
-            assert!(title_end + 12 < sub_end, "this heading has a title shorter than its sentence");
-            let left = marks.iter().filter(|m| m[0] + m[2] <= logo[0]).count();
-            assert!(left >= 3, "at {w}: {left} marks left of the logo");
-            let above = marks.iter().filter(|m| m[1] + m[3] <= title[1] && m[0] >= title[0] && m[0] + m[2] <= sub_end).count();
-            assert!(above >= 3, "at {w}: {above} marks above the lettering");
-            let beside = marks.iter().filter(|m| m[0] >= title_end && m[0] + m[2] <= sub_end && m[1] < title[1] + title[3] && m[1] + m[3] > title[1]).count();
-            assert!(beside >= 3, "at {w}: {beside} marks beside the shorter title");
+        let long = Hero { sub: "a long sentence ".repeat(12), ..short.clone() };
+        for w in [980, 1400] {
+            let s = hero(&short, board::Health::Ok, true, w, &caption_fit);
+            let tiles: Vec<&Deco> = s.decos.iter().filter(|d| matches!(d, Deco::Glyph { ch, .. } if KINDS.iter().any(|k| kind_glyph(*k) == *ch))).collect();
+            let glyphs: Vec<char> = tiles.iter().map(|d| if let Deco::Glyph { ch, .. } = d { *ch } else { unreachable!() }).collect();
+            assert_eq!(glyphs, KINDS.map(kind_glyph), "the types in order at {w}");
+            let boxes: Vec<Rect> = tiles.iter().map(|d| deco_at(d)).collect();
+            let (sync, sub) = (item(&s, id::SYNC).at, item(&s, id::HERO_SUB));
+            let end = boxes[3][0] + boxes[3][2];
+            assert!(end + 16 <= sync[0], "at {w}: the types are at least 16 DIPs from Sync");
+            assert!(sub.at[0] + caption_fit(&sub.text, Font::Caption, 0).0 + 16 <= boxes[0][0], "at {w}: the sentence stops before the types");
+            assert!(boxes.iter().all(|b| b[1] == in_band(32) && b[1] + b[3] < HERO_H), "at {w}: centred in the band");
         }
-    }
-
-    // The words beside the logo are a different length in every state, so the pattern must decide the same way wherever
-    // they end. A box is moved over the band one DIP at a time: at every place exactly the marks whose ink would come
-    // within their clearance of it are gone, and every other mark is where it was. Thin boxes, a column as tall as the
-    // band and a strip as wide as it, have one edge each in the way and so reach every edge of every mark's room.
-    #[test]
-    fn a_box_anywhere_in_the_band_leaves_out_exactly_the_marks_whose_ink_would_come_within_their_clearance_of_it() {
-        for w in [640, 980, 1400] {
-            let field: Vec<Deco> = monogram(w, &[]).collect();
-            assert!(field.iter().any(is_small) && field.iter().any(|m| !is_small(m)), "{w}: marks of both sizes to test");
-            let columns = (-8..w).map(|x| [x, 0, 1, HERO_H]);
-            let strips = (0..HERO_H).map(|y| [0, y, w, 1]);
-            // A title, a caption beside the choices and the sentence under them, each 140 DIPs long, in every place.
-            let lettering = [[30, 20], [55, 12], [59, 12]].into_iter().flat_map(|[top, high]| (-148..=330).map(move |x| [x, top, 140, high]));
-            for b in columns.chain(strips).chain(lettering) {
-                let kept: Vec<Deco> = monogram(w, &[b]).collect();
-                let due: Vec<Deco> = field.iter().filter(|m| !overlaps(ink_and_gap(m), b)).cloned().collect();
-                assert!(
-                    kept == due,
-                    "{w} DIPs, box {b:?}: kept within their clearance: {:?}; left out beyond it: {:?}; not in the plain pattern: {:?}",
-                    kept.iter().filter(|m| overlaps(ink_and_gap(m), b)).collect::<Vec<_>>(),
-                    due.iter().filter(|m| !kept.contains(m)).collect::<Vec<_>>(),
-                    kept.iter().filter(|m| !field.contains(m)).collect::<Vec<_>>()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_bottom_line_runs_under_the_logo_or_the_back_button_and_under_the_sentence_where_it_leaves_room() {
-        let short = hero_of(&[], None, "", false, NOW);
-        let choices = diff_of("a\n", "b\n");
-        let preview = DiffView { preview: true, ..choices.clone() };
-        for w in [640, 767, 980, 1400] {
-            let l = diff_layout(w, 600, NAV_W);
-            for (what, s, sentence) in [
-                ("hero", hero(&short, board::Health::Ok, true, w, &caption_fit), id::HERO_SUB),
-                ("diff header", diff_head(&choices, &l, &caption_fit), id::SUB),
-                ("preview header", diff_head(&preview, &l, &caption_fit), id::SUB),
-            ] {
-                let line: Vec<Rect> = marks_of(&s).into_iter().filter(|d| is_small(d)).map(deco_at).collect();
-                let under = |[x, _, w, _]: Rect| line.iter().filter(|m| m[0] + m[2] > x && m[0] < x + w).count();
-                let corner = s.decos.iter().find(|d| matches!(d, Deco::Logo { .. })).map_or_else(|| item(&s, id::BACK).at, deco_at);
-                assert!(under(corner) >= 2, "{what} at {w}: {} marks under the logo or the Back button", under(corner));
-                let text = item(&s, sentence);
-                let ink = letters(text.at, &text.text, Font::Caption);
-                // A sentence that does not fit beside the choices goes under them across the band, and takes the line's room.
-                if ink[1] + ink[3] + 3 <= 70 {
-                    assert!(under(ink) >= 3, "{what} at {w}: {} marks under the sentence", under(ink));
-                }
-            }
-        }
+        let s = hero(&long, board::Health::Ok, true, 980, &caption_fit);
+        assert!(!s.decos.iter().any(|d| matches!(d, Deco::Glyph { ch, .. } if *ch == glyph::SKILL)), "no types when the words would touch them");
+        assert!(item(&s, id::HERO_SUB).at[2] >= 600, "the words get the room instead");
     }
 
     // At 640 wide the sentence beside two choices had room for about half of itself, so "Nothing changes until you
@@ -5098,6 +4827,10 @@ pub(super) mod tests {
         assert_eq!(numbers_beside("line 11"), ["21", "11"]);
         let texts = s.decos.iter().filter(|d| matches!(d, Deco::Text { font: Font::Mono, .. })).count();
         assert_eq!(texts, 3 * 17 + 3 * 2, "17 unchanged lines with two numbers each, and the two changed lines with a number and a sign");
+    }
+
+    fn overlaps([x, y, w, h]: Rect, [ox, oy, ow, oh]: Rect) -> bool {
+        x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
     }
 
     fn deco_at(d: &Deco) -> Rect {
