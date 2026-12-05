@@ -7,8 +7,9 @@
   the automatic-update scene really waits for a five-minute scheduled check.
   Two more public repositories, AngelosP/team-copilot-skills and
   AngelosP/copilot-agents-and-rules, are only read (from main) so the window shows
-  several sources and kinds; the last two scenes close the window and show the app's
-  memory, CPU and disk use measured in the tray, failing above the bench budget.
+  several sources and kinds. The last capture closes the window; the app's memory, CPU
+  and disk use are then measured in the tray (failing above the bench budget) and shown
+  on the first scene.
   Only the app's own windows are captured (PrintWindow), never the desktop.
   Raw frames stay in bench\out for review; dev.ps1 clean removes them.
 .PARAMETER Python
@@ -80,7 +81,62 @@ function Assert-DemoFolder([string]$Repo, [string]$Path, [string]$Dir) {
     }
 }
 
-# $Focus is a control, or screen bounds "left,top,right,bottom"; $Arrow is the side its arrow comes from (demo_gif.py,
+# Whether a pixel of a capture is the background colour, give or take a shade. The faintest thing found against it, a
+# grey label's tint, differs by about 15 in each colour (theme.rs, OffBg).
+function Test-Background([Drawing.Color]$Pixel, [Drawing.Color]$Background) {
+    ([math]::Abs($Pixel.R - $Background.R) + [math]::Abs($Pixel.G - $Background.G) + [math]::Abs($Pixel.B - $Background.B)) -le 12
+}
+
+# The titles of the open "What to sync" list (page.rs, what_to_sync), in screen bounds: from their marks to the last
+# letter of the longest title, over the four type rows. They are painted text, so the capture is read from each list's
+# left towards its title, along the row's middle.
+function Get-TypeTitles([IntPtr]$Window, [string]$Shot, [int[]]$Origin) {
+    $scale = [TssLive]::GetDpiForWindow($Window) / 96
+    $section = @([TssLive]::Bounds((Get-Ui $Window $UiPanel.Page $UiId.SectionWhat)) -split ',' | ForEach-Object { [int]$_ })
+    $lists = @(0..3 | ForEach-Object { , @([TssLive]::Bounds((Get-Ui $Window $UiPanel.Page ($UiId.SourceType + $_))) -split ',' | ForEach-Object { [int]$_ }) })
+    $image = New-Object Drawing.Bitmap $Shot
+    try {
+        $right = -1
+        foreach ($list in $lists) {
+            Assert-Demo ($list[0] - $section[0] -gt 200 * $scale) 'the type lists sit beside their titles'
+            $y = [int](($list[1] + $list[3]) / 2) - $Origin[1]
+            $background = $image.GetPixel([int]($list[0] - 8 * $scale) - $Origin[0], $y)
+            $ink = -1
+            for ($x = [int]($list[0] - 10 * $scale) - $Origin[0]; $x -gt [int]($section[0] + 40 * $scale) - $Origin[0] -and $ink -lt 0; $x--) {
+                if (-not (Test-Background $image.GetPixel($x, $y) $background)) { $ink = $x }
+            }
+            Assert-Demo ($ink -gt [int]($section[0] + 52 * $scale) - $Origin[0]) 'a type title was found in the capture'
+            $right = [math]::Max($right, $ink)
+        }
+    } finally { $image.Dispose() }
+    @([int]($section[0] + 16 * $scale), [int]($lists[0][1] - 6 * $scale), ($Origin[0] + $right + 1), [int]($lists[3][3] + 6 * $scale)) -join ','
+}
+
+# The status label at the right of a skill row (control.rs, row_parts: 16 DIPs in from the row's right, 22 high, in
+# the middle), in screen bounds. Its width depends on the font, so the capture is read from inside the label to the
+# left until the row's own background shows for a few pixels.
+function Get-RowLabel([IntPtr]$Window, [int]$Row, [string]$Shot, [int[]]$Origin) {
+    $scale = [TssLive]::GetDpiForWindow($Window) / 96
+    $r = @([TssLive]::Bounds((Get-Ui $Window $UiPanel.Page $Row)) -split ',' | ForEach-Object { [int]$_ })
+    $y = [int](($r[1] + $r[3]) / 2) - $Origin[1]
+    $end = [int]($r[2] - 16 * $scale) - $Origin[0]
+    $image = New-Object Drawing.Bitmap $Shot
+    try {
+        $background = $image.GetPixel([int]($r[2] - 8 * $scale) - $Origin[0], $y)
+        $left = -1
+        $run = 0
+        for ($x = $end - [int](3 * $scale); $x -gt [int]($r[0] + 44 * $scale) - $Origin[0] -and $run -lt [int](6 * $scale); $x--) {
+            if (Test-Background $image.GetPixel($x, $y) $background) { $run++ } else { $left = $x; $run = 0 }
+        }
+    } finally { $image.Dispose() }
+    $width = $end - $left
+    Assert-Demo ($left -ge 0 -and $width -ge 40 * $scale -and $width -le 160 * $scale) "the row's status label was found in the capture ($width px wide)"
+    $half = [int](11 * $scale)
+    @(($Origin[0] + $left), ($Origin[1] + $y - $half), ($Origin[0] + $end), ($Origin[1] + $y + $half)) -join ','
+}
+
+# $Focus is a control, screen bounds "left,top,right,bottom", or a script block that finds those bounds in the saved
+# capture (given its path and the window's top-left); $Arrow is the side its arrow comes from (demo_gif.py,
 # ARROW_SIDES). -TrayIcon puts the enlarged healthy tray icon beside the footer.
 function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [string]$Caption,
                         $Focus, [string]$Arrow, [string]$Footer, [int]$Duration = 4000, [switch]$TrayIcon) {
@@ -113,7 +169,9 @@ function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [strin
         }
         $painted
     } 'a complete window-only capture' 15 300)
-    $target = if ($Focus -is [string]) { $Focus } else { [TssLive]::Bounds([IntPtr]$Focus) }
+    $target = if ($Focus -is [scriptblock]) { & $Focus $path ([int[]]$bounds[0..1]) }
+        elseif ($Focus -is [string]) { $Focus }
+        else { [TssLive]::Bounds([IntPtr]$Focus) }
     $b = @($target -split ',' | ForEach-Object { [int]$_ })
     Assert-Demo ($b.Count -eq 4) "the arrow of $Name has a target"
     $scenes.Add([ordered]@{
@@ -155,7 +213,8 @@ try {
     ) 'demo: two small skills'
     $up = Get-UpstreamFiles $fixture $commit 'demo-skills'
     Wait-PublicDemo $commit 'review-notes/SKILL.md' $up['review-notes/SKILL.md'].Id
-    [IO.File]::WriteAllText((Join-Path $homeDir 'config.json'), '{"version":1,"default_interval":"5m","repos":[]}', $utf8)
+    # The app's usual default, once a day, which the Add question shows. The demo source alone is set to five minutes.
+    [IO.File]::WriteAllText((Join-Path $homeDir 'config.json'), '{"version":1,"default_interval":"1d","repos":[]}', $utf8)
     # Every demo source is public. Sign-in tools point at a path that does not exist, which the app never replaces with
     # the real ones, and no token variable reaches it.
     $noTool = Join-Path $root 'no-sign-in-tool.exe'
@@ -194,7 +253,8 @@ try {
     Click-Ui $win $UiPanel.Nav $UiId.NavAdd
     $ask = Wait-Live { $h = Find-Ask $tray; if ($h -ne [IntPtr]::Zero) { $h } } 'Add repository'
     Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) "https://github.com/$fixture/tree/$branch/demo-skills"
-    Save-DemoScene $ask '01-add' 'Add GitHub folder' 'One setup. No more copying each new version by hand.' `
+    Assert-Demo ((Read-Ui $ask $AskPanel $AskId.Combo) -cmatch '^Sync every\r?\nDefault \(1 day\)$') 'Add GitHub folder offers the usual default, once a day'
+    Save-DemoScene $ask '02-add' 'Add GitHub folder' 'One setup. No more copying each new version by hand.' `
         (Get-Ui $ask $AskPanel $AskId.Edit) 'left' 'Public demo data only. No sign-in needed by the app.'
     Click-Ui $ask $AskPanel $AskId.Ok
     # Without a token, GitHub can miss a branch this new for a little while (each of its servers keeps its own answer).
@@ -227,6 +287,18 @@ try {
     }
     Assert-Demo ($state -eq 'ready') "the shared source preview is ready (last shown: '$shown')"
     Assert-Demo (-not (Get-Checked $win $UiPanel.Page $UiId.Enabled)) 'the preview starts with Keep in sync off'
+    # Five minutes is shorter than the listed choices, so it is typed through Custom, as a person would.
+    Choose-Ui $win $UiPanel.Page $UiId.Every "Custom$([char]0x2026)"
+    $custom = Wait-Live {
+        $h = Find-Ask $tray
+        if ($h -ne [IntPtr]::Zero -and (Read-Ui $h $AskPanel $AskId.Heading) -eq 'Sync every') { $h }
+    } 'the custom interval question'
+    Set-UiText (Get-Ui $custom $AskPanel $AskId.Edit) '5 minutes'
+    Click-Ui $custom $AskPanel $AskId.Ok
+    [void](Wait-Live { (Find-Ask $tray) -eq [IntPtr]::Zero } 'the custom interval question to close')
+    [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.Every) -cmatch '^Sync every\r?\n5 minutes$' } 'the preview to sync every 5 minutes' 10 100 -Explain {
+        "Sync every: '$(Read-Ui $win $UiPanel.Page $UiId.Every)'; status: '$((Read-Hero $win).Sub)'"
+    })
     Click-Ui $win $UiPanel.Page $UiId.ConfirmSource
     # The other sources may already be up to date, so wait for the new one to be listed and installed too.
     [void](Wait-Live {
@@ -239,13 +311,10 @@ try {
     Assert-Demo ($nav.Count -eq 3) 'the window lists the three sources'
     $demoIndex = @($nav | Where-Object Repo -eq $fixture)[0].Index
     $agentsIndex = @($nav | Where-Object Repo -eq $agentsAndRules)[0].Index
-    [void](Open-Repo $win $demoIndex)
     Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'every installed file equals the fixture'
     Assert-DemoFolder $teamSkills 'skills' $skills
     Assert-DemoFolder $agentsAndRules 'agents' $agents
     Assert-DemoFolder $agentsAndRules 'instructions' $instructions
-    Save-DemoScene $win '02-installed' 'Your skills are ready for Copilot' 'Installed on disk, next to agents and instructions from two more repos.' `
-        (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
 
     # The source with agents and instructions, with its list of the four types open.
     $kinds = @($nav | Where-Object Repo -eq $agentsAndRules)[0].Kinds
@@ -258,13 +327,14 @@ try {
     } 'What to sync to open' 5 50)
     $what = Read-Ui $win $UiPanel.Page $UiId.SectionWhat
     Assert-Demo ($what.EndsWith('Skills on; Agents on; Instructions on; Plugins on')) "every type syncs ($what)"
-    $typeTop = @([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $UiId.SourceType)) -split ',')
-    $typeEnd = @([TssLive]::Bounds((Get-Ui $win $UiPanel.Page ($UiId.SourceType + 3))) -split ',')
-    $types = ($typeTop[0], $typeTop[1], $typeEnd[2], $typeEnd[3]) -join ','
     Save-DemoScene $win '03-everything' 'Not just skills' 'Agents, instructions and plugins sync the same way; each type can be turned off.' `
-        $types 'left' 'This repo brings 2 agents and 2 instructions. Plugins install through GitHub Copilot CLI.' 5000
+        { param($shot, $origin) Get-TypeTitles $win $shot $origin } 'right' 'This repo brings 2 agents and 2 instructions. Plugins install through GitHub Copilot CLI.' 5000
     Close-WhatToSync $win
+
     [void](Open-Repo $win $demoIndex)
+    Assert-Demo ((Read-Ui $win $UiPanel.Page $UiId.Every) -cmatch '^Sync every\r?\n5 minutes$') 'the demo source syncs every 5 minutes'
+    Save-DemoScene $win '04-installed' 'Your skills are ready for Copilot' 'Installed on disk, next to agents and instructions from two more repos.' `
+        (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
 
     $updated = "# Review checklist`n`nCheck the happy path.`nCheck error messages too.`n"
     $polls = Get-MarkCount $report 'job-poll'
@@ -282,7 +352,7 @@ try {
     })
     Assert-Demo ((Get-MarkCount $report 'job-check') -eq $checks) 'the update arrived without a manual check'
     Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'the scheduled update matches GitHub on disk'
-    Save-DemoScene $win '04-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
+    Save-DemoScene $win '05-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
         (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' '5-minute wait shortened. The usual default is once a day.'
 
     $localReview = Join-Path $skills 'review-notes\SKILL.md'
@@ -311,13 +381,13 @@ try {
     if (-not $edited) { $held += " (it showed: $shown)" }
     Assert-Demo ($null -ne $edited) $held
     Close-WhatToSync $win
-    Save-DemoScene $win '05-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
+    Save-DemoScene $win '06-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
         (Get-Ui $win $UiPanel.Page $edited.Id) 'left' 'Sync now used here to show the conflict without another wait.'
     Click-Ui $win $UiPanel.Page ($edited.Id + 2)
     [void](Wait-Live { Read-Ui $win $UiPanel.Files $UiId.File } 'Show changes')
     Assert-Demo ((Read-Ui $win $UiPanel.Files $UiId.File) -match '^SKILL.md') 'Show changes compares the edited file'
     Assert-Demo ((Read-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) -eq 'Keep my version') 'the selected action keeps the local version'
-    Save-DemoScene $win '06-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
+    Save-DemoScene $win '07-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
         (Get-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) 'below-left' 'Keep my version stops managing this skill; the others still sync.' 5000
     Click-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)
     [void](Wait-Live { (Read-Hero $win).Title -eq 'All items are up to date' } 'the resolution to finish')
@@ -326,14 +396,14 @@ try {
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'Keep my version preserved the edit'
     Assert-Demo ([IO.File]::ReadAllText((Join-Path $skills 'write-tests\SKILL.md')) -eq $tests) 'the other skill is unchanged'
     Close-WhatToSync $win
-    Save-DemoScene $win '07-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
-        (Get-Ui $win $UiPanel.Page $kept.Id) 'left' 'review-notes keeps your words; write-tests still follows GitHub.'
+    Save-DemoScene $win '08-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
+        { param($shot, $origin) Get-RowLabel $win $kept.Id $shot $origin } 'left' 'review-notes keeps your words; write-tests still follows GitHub.'
 
     [void](Open-Repo $win $agentsIndex)
     Close-WhatToSync $win
     $close = [TssLive]::CloseButton($win)
     Assert-Demo ($close -ne '') 'the window has a close button'
-    Save-DemoScene $win '08-tray' 'Close the window; it keeps working' 'Closing only hides it. It keeps checking from the tray.' `
+    Save-DemoScene $win '09-tray' 'Close the window; it keeps working' 'Closing only hides it. It keeps checking from the tray.' `
         $close 'below' 'Green tray icon: all is well (enlarged).' -TrayIcon
     Close-Window $tray
     [void](Wait-Live { (Find-LiveWindow $tray.Id $WINDOW_CLASS) -eq [IntPtr]::Zero } 'the window to close' 10 100)
@@ -363,13 +433,14 @@ try {
     Assert-Demo ($null -ne $idle) 'the closed app used no CPU and did no I/O for 10 s'
     Assert-Demo ($idle.KiB -le 2048) "the closed app's working set ($($idle.KiB) KiB) is within the 2 MiB bench budget"
     $mib = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $idle.KiB / 1024)
-    $scenes.Add([ordered]@{
+    # Measured last, shown first, and for longer: it opens the GIF.
+    $scenes.Insert(0, [ordered]@{
         card = [ordered]@{
             title = '10 seconds in the tray, between checks'
             figures = @(, @("$mib MiB", 'memory')) + @(, @('0 ms', 'CPU time')) + @(, @('0', 'disk reads or writes'))
         }
         heading = "Light enough to forget it's there"; caption = "Between checks it needs $mib MiB of memory, and no CPU or disk."
-        footer = 'Measured in this recording, after the window closed. Memory: RAM in use (working set).'; duration = 5000; tray = $false
+        footer = 'Measured in this recording, with the window closed. Memory: RAM in use (working set).'; duration = 8000; tray = $false
     })
     $manifest = Join-Path $shots 'story.json'
     [IO.File]::WriteAllText($manifest, (ConvertTo-Json -InputObject $scenes.ToArray() -Depth 8), $utf8)

@@ -293,7 +293,9 @@ spent allowance shows up as an update that never arrives. It creates its own `e2
 that fixed public fixture, adds the two demo repositories with `tss add` (checked once a day, so the scheduled wait
 reads only the fixture), waits for the app's first check of them to finish (a check keeps the settings locked, and a
 preview asked for meanwhile is refused), then adds two small skills through the app's window and proves that every
-source reached disk. If the new branch is briefly missing from GitHub's answers without a token, it cancels any
+source reached disk. The Add dialog shows the usual default, once a day; on the preview the script types 5 minutes
+through **Custom…** (the shortest interval allowed), so only the demo source is checked that often. If the new
+branch is briefly missing from GitHub's answers without a token, it cancels any
 sign-in wizard and retries the preview. It opens **What to sync** on the agents and instructions source and checks
 that all four types are on. It pushes an update and **really waits for the
 five-minute scheduled check**, with no manual sync. Then it edits a managed file, pushes a conflicting change,
@@ -301,8 +303,8 @@ uses **Sync now**, opens **Show changes**, and chooses **Keep my version**. Asse
 the other skill is unchanged, and the window reports each result. Finally it closes the window, checks that the app
 is still running in the tray, and measures its working set, CPU time and I/O operations (reads, writes and other)
 over 10 seconds without a job, as the bench does, trying up to three times when a scheduled job gets in the way. It
-fails above the bench's 2 MiB closed-window budget or with any CPU use or I/O, and the last scene shows the
-measured figures.
+fails above the bench's 2 MiB closed-window budget or with any CPU use or I/O, and the first scene, shown longest,
+holds the measured figures.
 
 Every app process uses a throwaway `%TEMP%\tss-demo-*` install, with `TSS_HOME` and the skills, agents and
 instructions folders set, `TSS_NO_SAVED_TOKEN=1`, both sign-in tools pointed at a path that does not exist, and no
@@ -318,13 +320,15 @@ does not move the mouse or use the clipboard, and never opens Settings or File E
 Pillow adds readable captions, an orange arrow pointing at what each scene is about, a progress strip and a
 tray-icon illustration. The arrow slides in over its first three frames; `demo_gif.py` refuses an arrow that would
 leave the screenshot or cover the captions, and the side it comes from is set per scene in `demo.ps1`.
-The last scene has no screenshot: Pillow draws a card with the enlarged tray icon and the measured figures from
+Where the target is painted text rather than a control of its own (the type titles of **What to sync**, a skill's
+status label), `demo.ps1` finds its edge in the capture itself and fails if it cannot.
+The first scene has no screenshot: Pillow draws a card with the enlarged tray icon and the measured figures from
 `story.json`, and refuses a figure too wide for its column.
 That illustration is `assets\tray-ok-48.png` (the healthy tray icon), so it follows the logo after `scripts\dev.ps1 logo`.
 The window captures themselves pick up new app icons on the next run. No logo is required in the README.
 The five-minute wait is labelled as shortened; the later manual check is labelled too.
 
-The output is 960 by 760 pixels, nine scenes, 39 seconds, loops forever and must be strictly under 5,000,000 bytes.
+The output is 960 by 760 pixels, nine scenes, 42 seconds, loops forever and must be strictly under 5,000,000 bytes.
 The renderer checks the decoded frame count, duration and loop, exports every decoded frame for review, and runs
 twice on the same inputs to prove identical GIF bytes. A new live capture is not byte-identical: its branch,
 commit and relative times change.

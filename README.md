@@ -7,7 +7,7 @@ instructions and plugins there and shows them before anything is saved.
 This small Windows tray app checks on a schedule, updates unchanged copies and holds files with your edits.
 You decide what happens next.
 
-![Demo: add a GitHub folder next to two other sources, install skills, see that agents, instructions and plugins sync too, receive an update, inspect a held edit, keep your version, close the window while the app keeps working from the tray, and see the memory, CPU and disk it used there.](docs/demo.gif)
+![Demo: first, the memory, CPU and disk the app uses in the tray between checks; then add a GitHub folder next to two other sources, see that agents, instructions and plugins sync too, install skills, receive an update, inspect a held edit, keep your version, and close the window while the app keeps working from the tray.](docs/demo.gif)
 
 *Real app, throwaway demo data. The five-minute scheduled wait is shortened.
 [Read the demo as text](#what-the-demo-shows).*
@@ -80,21 +80,23 @@ Skill downloads are copied, never run.
 
 ### What the demo shows
 
-1. Add a public repository's skills folder. Two other public sources are already set up: one with skills, one with
-   agents and instructions.
-2. Its skills appear in the app and are verified on disk in an isolated copy of the Copilot folders, next to the
-   other sources' skills, agents and instructions.
+1. The first panel shows what the app used in the tray over 10 seconds between checks, measured at the end of that
+   recording, after the window closed: its memory (working set), CPU time and disk reads or writes. The demo fails
+   if the memory goes over the [benchmark budget](docs/GUIDE.md#measured-cost) or if the app used any CPU or did
+   any I/O.
+2. Add a public repository's skills folder. Two other public sources are already set up: one with skills, one with
+   agents and instructions. The dialog offers the usual schedule, once a day; the demo then sets this source to
+   every 5 minutes, the shortest allowed, so its next check comes soon.
 3. Open the source with agents and instructions, and its **What to sync** list: skills, agents, instructions and
    plugins all sync the same way, and each type can be turned off. Plugins install through GitHub Copilot CLI; the
    demo repositories have none.
-4. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
-5. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
-6. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
-7. Close the window. The app keeps working from the tray. The solid green tray icon, shown enlarged, means all is
+4. The new skills appear in the app and are verified on disk in an isolated copy of the Copilot folders, next to the
+   other sources' skills, agents and instructions.
+5. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
+6. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
+7. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
+8. Close the window. The app keeps working from the tray. The solid green tray icon, shown enlarged, means all is
    well.
-8. The last panel shows what the app used in the tray over 10 seconds between checks, measured during that
-   recording: its memory (working set), CPU time and disk reads or writes. The demo fails if the memory goes over
-   the [benchmark budget](docs/GUIDE.md#measured-cost) or if the app used any CPU or did any I/O.
 
 ## More
 
