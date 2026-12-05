@@ -269,12 +269,6 @@ pre code {
   border-radius: 8px;
 }
 
-.demo figcaption {
-  margin-top: 0.75rem;
-  color: var(--text2);
-  font-size: 0.9375rem;
-}
-
 /* The sections. */
 main > section {
   padding-block: 1.5rem 2rem;
