@@ -18,7 +18,7 @@ You decide what happens next.
 - **Keep your edits.** Review differences in the window before choosing GitHub's version or keeping yours.
 - **Keep your own files.** Files you add to a skill stay yours; the app does not list them as changes.
 - **Stay out of the way.** It lives in the tray, can start with Windows, and does no work while idle.
-  The tray exe is about 1.8 MiB; [it uses 1.1 MiB of RAM while idle after trimming](docs/GUIDE.md#measured-cost).
+  The tray exe is about 1.8 MiB; [it uses about 1 MiB of RAM while idle after trimming](docs/GUIDE.md#measured-cost).
 
 ## Get started
 

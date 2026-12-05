@@ -432,14 +432,15 @@ try {
     }
     Assert-Demo ($null -ne $idle) 'the closed app used no CPU and did no I/O for 10 s'
     Assert-Demo ($idle.KiB -le 2048) "the closed app's working set ($($idle.KiB) KiB) is within the 2 MiB bench budget"
-    $mib = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $idle.KiB / 1024)
+    # Whole MiB, as the README says: the trimmed size moves between about 0.7 and 1.7 MiB from run to run.
+    $mib = [string][math]::Round($idle.KiB / 1024, [MidpointRounding]::AwayFromZero)
     # Measured last, shown first, and for longer: it opens the GIF.
     $scenes.Insert(0, [ordered]@{
         card = [ordered]@{
             title = '10 seconds in the tray, between checks'
-            figures = @(, @("$mib MiB", 'memory')) + @(, @('0 ms', 'CPU time')) + @(, @('0', 'disk reads or writes'))
+            figures = @(, @("~$mib MiB", 'memory')) + @(, @('0 ms', 'CPU time')) + @(, @('0', 'disk reads or writes'))
         }
-        heading = "Light enough to forget it's there"; caption = "Between checks it needs $mib MiB of memory, and no CPU or disk."
+        heading = "Light enough to forget it's there"; caption = "Between checks it needs about $mib MiB of memory, and no CPU or disk."
         footer = 'Measured in this recording, with the window closed. Memory: RAM in use (working set).'; duration = 8000; tray = $false
     })
     $manifest = Join-Path $shots 'story.json'

@@ -13,7 +13,7 @@ your choice. It removes from your PC only
 what came from GitHub and was later removed there; files you add are yours, and the app does not even show them.
 
 - **Small and quiet.** The tray app is about 1.8 MiB, with no runtime to install. In benchmarks, its icon appeared in
-  7.8 ms (median). While idle, its working set after trimming was 1.1 MiB, with no CPU, disk or network activity.
+  7.8 ms (median). While idle, its working set after trimming was about 1 MiB, with no CPU, disk or network activity.
 - **Starts with Windows, without slowing it down.** Turn on **Start with Windows** (the app offers it when you add your
   first repository). At sign-in it goes straight to the tray, reads settings on the worker, then waits 30 seconds
   before it looks at your skills or checks GitHub, and then does both at low priority.
