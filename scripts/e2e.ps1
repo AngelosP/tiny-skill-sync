@@ -4547,11 +4547,21 @@ function Test-Destinations {
         $texts = @($alphaRow.Buttons | ForEach-Object { $_.Text })
         $alphaCount = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' }).Count
         Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Keep my version') "$($alphaRow.Tag) / $($texts -join ', ')"
+        # The row has one line per copy ("Codex: edited on this PC ..."): only the Codex one may say it needs you.
+        $lines = @("$($alphaRow.Detail)" -split '\r?\n')
+        $copyLine = @{}
+        foreach ($n in 'Copilot', 'Claude Code', 'Codex', 'Team library') { $copyLine[$n] = @($lines | Where-Object { $_ -match ('^' + [regex]::Escape($n) + '( \(Custom\))?: ') }) -join ' ' }
+        $fine = @('Copilot', 'Claude Code', 'Team library' | Where-Object { $copyLine[$_] -and $copyLine[$_] -notmatch 'edited|held|attention|missing' }).Count -eq 3
+        Check 'the alpha row marks only its Codex copy; Copilot, Claude Code and Team library read as fine' ($copyLine['Codex'] -match 'edited|held' -and $fine) ($lines -join ' | ')
+        $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Sub -match 'Codex') { $h } } 10
+        Check 'the window heading names the Codex copy and says the other destinations are up to date' ($hero.Sub -match 'Codex: alpha was edited locally' -and $hero.Sub -match 'other destinations are up to date') "$($hero.Title) / $($hero.Sub)"
         [void](Save-Shot $win 'destinations-held')
         if ($alphaRow) {
             Click-Ui $win $UiPanel.Page ($alphaRow.Id + 2)
-            $head = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t -match 'Codex') { $t } } 15
-            Check 'Show changes names the Codex copy and says the other copies are up to date' ($head -match 'Codex: alpha was edited locally' -and $head -match 'other destinations are up to date') $head
+            $head = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t -match 'Keep Codex copy') { $t } } 15
+            $crumb = [string][char]0x203A
+            $named = $head -match [regex]::Escape("Skills $crumb alpha $crumb Codex") -and $head -match 'Comparing GitHub with your Codex copy' -and $head -match 'Use GitHub for Codex'
+            Check 'Show changes compares only the Codex copy and names Codex in both choices' $named $head
             [void](Save-Shot $win 'destinations-compare')
             Send-Key (Get-Ui $win $UiPanel.Head $UiId.Back) $VK_ESCAPE
         }
