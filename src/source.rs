@@ -50,7 +50,7 @@ impl SourceKind {
             Self::Instructions => ("instructions", "TSS_INSTRUCTIONS_DIR"),
             Self::Plugins => return Err("Plugins do not have a file destination".into()),
         };
-        let isolated = ["TSS_HOME", "TSS_SKILLS_DIR", "TSS_TEST_ROOT", "TSS_AGENTS_DIR", "TSS_INSTRUCTIONS_DIR"].iter().any(|key| env(key).is_some());
+        let isolated = is_isolated(&env);
         if self.is_skills() && !isolated {
             return Ok(skills.to_owned());
         }
@@ -77,6 +77,14 @@ impl SourceKind {
         }
         Ok(path)
     }
+}
+
+/// A copy with a folder, a test root or a root of its own for anything is isolated: it never falls back to the real
+/// profile for a destination, and it refuses a destination that overlaps the real profile.
+pub(crate) fn is_isolated(env: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    ["TSS_HOME", "TSS_SKILLS_DIR", "TSS_TEST_ROOT", "TSS_AGENTS_DIR", "TSS_INSTRUCTIONS_DIR", "TSS_CLAUDE_SKILLS_DIR", "TSS_CODEX_SKILLS_DIR"]
+        .iter()
+        .any(|key| env(key).is_some())
 }
 
 fn folded_path(path: &Path) -> PathBuf {

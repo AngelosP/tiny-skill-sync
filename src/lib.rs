@@ -9,6 +9,7 @@ pub mod autostart;
 pub mod board;
 pub mod cli;
 pub mod config;
+pub mod destination;
 pub mod diff;
 pub mod engine;
 pub mod fsx;

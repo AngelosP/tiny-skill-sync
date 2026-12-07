@@ -19,14 +19,19 @@ use crate::config::{
     Config, DEFAULT_INTERVAL, Format, RepoConfig, UpdatePrefs, assign_legacy_ids, legacy_version, parse_json_object, read_optional, settings_write_lock,
     source_version, write_json_atomic,
 };
+use crate::destination::DestinationSettings;
 use crate::interval::Interval;
 use crate::sources::{GlobalSettings, SourceConfig};
 
 pub const SETTINGS_FILE: &str = "tiny-skill-sync.settings.json";
 pub const SOURCES_FILE: &str = "tiny-skill-sync.sources.json";
 pub const SETTINGS_VERSION: u32 = 1;
+/// The settings companion is format 2 once it holds destination settings, and stays 1 otherwise.
+pub const SETTINGS_DESTINATIONS_VERSION: u32 = 2;
 /// Format 3 lists location-based sources and the global type and filter settings; 1 and 2 are migrated on load.
+/// Format 4 adds a source's own destination choices, and is written only when there are some.
 pub const SOURCES_VERSION: u32 = crate::sources::CONFIG_VERSION;
+const SOURCES_BASE_VERSION: u32 = crate::sources::BASE_VERSION;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteResult {
@@ -44,26 +49,48 @@ struct Settings {
     skills_dir: Option<String>,
     #[serde(default, deserialize_with = "UpdatePrefs::read_object", skip_serializing_if = "UpdatePrefs::is_default")]
     app_update: UpdatePrefs,
+    #[serde(default, skip_serializing_if = "DestinationSettings::is_default")]
+    destinations: DestinationSettings,
 }
 
 fn default_interval() -> Interval {
     DEFAULT_INTERVAL
 }
 
+fn settings_version(destinations: &DestinationSettings) -> u32 {
+    if destinations.is_default() { SETTINGS_VERSION } else { SETTINGS_DESTINATIONS_VERSION }
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { version: SETTINGS_VERSION, default_interval: DEFAULT_INTERVAL, skills_dir: None, app_update: UpdatePrefs::default() }
+        Settings {
+            version: SETTINGS_VERSION,
+            default_interval: DEFAULT_INTERVAL,
+            skills_dir: None,
+            app_update: UpdatePrefs::default(),
+            destinations: DestinationSettings::default(),
+        }
     }
 }
 
 impl Settings {
     fn from_config(config: &Config) -> Settings {
-        Settings { version: SETTINGS_VERSION, default_interval: config.default_interval, skills_dir: config.skills_dir.clone(), app_update: config.app_update }
+        Settings {
+            version: settings_version(&config.destinations),
+            default_interval: config.default_interval,
+            skills_dir: config.skills_dir.clone(),
+            app_update: config.app_update,
+            destinations: config.destinations.clone(),
+        }
     }
 
     fn validate_version(&mut self, file: &str) -> Result<(), String> {
-        validate_version(file, self.version, SETTINGS_VERSION)?;
-        self.version = SETTINGS_VERSION;
+        validate_version(file, self.version, SETTINGS_DESTINATIONS_VERSION, SETTINGS_VERSION)?;
+        if self.version < SETTINGS_DESTINATIONS_VERSION && !self.destinations.is_default() {
+            return Err(format!("{file}: destination settings need \"version\": {SETTINGS_DESTINATIONS_VERSION}"));
+        }
+        self.destinations.validate().map_err(|why| format!("{file}: {why}"))?;
+        self.version = settings_version(&self.destinations);
         Ok(())
     }
 }
@@ -94,25 +121,34 @@ struct LegacySources {
 
 impl Default for Sources {
     fn default() -> Self {
-        Sources { version: SOURCES_VERSION, global: GlobalSettings::default(), sources: Vec::new() }
+        Sources { version: SOURCES_BASE_VERSION, global: GlobalSettings::default(), sources: Vec::new() }
     }
+}
+
+fn sources_version(sources: &[SourceConfig]) -> u32 {
+    if sources.iter().any(|s| !s.destinations.is_empty()) { SOURCES_VERSION } else { SOURCES_BASE_VERSION }
 }
 
 impl Sources {
     fn from_config(config: &Config) -> Sources {
-        Sources { version: SOURCES_VERSION, global: config.global().clone(), sources: config.sources().to_vec() }
+        Sources { version: sources_version(config.sources()), global: config.global().clone(), sources: config.sources().to_vec() }
     }
 }
-/// Exports a local configuration without replacing either companion file. The skills folder is
-/// deliberately omitted because its default belongs to each machine.
+/// Exports a local configuration without replacing either companion file. The skills folder and the custom
+/// destinations are deliberately omitted because they belong to each machine.
 pub fn export(directory: &Path, config: &Config) -> Result<(), String> {
     config.check_typed_ids()?;
     let _lock = settings_write_lock(directory)?;
     check_export_target(directory)?;
     let settings_path = directory.join(SETTINGS_FILE);
     let sources_path = directory.join(SOURCES_FILE);
-    let settings = Settings { skills_dir: None, ..Settings::from_config(config) };
-    let sources = Sources::from_config(config);
+    let destinations = config.destinations.exportable();
+    let settings = Settings { skills_dir: None, version: settings_version(&destinations), destinations, ..Settings::from_config(config) };
+    let mut sources = Sources::from_config(config);
+    for source in &mut sources.sources {
+        source.destinations.retain(|dest, _| dest != crate::destination::COPILOT && crate::destination::builtin_name(dest).is_some());
+    }
+    sources.version = sources_version(&sources.sources);
     let settings_bytes = serde_json::to_vec_pretty(&settings).expect("portable settings serialize");
     let sources_bytes = serde_json::to_vec_pretty(&sources).expect("portable sources serialize");
     let settings = write_new(&settings_path, &settings_bytes).map_err(|error| format!("cannot create {}: {error}", settings_path.display()))?;
@@ -145,10 +181,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn validate_version(file: &str, version: u32, current: u32) -> Result<(), String> {
-    if version > current {
-        Err(format!("{file} was written by a newer version (format {version}, this app understands {current})"))
-    } else if version < current {
+fn validate_version(file: &str, version: u32, newest: u32, oldest: u32) -> Result<(), String> {
+    if version > newest {
+        Err(format!("{file} was written by a newer version (format {version}, this app understands {newest})"))
+    } else if version < oldest {
         Err(format!("{file} uses an unsupported format version ({version})"))
     } else {
         Ok(())
@@ -165,14 +201,19 @@ fn parse_sources(bytes: &[u8], path: &Path) -> Result<Sources, String> {
     let invalid = |error| format!("{} is not valid: {error} ({})", SOURCES_FILE, path.display());
     let at = |error: String| format!("{error} ({})", path.display());
     let Format { version } = parse_json_object(bytes).map_err(invalid)?;
-    let sources = if (legacy_version()..SOURCES_VERSION).contains(&version) {
+    let sources = if (legacy_version()..SOURCES_BASE_VERSION).contains(&version) {
         legacy_sources(bytes, version).map_err(at)?
     } else {
-        validate_version(SOURCES_FILE, version, SOURCES_VERSION).map_err(at)?;
-        parse_json_object(bytes).map_err(invalid)?
+        validate_version(SOURCES_FILE, version, SOURCES_VERSION, SOURCES_BASE_VERSION).map_err(at)?;
+        let sources: Sources = parse_json_object(bytes).map_err(invalid)?;
+        if version < SOURCES_VERSION && sources_version(&sources.sources) == SOURCES_VERSION {
+            return Err(at(format!("{SOURCES_FILE}: a source's destination choices need \"version\": {SOURCES_VERSION}")));
+        }
+        sources
     };
     // Fill missing IDs the way local settings do, so a comparison with a loaded config is exact.
     let config = Config::from_parts(None, DEFAULT_INTERVAL, UpdatePrefs::default(), sources.global, sources.sources).map_err(at)?;
+    config.check_destinations().map_err(at)?;
     Ok(Sources::from_config(&config))
 }
 
@@ -205,7 +246,8 @@ pub fn load_sources(directory: &Path) -> Result<Option<Config>, String> {
     let settings = settings_bytes.as_deref().map(|bytes| parse_settings(bytes, &settings_path)).transpose()?.unwrap_or_default();
     let sources = sources_bytes.as_deref().map(|bytes| parse_sources(bytes, &sources_path)).transpose()?.unwrap_or_default();
 
-    let config = Config::from_parts(settings.skills_dir, settings.default_interval, settings.app_update, sources.global, sources.sources)?;
+    let mut config = Config::from_parts(settings.skills_dir, settings.default_interval, settings.app_update, sources.global, sources.sources)?;
+    config.destinations = settings.destinations;
     Ok(Some(config))
 }
 /// Writes the settings and repository portions whose values changed from `before` to `after`.
@@ -436,10 +478,85 @@ mod tests {
         fs::create_dir(&target).unwrap();
         export(&target, &local).unwrap();
         let sources: serde_json::Value = serde_json::from_slice(&fs::read(target.join(SOURCES_FILE)).unwrap()).unwrap();
-        assert_eq!(sources["version"], SOURCES_VERSION);
+        assert_eq!(sources["version"], SOURCES_BASE_VERSION);
         let back = load(&target).unwrap().unwrap();
         assert_eq!(back.sources(), local.sources());
         assert_eq!(back.global(), local.global());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_export_carries_logical_destination_choices_and_never_a_machine_path() {
+        use crate::source::SourceKind::Skills;
+        let dir = temp_dir("export-destinations");
+        let mut local = Config::default();
+        local.add_repo(&RepoSpec::parse("o/kit").unwrap(), None, true);
+        let source = local.sources()[0].id.clone();
+        local.set_destination_default("claude", Skills, Some(true)).unwrap();
+        let custom = local.add_custom_destination("Team share").unwrap();
+        local.set_custom_folder(&custom, Skills, Some(r"D:\share\skills")).unwrap();
+        local.set_destination_default(&custom, Skills, Some(true)).unwrap();
+        local.set_source_route(&source, "codex", Skills, Some(true)).unwrap();
+        local.set_source_route(&source, &custom, Skills, Some(true)).unwrap();
+
+        let target = dir.join("out");
+        fs::create_dir(&target).unwrap();
+        export(&target, &local).unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(target.join(SETTINGS_FILE)).unwrap()).unwrap();
+        let sources: serde_json::Value = serde_json::from_slice(&fs::read(target.join(SOURCES_FILE)).unwrap()).unwrap();
+        assert_eq!(settings["version"], SETTINGS_DESTINATIONS_VERSION);
+        assert_eq!(sources["version"], SOURCES_VERSION);
+        let text = format!("{settings}{sources}");
+        assert!(!text.contains("share") && !text.contains("custom-1"), "a machine's own destinations stay on the machine: {text}");
+        assert_eq!(settings["destinations"]["defaults"]["claude"]["skills"], true);
+        assert_eq!(sources["sources"][0]["destinations"]["codex"]["skills"], true);
+
+        let there = load(&target).unwrap().unwrap();
+        assert!(there.route(&source, "claude", Skills).on);
+        assert!(there.route(&source, "codex", Skills).on);
+        assert!(there.destination_list().iter().all(|d| !d.id.starts_with("custom-")));
+        assert!(there.problems().is_empty(), "{:?}", there.problems());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_portable_file_with_destination_data_in_an_older_format_is_refused() {
+        let cases = [
+            (SETTINGS_FILE, r#"{"version":1,"destinations":{"defaults":{"claude":{"skills":true}}}}"#),
+            (SOURCES_FILE, r#"{"version":3,"sources":[{"id":"kit","repo":"o/kit","destinations":{"codex":{"skills":true}}}]}"#),
+            (SETTINGS_FILE, r#"{"version":2,"destinations":{"defaults":{"claude":{"agents":true}}}}"#),
+        ];
+        for (index, (file, contents)) in cases.into_iter().enumerate() {
+            let dir = temp_dir(&format!("older-{index}"));
+            write_json(&dir, file, contents);
+            assert!(load(&dir).is_err(), "{file}: {contents}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn destination_choices_are_saved_to_the_companions_and_nothing_else_is_rewritten() {
+        use crate::source::SourceKind::Skills;
+        let dir = temp_dir("save-destinations");
+        let mut before = Config::default();
+        before.add_repo(&RepoSpec::parse("o/kit").unwrap(), None, true);
+        let source = before.sources()[0].id.clone();
+        export(&dir, &before).unwrap();
+        let sources_before = fs::read(dir.join(SOURCES_FILE)).unwrap();
+        let loaded = load(&dir).unwrap().unwrap();
+        let mut after = loaded.clone();
+        after.set_destination_default("claude", Skills, Some(true)).unwrap();
+        let written = save_changes(&dir, &loaded, &after).unwrap();
+        assert!(written.settings_written && !written.sources_written);
+        assert_eq!(fs::read(dir.join(SOURCES_FILE)).unwrap(), sources_before);
+        let again = load(&dir).unwrap().unwrap();
+        assert!(again.route(&source, "claude", Skills).on);
+
+        let mut routed = again.clone();
+        routed.set_source_route(&source, "codex", Skills, Some(true)).unwrap();
+        let written = save_changes(&dir, &again, &routed).unwrap();
+        assert!(!written.settings_written && written.sources_written);
+        assert!(load(&dir).unwrap().unwrap().route(&source, "codex", Skills).on);
         fs::remove_dir_all(dir).unwrap();
     }
 
