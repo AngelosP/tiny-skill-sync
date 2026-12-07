@@ -59,7 +59,18 @@ impl World {
     }
 
     pub fn paths(&self) -> Paths {
-        Paths::new(self.home.clone(), self.skills.clone()).with_file_roots(self.root.join("agents"), self.root.join("instructions"))
+        Paths::new(self.home.clone(), self.skills.clone())
+            .with_file_roots(self.root.join("agents"), self.root.join("instructions"))
+            .with_skill_roots(self.claude_skills(), self.codex_skills())
+    }
+
+    /// Claude Code's and Codex's skills folders for this world: never the real profile's.
+    pub fn claude_skills(&self) -> PathBuf {
+        self.root.join("claude").join("skills")
+    }
+
+    pub fn codex_skills(&self) -> PathBuf {
+        self.root.join("codex").join("skills")
     }
 
     pub fn engine(&self, remote: &Arc<FakeRemote>) -> Engine {

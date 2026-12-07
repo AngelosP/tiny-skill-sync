@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ};
 
+use crate::destination::DestinationSettings;
 use crate::fsx;
 use crate::interval::{Interval, Unit};
 use crate::pathsafe;
@@ -22,6 +23,8 @@ use crate::sources::{GlobalSettings, SourceConfig};
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const CONFIG_VERSION: u32 = crate::sources::CONFIG_VERSION;
+/// The format every file keeps until destination settings exist (see `Config::wire_version`).
+pub const BASE_VERSION: u32 = crate::sources::BASE_VERSION;
 pub const DEFAULT_INTERVAL: Interval = Interval::new(1, Unit::Day);
 const TOKEN_ENV_FIELD: &str = "token_env";
 
@@ -94,7 +97,7 @@ pub fn save_token_env(local_config: &Path, name: &str) -> Result<(), String> {
             // This edit owns only the name, so preserve the rest of the original JSON instead.
             parse_json_object(bytes).map_err(|_| invalid())?
         }
-        None => Map::from_iter([("version".into(), CONFIG_VERSION.into())]),
+        None => Map::from_iter([("version".into(), BASE_VERSION.into())]),
     };
     let value = nondefault_token_env(name).map(|name| Value::String(name.to_owned()));
     if fields.get(TOKEN_ENV_FIELD) == value.as_ref() {
@@ -269,6 +272,9 @@ pub struct Config {
     pub app_update: UpdatePrefs,
     /// Local only. Use [`load_token_env`] and [`save_token_env`] for the wizard, including in portable mode.
     pub token_env: Option<String>,
+    /// Where else the items go besides Copilot, and which folders the custom destinations use. Machine settings:
+    /// in portable mode they live in the settings companion beside `skills_dir`, and an export leaves out the folders.
+    pub destinations: DestinationSettings,
     /// Private inside, so it can only change through the methods that rebuild the lane views.
     pub source_set: SourceSet,
 }
@@ -295,12 +301,13 @@ pub(crate) struct LegacyConfig {
     /// Format 3 fields. Present in an older-format file, they mean a missing or wrong `version`, not data to drop.
     sources: Option<serde::de::IgnoredAny>,
     global: Option<serde::de::IgnoredAny>,
+    destinations: Option<serde::de::IgnoredAny>,
 }
 
 impl Default for LegacyConfig {
     fn default() -> Self {
         let Config { skills_dir, default_interval, app_update, .. } = Config::default();
-        LegacyConfig { skills_dir, default_interval, app_update, token_env: None, repos: Vec::new(), sources: None, global: None }
+        LegacyConfig { skills_dir, default_interval, app_update, token_env: None, repos: Vec::new(), sources: None, global: None, destinations: None }
     }
 }
 
@@ -317,6 +324,8 @@ struct Wire {
     token_env: Option<String>,
     #[serde(skip_serializing_if = "is_default_global")]
     global: GlobalSettings,
+    #[serde(skip_serializing_if = "DestinationSettings::is_default")]
+    destinations: DestinationSettings,
     sources: Vec<SourceConfig>,
     #[serde(skip_serializing)]
     repos: Option<serde::de::IgnoredAny>,
@@ -326,12 +335,13 @@ impl Default for Wire {
     fn default() -> Self {
         let Config { skills_dir, default_interval, app_update, .. } = Config::default();
         Wire {
-            version: CONFIG_VERSION,
+            version: BASE_VERSION,
             skills_dir,
             default_interval,
             app_update,
             token_env: None,
             global: GlobalSettings::default(),
+            destinations: DestinationSettings::default(),
             sources: Vec::new(),
             repos: None,
         }
@@ -344,7 +354,14 @@ fn is_default_global(g: &GlobalSettings) -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { skills_dir: None, default_interval: DEFAULT_INTERVAL, app_update: UpdatePrefs::default(), token_env: None, source_set: SourceSet::default() }
+        Config {
+            skills_dir: None,
+            default_interval: DEFAULT_INTERVAL,
+            app_update: UpdatePrefs::default(),
+            token_env: None,
+            destinations: DestinationSettings::default(),
+            source_set: SourceSet::default(),
+        }
     }
 }
 
@@ -486,12 +503,18 @@ pub const KINDS: [SourceKind; 4] = [SourceKind::Skills, SourceKind::Agents, Sour
 impl Config {
     /// A remembered sign-in variable name does not change the settings an in-flight check or preview runs with.
     pub(crate) fn same_except_token_env(&self, other: &Self) -> bool {
-        let Self { skills_dir, default_interval, app_update, token_env: _, source_set } = self;
-        skills_dir == &other.skills_dir && *default_interval == other.default_interval && *app_update == other.app_update && source_set == &other.source_set
+        let Self { skills_dir, default_interval, app_update, token_env: _, destinations, source_set } = self;
+        skills_dir == &other.skills_dir
+            && *default_interval == other.default_interval
+            && *app_update == other.app_update
+            && destinations == &other.destinations
+            && source_set == &other.source_set
     }
 
+    /// 3 until there are destination settings or a source's own destination choices, then 4: an upgrade that opts
+    /// nobody in changes no file, and an older app refuses a file it would otherwise save without them.
     pub fn wire_version(&self) -> u32 {
-        CONFIG_VERSION
+        if self.uses_destinations() { CONFIG_VERSION } else { BASE_VERSION }
     }
 
     /// A missing source or lane ID (a legacy file being migrated, or a hand-written source) is derived from the file
@@ -502,23 +525,30 @@ impl Config {
         if version > CONFIG_VERSION {
             return Err(format!("config.json was written by a newer version (format {version}, this app understands {CONFIG_VERSION})"));
         }
-        let (mut cfg, token_env) = if version >= 3 {
+        let (mut cfg, token_env) = if version >= BASE_VERSION {
             let wire: Wire = parse_json_object(bytes).map_err(invalid)?;
             if wire.repos.is_some() {
                 return Err(invalid("format 3 lists its repositories under \"sources\", not \"repos\"".into()));
             }
-            let cfg = Config::from_parts(wire.skills_dir, wire.default_interval, wire.app_update, wire.global, wire.sources)?;
+            let mut cfg = Config::from_parts(wire.skills_dir, wire.default_interval, wire.app_update, wire.global, wire.sources)?;
+            cfg.destinations = wire.destinations;
+            if version < CONFIG_VERSION && cfg.uses_destinations() {
+                return Err(invalid("destination settings need \"version\": 4".into()));
+            }
             (cfg, wire.token_env)
         } else {
             let legacy: LegacyConfig = parse_json_object(bytes).map_err(invalid)?;
-            if legacy.sources.is_some() || legacy.global.is_some() {
-                return Err(invalid("\"sources\" and \"global\" are format 3 settings, but the file does not say \"version\": 3".into()));
+            if legacy.sources.is_some() || legacy.global.is_some() || legacy.destinations.is_some() {
+                return Err(invalid(
+                    "\"sources\", \"global\" and \"destinations\" are format 3 and 4 settings, but the file does not say so in \"version\"".into(),
+                ));
             }
             let sources = migrate_file(version, legacy.repos)?;
             let cfg = Config::from_parts(legacy.skills_dir, legacy.default_interval, legacy.app_update, GlobalSettings::default(), sources)?;
             (cfg, legacy.token_env)
         };
         cfg.token_env = token_env;
+        cfg.check_destinations().map_err(invalid)?;
         // A relative folder would depend on the folder the app is started in, which at sign-in is Windows' own.
         if let Some(dir) = cfg.skills_dir.as_deref().map(str::trim).filter(|d| !d.is_empty() && !Path::new(d).is_absolute()) {
             return Err(format!("the skills folder in {CONFIG_FILE} must be a full path, such as D:\\skills; '{dir}' is not one"));
@@ -551,7 +581,14 @@ impl Config {
             crate::sources::complete_lanes(&mut sources, &mut taken);
         }
         check_ids(&sources)?;
-        let mut cfg = Config { skills_dir, default_interval, app_update, token_env: None, source_set: SourceSet { sources, global, ..SourceSet::default() } };
+        let mut cfg = Config {
+            skills_dir,
+            default_interval,
+            app_update,
+            token_env: None,
+            destinations: DestinationSettings::default(),
+            source_set: SourceSet { sources, global, ..SourceSet::default() },
+        };
         cfg.rebuild();
         Ok(cfg)
     }
@@ -583,12 +620,13 @@ impl Config {
 
     pub fn to_json(&self) -> String {
         let wire = Wire {
-            version: CONFIG_VERSION,
+            version: self.wire_version(),
             skills_dir: self.skills_dir.clone(),
             default_interval: self.default_interval,
             app_update: self.app_update,
             token_env: self.token_env.as_deref().and_then(nondefault_token_env).map(str::to_owned),
             global: self.source_set.global.clone(),
+            destinations: self.destinations.clone(),
             sources: self.source_set.sources.clone(),
             repos: None,
         };
@@ -629,7 +667,8 @@ impl Config {
     }
 
     pub(crate) fn check_typed_ids(&self) -> Result<(), String> {
-        check_ids(&self.source_set.sources)
+        check_ids(&self.source_set.sources)?;
+        self.check_destinations()
     }
 
     /// The lanes to run: every lane whose type is on, in source order, then skills, agents, instructions, plugins.
@@ -693,7 +732,7 @@ impl Config {
         out
     }
 
-    fn edit_source(&mut self, id: &str, f: impl FnOnce(&mut SourceConfig)) -> bool {
+    pub(crate) fn edit_source(&mut self, id: &str, f: impl FnOnce(&mut SourceConfig)) -> bool {
         let Some(index) = self.find_source(id).and_then(|s| self.source_set.sources.iter().position(|o| o.id == s.id)) else { return false };
         self.edit(|sources, _| f(&mut sources[index]));
         true
@@ -840,6 +879,9 @@ impl Config {
             out.push(format!("default interval: {e}"));
         }
         if let Err(e) = check_ids(&self.source_set.sources) {
+            out.push(e);
+        }
+        if let Err(e) = self.check_destinations() {
             out.push(e);
         }
         if let Err(e) = crate::sources::validate_ignore_names(&self.source_set.global.ignore_folders) {
@@ -1000,6 +1042,8 @@ pub struct Paths {
     pub home: PathBuf,
     pub skills: PathBuf,
     file_roots: Option<[PathBuf; 2]>,
+    /// The skills folders of Claude Code and Codex, when a fixture gives them without touching the environment.
+    skill_roots: Option<[PathBuf; 2]>,
 }
 
 impl Paths {
@@ -1028,12 +1072,18 @@ impl Paths {
     }
 
     pub fn new(home: PathBuf, skills: PathBuf) -> Paths {
-        Paths { home, skills, file_roots: None }
+        Paths { home, skills, file_roots: None, skill_roots: None }
     }
 
     /// Explicit, per-engine roots (also used by in-process fixtures, without changing process-wide environment).
     pub fn with_file_roots(mut self, agents: PathBuf, instructions: PathBuf) -> Self {
         self.file_roots = Some([agents, instructions]);
+        self
+    }
+
+    /// The skills folders of Claude Code and Codex for this engine only, the way `with_file_roots` gives the others.
+    pub fn with_skill_roots(mut self, claude: PathBuf, codex: PathBuf) -> Self {
+        self.skill_roots = Some([claude, codex]);
         self
     }
 
@@ -1043,6 +1093,30 @@ impl Paths {
             (Some(roots), "TSS_INSTRUCTIONS_DIR") => Some(roots[1].as_os_str().into()),
             _ => std::env::var_os(key),
         })
+    }
+
+    /// The folder `dest` delivers `kind` to. Copilot's is the root that has always been used. In an isolated copy a
+    /// Claude Code or Codex folder must be given (`TSS_CLAUDE_SKILLS_DIR`, `TSS_CODEX_SKILLS_DIR` or
+    /// [`with_skill_roots`](Self::with_skill_roots)) and is never taken from the real profile.
+    pub fn destination_root(&self, cfg: &Config, dest: &str, kind: SourceKind) -> Result<PathBuf, String> {
+        use crate::destination::{self, DestKind};
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            match (&self.skill_roots, key) {
+                (Some(roots), "TSS_CLAUDE_SKILLS_DIR") => Some(roots[0].as_os_str().into()),
+                (Some(roots), "TSS_CODEX_SKILLS_DIR") => Some(roots[1].as_os_str().into()),
+                _ => std::env::var_os(key),
+            }
+        };
+        match DestKind::of(dest) {
+            Some(DestKind::Copilot) => self.root(kind),
+            Some(DestKind::Claude | DestKind::Codex) if kind == SourceKind::Skills => destination::builtin_root(dest, &env),
+            Some(DestKind::Claude | DestKind::Codex) => Err(format!("{dest} only takes skills")),
+            Some(DestKind::Custom) => match cfg.destinations.custom(dest).and_then(|c| c.folder(kind)) {
+                Some(folder) => destination::custom_root(folder, &env),
+                None => Err(format!("{dest} has no folder for {}", destination::kind_word(kind))),
+            },
+            None => Err(format!("there is no destination '{}'", pathsafe::printable(dest))),
+        }
     }
 
     pub(crate) fn has_file_root(&self, kind: SourceKind) -> bool {
@@ -1060,6 +1134,11 @@ impl Paths {
 
     pub fn state_file(&self) -> PathBuf {
         self.home.join("state.json")
+    }
+
+    /// The record file of one destination: Copilot's is `state.json`, the others have `state-ID.json`.
+    pub fn state_file_for(&self, dest: &str) -> PathBuf {
+        self.home.join(crate::destination::state_file_name(dest))
     }
 
     /// The display-only cache of what each source's last complete listing held (`crate::seen`).
@@ -1271,7 +1350,7 @@ mod tests {
         save_token_env(&path, "CUSTOM").unwrap();
         assert_eq!(load_token_env(&path), "CUSTOM");
         let fields: Map<String, Value> = parse_json_object(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(fields, Map::from_iter([("version".into(), CONFIG_VERSION.into()), (TOKEN_ENV_FIELD.into(), "CUSTOM".into())]));
+        assert_eq!(fields, Map::from_iter([("version".into(), BASE_VERSION.into()), (TOKEN_ENV_FIELD.into(), "CUSTOM".into())]));
 
         for invalid in [b"{ broken".as_slice(), br#"{"version":999,"token_env":"ORIGINAL"}"#] {
             fs::write(&path, invalid).unwrap();
@@ -1426,6 +1505,89 @@ mod tests {
     fn config_from_a_newer_version_is_refused() {
         assert!(Config::parse(br#"{ "version": 99 }"#).is_err());
         assert!(Config::parse(b"not json").is_err());
+    }
+
+    #[test]
+    fn an_upgrade_without_destination_choices_keeps_format_3_and_adds_nothing() {
+        let text = br#"{"version":3,"sources":[{"id":"kit","repo":"o/kit"}]}"#;
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(cfg.wire_version(), 3);
+        let json: serde_json::Value = serde_json::from_str(&cfg.to_json()).unwrap();
+        assert_eq!(json["version"], 3);
+        assert!(json.get("destinations").is_none(), "{json}");
+        assert!(json["sources"][0].get("destinations").is_none(), "{json}");
+        assert_eq!(Config::parse(cfg.to_json().as_bytes()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn destination_choices_move_the_file_to_format_4_and_round_trip() {
+        let mut cfg = Config::parse(br#"{"version":3,"sources":[{"id":"kit","repo":"o/kit"}]}"#).unwrap();
+        cfg.set_destination_default("claude", SourceKind::Skills, Some(true)).unwrap();
+        let id = cfg.add_custom_destination("Team share").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(r"D:\share\skills")).unwrap();
+        cfg.set_source_route("kit", "codex", SourceKind::Skills, Some(true)).unwrap();
+        assert_eq!(cfg.wire_version(), 4);
+        let text = cfg.to_json();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"], 4);
+        assert_eq!(Config::parse(text.as_bytes()).unwrap(), cfg);
+        assert!(cfg.problems().is_empty(), "{:?}", cfg.problems());
+        cfg.set_source_route("kit", "codex", SourceKind::Skills, None).unwrap();
+        cfg.set_destination_default("claude", SourceKind::Skills, None).unwrap();
+        assert_eq!(cfg.wire_version(), 4, "the custom destination is still there");
+        cfg.remove_custom_destination(&id).unwrap();
+        assert_eq!(cfg.wire_version(), 4, "the counter remembers the removed ID so it is never handed out again");
+    }
+
+    #[test]
+    fn resetting_every_choice_of_a_plain_config_returns_it_to_format_3() {
+        let mut cfg = Config::parse(br#"{"version":3,"sources":[{"id":"kit","repo":"o/kit"}]}"#).unwrap();
+        cfg.set_destination_default("claude", SourceKind::Skills, Some(true)).unwrap();
+        cfg.set_source_route("kit", "codex", SourceKind::Skills, Some(true)).unwrap();
+        assert_eq!(cfg.wire_version(), 4);
+        cfg.set_destination_default("claude", SourceKind::Skills, None).unwrap();
+        cfg.set_source_route("kit", "codex", SourceKind::Skills, None).unwrap();
+        assert_eq!(cfg.wire_version(), 3);
+        assert!(!cfg.to_json().contains("destinations"));
+    }
+
+    #[test]
+    fn destination_data_in_an_older_format_is_refused_and_never_dropped() {
+        let text = br#"{"version":3,"destinations":{"defaults":{"claude":{"skills":true}}},"sources":[{"id":"kit","repo":"o/kit"}]}"#;
+        let why = Config::parse(text).unwrap_err();
+        assert!(why.contains("\"version\": 4"), "{why}");
+        let routed = br#"{"version":3,"sources":[{"id":"kit","repo":"o/kit","destinations":{"codex":{"skills":true}}}]}"#;
+        assert!(Config::parse(routed).is_err());
+        let legacy = br#"{"version":2,"destinations":{},"repos":[{"repo":"o/r"}]}"#;
+        assert!(Config::parse(legacy).is_err());
+        assert!(Config::parse(br#"{"version":5}"#).is_err(), "a newer format than this app knows is refused");
+    }
+
+    #[test]
+    fn invalid_destination_data_is_refused_even_in_format_4() {
+        let cases = [
+            r#"{"defaults":{"claude":{"agents":true}}}"#,
+            r#"{"defaults":{"copilot":{"skills":false}}}"#,
+            r#"{"defaults":{"claude":{"plugins":true}}}"#,
+            r#"{"custom":[{"id":"custom-1","name":"A"},{"id":"custom-1","name":"B"}],"next_custom":2}"#,
+            r#"{"custom":[{"id":"custom-5","name":"A"}],"next_custom":3}"#,
+            r#"{"custom":[{"id":"custom-1","name":"Codex"}],"next_custom":2}"#,
+            r#"{"custom":[{"id":"custom-1","name":"A","folders":{"plugins":"D:\\x"}}],"next_custom":2}"#,
+            r#"{"custom":[{"id":"custom-1","name":"A","folders":{"skills":"relative\\dir"}}],"next_custom":2}"#,
+        ];
+        for body in cases {
+            let text = format!(r#"{{"version":4,"destinations":{body},"sources":[{{"id":"kit","repo":"o/kit"}}]}}"#);
+            assert!(Config::parse(text.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_source_keeps_choices_for_destinations_this_app_does_not_know() {
+        let text = br#"{"version":4,"sources":[{"id":"kit","repo":"o/kit","destinations":{"custom-9":{"skills":true},"codex":{"skills":false}}}]}"#;
+        let cfg = Config::parse(text).unwrap();
+        assert!(!cfg.route("kit", "codex", SourceKind::Skills).on);
+        assert!(cfg.extra_destinations("kit", SourceKind::Skills).is_empty());
+        let json: serde_json::Value = serde_json::from_str(&cfg.to_json()).unwrap();
+        assert_eq!(json["sources"][0]["destinations"]["custom-9"]["skills"], true, "kept for the machine that knows it");
     }
 
     #[test]
@@ -1663,5 +1825,40 @@ mod tests {
     fn work_dir_is_a_sibling_of_the_skills_folder() {
         let p = Paths::new(PathBuf::from(r"C:\h"), PathBuf::from(r"C:\Users\u\.copilot\skills"));
         assert_eq!(p.work_dir(), PathBuf::from(r"C:\Users\u\.copilot\.tss-work"));
+    }
+
+    #[test]
+    fn each_destination_has_its_own_root_record_file_and_work_folder() {
+        use crate::destination::{leaf_work_dir, skill_work_dir};
+        let base = temp_dir("destination-paths");
+        let copilot = base.join("copilot").join("skills");
+        let claude = base.join("claude").join("skills");
+        let codex = base.join("agents").join("skills");
+        let paths = Paths::new(base.join("home"), copilot.clone()).with_skill_roots(claude.clone(), codex.clone());
+        let mut cfg = Config::default();
+        assert_eq!(paths.destination_root(&cfg, "copilot", SourceKind::Skills).unwrap(), copilot);
+        assert_eq!(paths.destination_root(&cfg, "claude", SourceKind::Skills).unwrap(), claude);
+        assert_eq!(paths.destination_root(&cfg, "codex", SourceKind::Skills).unwrap(), codex);
+        for dest in ["claude", "codex"] {
+            assert!(paths.destination_root(&cfg, dest, SourceKind::Agents).is_err(), "{dest} takes skills only");
+            assert!(paths.destination_root(&cfg, dest, SourceKind::Plugins).is_err());
+        }
+        assert!(paths.destination_root(&cfg, "nowhere", SourceKind::Skills).is_err());
+
+        let id = cfg.add_custom_destination("Team share").unwrap();
+        assert!(paths.destination_root(&cfg, &id, SourceKind::Agents).is_err(), "no folder chosen yet");
+        let shared = base.join("share").join("agents");
+        cfg.set_custom_folder(&id, SourceKind::Agents, Some(&shared.to_string_lossy())).unwrap();
+        assert_eq!(paths.destination_root(&cfg, &id, SourceKind::Agents).unwrap(), shared);
+
+        assert_eq!(paths.state_file_for("copilot"), paths.state_file());
+        assert_eq!(skill_work_dir(&copilot, "copilot"), paths.work_dir());
+        let mut names = std::collections::BTreeSet::new();
+        for dest in ["copilot", "claude", "codex", "custom-1", "custom-2"] {
+            assert!(names.insert(paths.state_file_for(dest)), "{dest}");
+            assert!(names.insert(skill_work_dir(&claude, dest)), "{dest}");
+            assert!(names.insert(leaf_work_dir(&shared, dest)), "{dest}");
+        }
+        assert_eq!(paths.state_file_for("claude").file_name().unwrap(), "state-claude.json");
     }
 }

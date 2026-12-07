@@ -10,7 +10,12 @@ use crate::inventory::Policy;
 use crate::pathsafe;
 use crate::source::SourceKind::{self, Agents, Instructions, Plugins, Skills};
 
-pub const CONFIG_VERSION: u32 = 3;
+/// Format 3 lists location-based sources and the global type and filter settings.
+pub const BASE_VERSION: u32 = 3;
+/// Format 4 is format 3 plus destination settings. It is written only when there are some (see
+/// `Config::wire_version`), so an upgrade that opts nobody in leaves every file as it was, and an older app refuses
+/// the newer file rather than dropping the destination settings the next time it saves.
+pub const CONFIG_VERSION: u32 = 4;
 const KINDS: [SourceKind; 4] = [Skills, Agents, Instructions, Plugins];
 const DEFAULT_IGNORE: [&str; 6] = ["sample", "example", "samples", "examples", "test", "tests"];
 
@@ -208,6 +213,9 @@ pub struct SourceConfig {
     pub ignore_allow: Vec<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub lanes: Lanes,
+    /// This source's own choices of where its types are also delivered, by destination ID (see `destination`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub destinations: std::collections::BTreeMap<String, crate::destination::Routes>,
 }
 
 impl Default for SourceConfig {
@@ -225,6 +233,7 @@ impl Default for SourceConfig {
             ignore_add: Vec::new(),
             ignore_allow: Vec::new(),
             lanes: Lanes::default(),
+            destinations: std::collections::BTreeMap::new(),
         }
     }
 }

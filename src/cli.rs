@@ -17,6 +17,7 @@ use crate::board::{
     Action, Board, Level, RepoView, Row, SourceView, capitalized, preview_lines, previewed_plugins, recorded_plugin_rows, source_folder, source_label,
 };
 use crate::config::{CONFIG_FILE, Config, Paths, RepoConfig, UpdateInterval, UpdatePrefs, UpdateTiming};
+use crate::destination::{DestKind, DestinationInfo, RouteFrom, TypeInfo};
 use crate::engine::{
     Access, ApplyResult, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, SkillReport, SyncOptions, Tracking, Which,
 };
@@ -107,6 +108,20 @@ Usage:
       the list for this source only. repo-items syncs skills and agents from
       repository-specific folders such as .github. Turning a type off never
       deletes anything. Changes apply on the next check.
+  tss source REPO destination DEST skills=on|off|default [...]
+      Also deliver (or stop delivering) this source's items of a type to
+      another destination. 'default' follows 'tss destination DEST default'.
+  tss destination [ID]
+  tss destination ID default skills=on|off|default [agents=...] [...]
+  tss destination add NAME [--skills DIR] [--agents DIR] [--instructions DIR]
+  tss destination ID folder skills|agents|instructions DIR|none
+  tss destination ID rename NAME
+  tss destination remove ID
+      Where items go besides Copilot. IDs: copilot, claude (Claude Code),
+      codex (Codex) and custom-1, custom-2, ... for folders you add. Claude
+      Code and Codex take skills only; a custom destination takes the types
+      you give it a folder for, copied unchanged. Everything beyond Copilot
+      is off until you turn it on. Removing a destination deletes nothing.
   tss settings
   tss settings types skills=on|off [agents=on|off] [...]
   tss settings ignore add|remove FOLDER
@@ -146,6 +161,12 @@ Environment:
   TSS_INSTRUCTIONS_DIR  instructions folder (normally
                   %USERPROFILE%\\.copilot\\instructions)
                   Set these to isolated folders when testing file sources.
+  TSS_CLAUDE_SKILLS_DIR  Claude Code skills folder (normally
+                  %USERPROFILE%\\.claude\\skills)
+  TSS_CODEX_SKILLS_DIR   Codex skills folder (normally
+                  %USERPROFILE%\\.agents\\skills)
+                  In an isolated copy these two are required before a
+                  destination is used; the real profile is never guessed.
   TSS_COPILOT_CLI full path to copilot.exe (optional override)
 ";
 
@@ -329,9 +350,37 @@ pub enum Command {
     },
     /// Show the defaults every source follows, or change one of them.
     Settings(Option<SettingsChange>),
+    /// Show where items are delivered, or change a destination.
+    Destination(DestinationCommand),
     Token(TokenAction),
     Startup(StartupAction),
     Portable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DestinationCommand {
+    List,
+    Show(String),
+    Add {
+        name: String,
+        folders: Vec<(SourceKind, String)>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// `None` goes back to the built-in default.
+    Default {
+        id: String,
+        changes: Vec<(SourceKind, Option<bool>)>,
+    },
+    /// `None` clears the folder.
+    Folder {
+        id: String,
+        kind: SourceKind,
+        folder: Option<String>,
+    },
+    Remove(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -353,6 +402,11 @@ pub enum SourceChange {
     Types(Vec<(SourceKind, Option<bool>)>),
     Ignore(IgnoreAction, String),
     RepoItems(Option<bool>),
+    /// Whether this source's items of a type are also delivered to a destination. `None` follows Settings again.
+    Destination {
+        dest: String,
+        changes: Vec<(SourceKind, Option<bool>)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,8 +478,13 @@ fn usage_of(command: &str) -> &'static str {
         "resolve" => "tss resolve REPO ITEM ACTION (see 'tss help' for choices)",
         "add" => "tss add LOCATION [--preview] [--approve-plugins] [--every INTERVAL] [--use-token] [--yes]",
         "remove" => "tss remove REPO [--delete-skills] [--uninstall-plugins]",
-        "source" => "tss source REPO [types KIND=on|off|default ... | ignore add|allow|remove FOLDER | repo-items on|off|default]",
+        "source" => {
+            "tss source REPO [types KIND=on|off|default ... | ignore add|allow|remove FOLDER | repo-items on|off|default | destination DEST KIND=on|off|default ...]"
+        }
         "settings" => "tss settings [types KIND=on|off ... | ignore add|remove FOLDER | repo-items on|off]",
+        "destination" => {
+            "tss destination [ID] | add NAME [--skills DIR] [--agents DIR] [--instructions DIR] | ID default KIND=on|off|default ... | ID folder KIND DIR|none | ID rename NAME | remove ID"
+        }
         "token" => "tss token [status|set|clear]",
         "startup" => "tss startup [status|on|off]",
         "portable" => "tss portable",
@@ -489,6 +548,22 @@ fn switch_word(word: &str, default_allowed: bool) -> Result<Option<bool>, String
     }
 }
 
+/// `skills=on agents=off` into types and values, `default` (go back) included. A type may be named only once.
+fn kind_values(words: &[String], what: &str) -> Result<Vec<(SourceKind, Option<bool>)>, String> {
+    let mut changes: Vec<(SourceKind, Option<bool>)> = Vec::new();
+    for word in words {
+        let (kind, value) = type_word(word)?;
+        if changes.iter().any(|(k, _)| *k == kind) {
+            return Err(format!("{word}: {} is named twice", kind_word(kind)));
+        }
+        changes.push((kind, switch_word(value, true).map_err(|e| format!("{word}: {e}"))?));
+    }
+    if changes.is_empty() {
+        return Err(format!("something is missing: name a type, for example skills=on ({what})"));
+    }
+    Ok(changes)
+}
+
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut words = Vec::new();
     let mut flags = Flags::default();
@@ -512,6 +587,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 let value = match value {
                     None if name == "every" => Some(rest.next().cloned().ok_or("--every needs an interval, for example --every 6h")?),
                     None if name == "type" => rest.next().cloned(),
+                    None if matches!(name, "skills" | "agents" | "instructions") => Some(rest.next().cloned().ok_or(format!("--{name} needs a folder"))?),
                     value => value,
                 };
                 flags.0.push((name.to_string(), value));
@@ -635,9 +711,47 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     expect_words(&name, words, 3, 3)?;
                     Some(SourceChange::RepoItems(switch_word(&words[2], true)?))
                 }
+                Some("destination") => {
+                    expect_words(&name, words, 4, 6)?;
+                    Some(SourceChange::Destination { dest: words[2].to_ascii_lowercase(), changes: kind_values(&words[3..], "source")? })
+                }
                 Some(_) => return Err(format!("'{}' is not a source setting; use: {}", words[1], usage_of("source"))),
             };
             Command::Source { repo, change }
+        }
+        "destination" | "destinations" => {
+            expect_words("destination", words, 0, 6)?;
+            let first = words.first().map(|w| w.to_ascii_lowercase());
+            let usage = || format!("use: {}", usage_of("destination"));
+            let command = match (first.as_deref(), words.len()) {
+                (None, _) => DestinationCommand::List,
+                (Some("add"), 2) => {
+                    let mut folders = Vec::new();
+                    for flag in ["skills", "agents", "instructions"] {
+                        if let Some(folder) = flags.value(flag) {
+                            folders.push((SourceKind::try_from(flag.to_string())?, folder));
+                        }
+                    }
+                    DestinationCommand::Add { name: words[1].clone(), folders }
+                }
+                (Some("remove"), 2) => DestinationCommand::Remove(words[1].to_ascii_lowercase()),
+                (Some("add" | "remove"), _) => return Err(usage()),
+                (Some(_), 1) => DestinationCommand::Show(words[0].to_ascii_lowercase()),
+                (Some(_), _) => {
+                    let id = words[0].to_ascii_lowercase();
+                    match words[1].to_ascii_lowercase().as_str() {
+                        "default" if words.len() >= 3 => DestinationCommand::Default { id, changes: kind_values(&words[2..], "default")? },
+                        "folder" if words.len() == 4 => {
+                            let kind = SourceKind::try_from(words[2].to_ascii_lowercase())?;
+                            let folder = (!words[3].eq_ignore_ascii_case("none")).then(|| words[3].clone());
+                            DestinationCommand::Folder { id, kind, folder }
+                        }
+                        "rename" if words.len() == 3 => DestinationCommand::Rename { id, name: words[2].clone() },
+                        _ => return Err(usage()),
+                    }
+                }
+            };
+            Command::Destination(command)
         }
         "settings" => {
             expect_words(&name, words, 0, 5)?;
@@ -763,12 +877,7 @@ fn lane_of<'a>(cfg: &'a Config, source: &SourceConfig, kind: SourceKind) -> Resu
 
 /// The word for a type on the command line.
 fn kind_word(kind: SourceKind) -> &'static str {
-    match kind {
-        SourceKind::Skills => "skills",
-        SourceKind::Agents => "agents",
-        SourceKind::Instructions => "instructions",
-        SourceKind::Plugins => "plugins",
-    }
+    crate::destination::kind_word(kind)
 }
 
 enum Fail {
@@ -864,6 +973,7 @@ fn execute(command: Command, host: &dyn Host, out: &mut String, screen: &mut dyn
         Command::Remove { repo, delete_skills, uninstall_plugins } => remove(host, out, &repo, delete_skills, uninstall_plugins),
         Command::Source { repo, change } => source_command(host, out, &repo, change),
         Command::Settings(change) => settings_command(host, out, change),
+        Command::Destination(command) => destination_command(host, out, command),
         Command::Token(action) => token(host, out, action),
         Command::Startup(action) => startup(host, out, action),
         Command::Portable => export_portable(host, out),
@@ -1710,6 +1820,15 @@ fn show_source(out: &mut String, cfg: &Config, source: &SourceConfig) {
     let repo_items = source.include_repo_items.unwrap_or(global.include_repo_items);
     let why = if source.include_repo_items.is_some() { "set for this source" } else { "the default" };
     say!(out, "  Skills and agents in repository-specific folders ({REPO_FOLDERS_TEXT}): {} ({why})", if repo_items { "synced" } else { "skipped" });
+    if cfg.uses_destinations() {
+        for dest in cfg.destination_list().into_iter().filter(|d| d.kind != DestKind::Copilot) {
+            for info in dest.types.iter().filter(|t| t.supported) {
+                let route = cfg.route(&source.id, &dest.id, info.kind);
+                let why = if route.from == RouteFrom::Source { "set for this source" } else { "the default" };
+                say!(out, "  Also delivered to {} [{}]: {} {} ({why})", printable(&dest.name), dest.id, info.kind.heading(), on_off(route.on));
+            }
+        }
+    }
     say!(out, "  Ignored folders: {}", list_or_none(&ignored_names(global, source)));
     if !source.ignore_add.is_empty() {
         say!(out, "  Also ignored for this source: {}", list_or_none(&source.ignore_add));
@@ -1737,6 +1856,9 @@ fn source_command(host: &dyn Host, out: &mut String, query: &str, change: Option
         show_source(out, &cfg, &source);
         return Ok(EXIT_OK);
     };
+    if let SourceChange::Destination { dest, changes } = change {
+        return source_destination(host, out, cfg, portable_directory, &source, &dest, changes);
+    }
     let mut edited = source.clone();
     match change {
         SourceChange::Types(changes) => {
@@ -1746,6 +1868,7 @@ fn source_command(host: &dyn Host, out: &mut String, query: &str, change: Option
         }
         SourceChange::Ignore(action, name) => edited.ignore(action, &name).map_err(Fail::Usage)?,
         SourceChange::RepoItems(value) => edited.set_repo_items(value),
+        SourceChange::Destination { .. } => unreachable!("handled above"),
     }
     if edited == source {
         say!(out, "Nothing changed: the source already has that setting.");
@@ -1809,6 +1932,138 @@ fn settings_command(host: &dyn Host, out: &mut String, change: Option<SettingsCh
         say!(out, "{TURNED_OFF}");
     }
     show_settings(out, cfg.global());
+    Ok(EXIT_OK)
+}
+
+fn source_destination(
+    host: &dyn Host,
+    out: &mut String,
+    mut cfg: Config,
+    portable_directory: Option<PathBuf>,
+    source: &SourceConfig,
+    dest: &str,
+    changes: Vec<(SourceKind, Option<bool>)>,
+) -> Result<i32, Fail> {
+    let before = cfg.clone();
+    for (kind, value) in changes {
+        cfg.set_source_route(&source.id, dest, kind, value).map_err(|why| Fail::Usage(capitalized(&why)))?;
+    }
+    cfg.check_destinations().map_err(|why| Fail::Usage(capitalized(&why)))?;
+    if cfg == before {
+        say!(out, "Nothing changed: the source already has that setting.");
+    } else {
+        save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+        say!(out, "Saved. The change applies on the next check of '{}'. {TURNED_OFF_DESTINATION}", source.id);
+    }
+    if let Some(source) = cfg.find_source(&source.id) {
+        show_source(out, &cfg, source);
+    }
+    Ok(EXIT_OK)
+}
+
+const TURNED_OFF_DESTINATION: &str = "Turning a destination off deletes nothing there.";
+
+/// How a type is delivered to one destination, in a few words.
+fn delivery_text(info: &DestinationInfo, type_info: &TypeInfo) -> String {
+    if info.kind == DestKind::Copilot {
+        return if type_info.kind == SourceKind::Plugins {
+            "installed through Copilot CLI, when the type switch is on".to_string()
+        } else {
+            "when the source's type switch is on".to_string()
+        };
+    }
+    if !type_info.supported {
+        return "no folder chosen".to_string();
+    }
+    format!("{} by default", on_off(type_info.default.on))
+}
+
+fn show_destination(out: &mut String, cfg: &Config, paths: Option<&Paths>, info: &DestinationInfo) {
+    say!(out, "{} [{}]", printable(&info.name), info.id);
+    for type_info in &info.types {
+        let takes = info.kind == DestKind::Copilot || type_info.supported || (info.kind == DestKind::Custom && type_info.kind != SourceKind::Plugins);
+        if !takes {
+            continue;
+        }
+        let folder = match paths.filter(|_| type_info.kind != SourceKind::Plugins).map(|p| p.destination_root(cfg, &info.id, type_info.kind)) {
+            Some(Ok(root)) => format!(" Folder: {}", root.display()),
+            Some(Err(_)) if info.kind == DestKind::Custom => String::new(),
+            Some(Err(why)) => format!(" Folder: not available ({})", printable(&why)),
+            None => String::new(),
+        };
+        say!(out, "  {}: {}.{folder}", type_info.kind.heading(), delivery_text(info, type_info));
+    }
+}
+
+fn show_destinations(host: &dyn Host, out: &mut String, cfg: &Config, portable: bool, only: Option<&str>) {
+    let paths = paths(host, cfg, portable).ok();
+    let list = cfg.destination_list();
+    if only.is_none() {
+        say!(out, "Destinations (where a source's items are delivered; Copilot always is):");
+    }
+    for info in list.iter().filter(|d| only.is_none_or(|id| d.id == id)) {
+        show_destination(out, cfg, paths.as_ref(), info);
+    }
+}
+
+fn destination_command(host: &dyn Host, out: &mut String, command: DestinationCommand) -> Result<i32, Fail> {
+    let (mut cfg, portable_directory) = load_config(host)?;
+    let portable = portable_directory.is_some();
+    let usage = |why: String| Fail::Usage(capitalized(&why));
+    let known = |cfg: &Config, id: &str| -> Result<(), Fail> {
+        if cfg.destinations.ids().iter().any(|d| d == id) {
+            return Ok(());
+        }
+        Err(Fail::Usage(format!("No destination '{}'; the IDs are: {}", printable(id), cfg.destinations.ids().join(", "))))
+    };
+    let before = cfg.clone();
+    let id = match command {
+        DestinationCommand::List => {
+            show_destinations(host, out, &cfg, portable, None);
+            return Ok(EXIT_OK);
+        }
+        DestinationCommand::Show(id) => {
+            known(&cfg, &id)?;
+            show_destinations(host, out, &cfg, portable, Some(&id));
+            return Ok(EXIT_OK);
+        }
+        DestinationCommand::Add { name, folders } => {
+            let id = cfg.add_custom_destination(&name).map_err(usage)?;
+            for (kind, folder) in folders {
+                cfg.set_custom_folder(&id, kind, Some(&folder)).map_err(usage)?;
+            }
+            id
+        }
+        DestinationCommand::Rename { id, name } => {
+            cfg.rename_custom_destination(&id, &name).map_err(usage)?;
+            id
+        }
+        DestinationCommand::Default { id, changes } => {
+            known(&cfg, &id)?;
+            for (kind, value) in changes {
+                cfg.set_destination_default(&id, kind, value).map_err(usage)?;
+            }
+            id
+        }
+        DestinationCommand::Folder { id, kind, folder } => {
+            cfg.set_custom_folder(&id, kind, folder.as_deref()).map_err(usage)?;
+            id
+        }
+        DestinationCommand::Remove(id) => {
+            cfg.remove_custom_destination(&id).map_err(usage)?;
+            say!(out, "Removed. Nothing was deleted: what was delivered stays where it is, and its record is kept.");
+            save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+            return Ok(EXIT_OK);
+        }
+    };
+    cfg.check_destinations().map_err(usage)?;
+    if cfg == before {
+        say!(out, "Nothing changed: that is already the setting.");
+    } else {
+        save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+        say!(out, "Saved. The change applies on the next check. {TURNED_OFF_DESTINATION}");
+    }
+    show_destinations(host, out, &cfg, portable, Some(&id));
     Ok(EXIT_OK)
 }
 

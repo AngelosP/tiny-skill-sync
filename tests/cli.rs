@@ -76,7 +76,9 @@ impl Host for TestHost {
     }
 
     fn source_paths(&self, skills: PathBuf) -> Paths {
-        Paths::new(self.home(), skills).with_file_roots(self.world.root.join("agents"), self.world.root.join("instructions"))
+        Paths::new(self.home(), skills)
+            .with_file_roots(self.world.root.join("agents"), self.world.root.join("instructions"))
+            .with_skill_roots(self.world.claude_skills(), self.world.codex_skills())
     }
 
     fn installed_app_version(&self, directory: &Path) -> Result<String, String> {
@@ -649,6 +651,116 @@ fn source_and_settings_changes_round_trip_into_the_settings_file() {
     expect(&tss(&host, "source fx-agents"), 0, &["[fx]", "Also ignored for this source", "drafts", "Not ignored for this source", "samples"]);
     expect(&tss(&host, "source nope"), 3, &["No source 'nope'"]);
     assert!(host.remote.log().is_empty(), "settings commands never ask GitHub");
+}
+
+/// Like `tss`, for arguments that hold spaces or come from a path.
+fn tss_words(host: &TestHost, words: &[&str]) -> Ran {
+    let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = cli::run(&args, host, &mut out, &mut err);
+    Ran { code, out: String::from_utf8(out).unwrap(), err: String::from_utf8(err).unwrap() }
+}
+
+#[test]
+fn destinations_are_off_until_chosen_and_resetting_them_restores_the_file_byte_for_byte() {
+    let host = TestHost::new("cli-destinations");
+    let original = std::fs::read(host.config_file()).unwrap();
+    let ran = tss(&host, "destinations");
+    expect(&ran, 0, &["Copilot [copilot]", "Claude Code [claude]", "Skills: off by default", "Codex [codex]"]);
+    assert!(ran.out.contains(&host.world.claude_skills().display().to_string()), "{ran:?}");
+    assert!(!ran.out.contains("Agents: off by default"), "Claude Code and Codex take skills only: {ran:?}");
+    assert!(!tss(&host, "source fx").out.contains("Also delivered"), "nothing is shown until something is chosen");
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), original, "looking changes nothing");
+
+    expect(&tss(&host, "destination claude default skills=on"), 0, &["Saved.", "Skills: on by default"]);
+    expect(&tss(&host, "source fx destination codex skills=on"), 0, &["Also delivered to Codex [codex]: Skills on (set for this source)"]);
+    expect(&tss(&host, "source fx"), 0, &["Also delivered to Claude Code [claude]: Skills on (the default)"]);
+    let cfg = host.config();
+    assert_eq!(cfg.extra_destinations("fx", SourceKind::Skills), ["claude", "codex"]);
+    expect(&tss(&host, "source fx destination claude skills=off"), 0, &["Claude Code [claude]: Skills off (set for this source)"]);
+    assert_eq!(host.config().extra_destinations("fx", SourceKind::Skills), ["codex"]);
+    expect(&tss(&host, "source fx destination claude skills=on"), 0, &["Saved."]);
+    expect(&tss(&host, "source fx destination claude skills=on"), 0, &["Nothing changed"]);
+
+    expect(&tss(&host, "source fx destination codex skills=default"), 0, &["Codex [codex]: Skills off (the default)"]);
+    expect(&tss(&host, "source fx destination claude skills=default"), 0, &["Saved."]);
+    expect(&tss(&host, "destination claude default skills=default"), 0, &["Saved."]);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), original, "every choice reset: the file is what it was");
+    assert!(host.remote.log().is_empty(), "destination commands never ask GitHub");
+}
+
+#[test]
+fn destination_choices_are_checked_with_plain_words_and_save_nothing_when_refused() {
+    let host = TestHost::new("cli-destinations-refused");
+    let original = std::fs::read(host.config_file()).unwrap();
+    for (line, why) in [
+        ("destination claude default agents=on", "only takes skills"),
+        ("destination codex default instructions=on", "only takes skills"),
+        ("destination claude default plugins=on", "Plugins"),
+        ("destination copilot default skills=off", "Copilot"),
+        ("destination nowhere default skills=on", "No destination 'nowhere'"),
+        ("destination custom-1 default skills=on", "No destination 'custom-1'"),
+        ("destination remove custom-1", "no custom destination"),
+        ("source fx destination copilot skills=off", "type switches"),
+        ("source fx destination nowhere skills=on", "no destination"),
+        ("source fx destination codex agents=on", "only takes skills"),
+        ("source nope destination codex skills=on", "No source 'nope'"),
+        ("destination claude default", "use:"),
+        ("destination claude default skills=maybe", "not on, off or default"),
+        ("destination claude default skills=on skills=off", "named twice"),
+        ("destination add", "use:"),
+        ("destination claude folder skills", "use:"),
+        ("destination claude folder skills D:\\x", "no custom destination"),
+        ("destination add Team --skills relative", "not usable"),
+    ] {
+        let ran = tss(&host, line);
+        assert_eq!(ran.code, 3, "{line}: {ran:?}");
+        assert!(format!("{}{}", ran.out, ran.err).contains(why), "{line}: '{why}' is missing from {ran:?}");
+        assert_eq!(std::fs::read(host.config_file()).unwrap(), original, "{line} saved something");
+    }
+}
+
+#[test]
+fn a_custom_destination_takes_only_the_types_it_has_a_folder_for() {
+    let host = TestHost::new("cli-destinations-custom");
+    let share = host.world.root.join("share");
+    let (skills, agents) = (share.join("skills").display().to_string(), share.join("agents").display().to_string());
+    let ran = tss_words(&host, &["destination", "add", "Team share", "--skills", &skills]);
+    expect(&ran, 0, &["Saved.", "Team share [custom-1]", &skills]);
+    assert!(ran.out.contains("Agents: no folder chosen"), "{ran:?}");
+    assert!(!ran.out.contains("Plugins"), "plugins are never delivered to a folder: {ran:?}");
+    expect(&tss_words(&host, &["destination", "add", "TEAM SHARE"]), 3, &["already called"]);
+    expect(&tss_words(&host, &["destination", "custom-1", "default", "agents=on"]), 3, &["no folder for agents"]);
+    expect(&tss_words(&host, &["destination", "custom-1", "folder", "agents", &agents]), 0, &["Saved.", &agents]);
+    expect(&tss(&host, "destination custom-1 default agents=on skills=on"), 0, &["Agents: on by default", "Skills: on by default"]);
+    expect(&tss(&host, "source fx destination custom-1 agents=on"), 0, &["Also delivered to Team share [custom-1]: Agents on (set for this source)"]);
+    expect(&tss(&host, "destination custom-1 folder plugins x"), 3, &["Plugins"]);
+    expect(&tss(&host, "destination custom-1 rename Backup"), 0, &["Backup [custom-1]"]);
+
+    expect(&tss(&host, "destination custom-1 folder skills none"), 0, &["Skills: no folder chosen"]);
+    assert!(!host.config().route("fx", "custom-1", SourceKind::Skills).on, "no folder, no delivery");
+    expect(&tss(&host, "destination remove custom-1"), 0, &["Nothing was deleted"]);
+    let cfg = host.config();
+    assert!(cfg.destinations.custom("custom-1").is_none() && cfg.find_source("fx").unwrap().destinations.is_empty());
+    expect(&tss(&host, "destination add Again"), 0, &["Again [custom-2]"]);
+}
+
+#[test]
+fn portable_settings_keep_destination_choices_in_the_companions_only() {
+    let host = TestHost::new("cli-destinations-portable");
+    expect(&tss(&host, "portable"), 0, &["Exported"]);
+    let local = std::fs::read(host.config_file()).unwrap();
+    let sources_before = std::fs::read(host.world.root.join("exe").join(SOURCES_FILE)).unwrap();
+    expect(&tss(&host, "destination codex default skills=on"), 0, &["Saved."]);
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(host.world.root.join("exe").join(SETTINGS_FILE)).unwrap()).unwrap();
+    assert_eq!(settings["version"], 2);
+    assert_eq!(settings["destinations"]["defaults"]["codex"]["skills"], true);
+    assert_eq!(std::fs::read(host.world.root.join("exe").join(SOURCES_FILE)).unwrap(), sources_before);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), local, "local settings are left alone once portable files exist");
+    expect(&tss(&host, "source fx destination claude skills=on"), 0, &["Saved."]);
+    let sources: serde_json::Value = serde_json::from_slice(&std::fs::read(host.world.root.join("exe").join(SOURCES_FILE)).unwrap()).unwrap();
+    assert_eq!(sources["version"], 4);
+    assert_eq!(sources["sources"][0]["destinations"]["claude"]["skills"], true);
 }
 
 #[test]
