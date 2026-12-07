@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::board::{
-    Board, CopyRow, CopyWitness, Health, Level, Row, SourceView, capitalized, copy_witness, other_destinations, preview_source_view, previewed_plugins,
-    recorded_plugin_rows, source_label,
+    Board, CopyRow, CopyWitness, Health, Level, Row, SourceView, capitalized, copy_witness, lane_delivers, other_destinations, preview_source_view,
+    previewed_plugins, recorded_plugin_rows, source_label,
 };
 use crate::config::{Config, Paths, RepoConfig};
 use crate::destination::{COPILOT, ROUTED};
@@ -146,16 +146,17 @@ impl CopyRef {
 
     /// The job may run on this copy under these settings: Copilot's always (its lane is checked on its own), another
     /// destination's only while the settings still give the witness it was shown with and the source still delivers
-    /// skills there.
+    /// the lane's type there.
     pub fn still_same(&self, cfg: &Config, lane: &str) -> Result<(), EngineError> {
         if self.is_copilot() && self.witness.is_none() {
             return Ok(());
         }
         let name = || crate::pathsafe::printable(&cfg.destinations.name_of(&self.dest).unwrap_or_else(|| "destination".into())).into_owned();
         if self.witness.is_none() || self.witness != copy_witness(cfg, lane, &self.dest) {
-            return Err(EngineError::Failed(format!("The {} folder changed after this was shown. Look at the skill again.", name())));
+            let item = cfg.find(lane).map_or("skill", |r| r.kind.nouns().0);
+            return Err(EngineError::Failed(format!("The {} folder changed after this was shown. Look at the {item} again.", name())));
         }
-        if !cfg.delivers(lane, &self.dest, SourceKind::Skills) {
+        if !lane_delivers(cfg, lane, &self.dest) {
             return Err(EngineError::Failed(format!("{} is off for this source now. Nothing was changed.", name())));
         }
         Ok(())
@@ -890,11 +891,11 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
         lists_nothing: reported().map(|r| (r.id.clone(), engine.lists_nothing(&r.id))).collect(),
         private: reported().map(|r| (r.id.clone(), engine.needs_token(&r.id))).collect(),
         copy_records: reported()
-            .filter(|r| r.kind == SourceKind::Skills)
+            .filter(|r| r.kind != SourceKind::Plugins)
             .flat_map(|r| other_destinations(&cfg).map(move |dest| (r, dest)))
             .filter_map(|(r, dest)| {
                 // A copy that is neither delivered nor recorded has nothing to show; an unloaded slot reads nothing.
-                let delivered = cfg.delivers(&r.id, dest, SourceKind::Skills);
+                let delivered = cfg.delivers(&r.id, dest, r.kind);
                 let last_check = engine.last_check_at(dest, &r.id);
                 let kept = engine.kept_at(dest, &r.id);
                 let facts = engine.facts_at(dest, &r.id);

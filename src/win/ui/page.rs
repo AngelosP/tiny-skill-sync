@@ -990,35 +990,27 @@ pub fn open_key(row: &Row, lane: &str) -> String {
 /// Commands shared by the inline icons and the row's menu, in display order. `selected` is the copy chosen in a grouped
 /// row's "Copy to repair".
 pub fn row_commands(row: &Row, kind: SourceKind, linkable: bool, selected: Option<&str>) -> Vec<RowCmd> {
-    // A grouped row reads the folder of one copy.
-    if kind == SourceKind::Plugins || !row.copies.is_empty() {
-        let mut commands = Vec::new();
-        if let Some(copy) = folder_copy(row, selected) {
-            commands.push(RowCmd::Open);
-            if copy.can_preview {
-                commands.push(RowCmd::Preview);
-            }
-            commands.push(RowCmd::CopyPath);
-        }
-        if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
-            commands.extend([RowCmd::CopyLink, RowCmd::OnGitHub]);
-        }
-        return commands;
-    }
+    // A grouped row reads the folder of one copy. Only a skill has a folder of its own to open or copy.
+    let grouped = kind == SourceKind::Plugins || !row.copies.is_empty();
+    let folder = if grouped { folder_copy(row, selected).map(|c| c.can_preview) } else { row.has_folder().then_some(row.facts.is_some()) };
     let mut commands = Vec::new();
-    if row.has_folder() {
-        if kind == SourceKind::Skills {
+    if let Some(preview) = folder {
+        let skill = kind == SourceKind::Skills;
+        if skill {
             commands.push(RowCmd::Open);
         }
-        if row.facts.is_some() {
+        if preview {
             commands.push(RowCmd::Preview);
         }
-        if kind == SourceKind::Skills {
+        if skill {
             commands.push(RowCmd::CopyPath);
         }
     }
-    if row.listed && linkable && kind == SourceKind::Skills {
+    if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
         commands.extend([RowCmd::CopyLink, RowCmd::OnGitHub]);
+    }
+    if grouped {
+        return commands;
     }
     if !expandable(row) {
         if row.can_compare() {
@@ -1569,11 +1561,11 @@ fn sections(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i
         let heading = format!("{} ({count})", k.kind.heading());
         let warn = !open && on && kind_badge(k).1;
         let mut text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
-        let summary = if on && k.kind == SourceKind::Skills {
+        let summary = if on && k.kind != SourceKind::Plugins {
             let n = if destinations.catalogue.is_empty() {
                 k.rows.iter().flat_map(|r| &r.copies).map(|c| c.destination_id.as_str()).collect::<HashSet<_>>().len()
             } else {
-                destinations.catalogue.iter().filter(|d| d.uses_kind(SourceKind::Skills)).count()
+                destinations.catalogue.iter().filter(|d| d.uses_kind(k.kind)).count()
             };
             (n > 1).then(|| format!("Syncs to {n} destinations"))
         } else {
@@ -5149,6 +5141,7 @@ pub(super) mod tests {
         assert_eq!(folder_copy(&grouped, Some("copilot")), Some(&copilot), "the copy chosen in Copy to repair, even when it is healthy");
         assert_eq!(row_commands(&grouped, SourceKind::Skills, true, None), [Open, Preview, CopyPath, CopyLink, OnGitHub]);
         assert_eq!(row_commands(&grouped, SourceKind::Skills, true, Some("copilot")), [Open, CopyPath, CopyLink, OnGitHub]);
+        assert_eq!(row_commands(&grouped, SourceKind::Agents, true, None), [Preview], "a grouped file row offers what a plain one does");
         let labels = |selected| {
             let name = folder_name(&grouped, selected);
             row_commands(&grouped, SourceKind::Skills, false, selected).into_iter().map(|c| c.label_for(name.as_deref()).into_owned()).collect::<Vec<_>>()

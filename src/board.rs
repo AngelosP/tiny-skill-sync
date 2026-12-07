@@ -169,9 +169,9 @@ pub struct Row {
     pub copies: Vec<CopyRow>,
 }
 
-/// Which copy a row showed: its lane, its destination and where the settings said that destination keeps skills. The
-/// display layer carries it through unchanged; the worker compares it with `copy_witness` under the settings the job
-/// runs with, so a choice made on one copy can never reach another one.
+/// Which copy a row showed: its lane, its destination and where the settings said that destination keeps the lane's
+/// type. The display layer carries it through unchanged; the worker compares it with `copy_witness` under the settings
+/// the job runs with, so a choice made on one copy can never reach another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyWitness(String);
 
@@ -181,14 +181,20 @@ impl From<String> for CopyWitness {
     }
 }
 
-/// The witness of one lane's copy in one destination under these settings; `None` for a destination they do not have.
-/// A built-in destination's folder comes from the environment, not the settings, so its ID stands for it.
+/// The witness of one lane's copy in one destination under these settings; `None` for a lane or a destination they do
+/// not have. A built-in destination's folder comes from the environment, not the settings, so its ID stands for it.
 pub fn copy_witness(cfg: &Config, lane: &str, dest: &str) -> Option<CopyWitness> {
+    let kind = cfg.find(lane)?.kind;
     let folder = match cfg.destinations.custom(dest) {
-        Some(custom) => custom.folder(SourceKind::Skills).unwrap_or_default(),
+        Some(custom) => custom.folder(kind).unwrap_or_default(),
         None => crate::destination::builtin_name(dest).map(|_| "")?,
     };
     Some(CopyWitness(format!("{lane}\n{dest}\n{folder}")))
+}
+
+/// Whether the source of `lane` sends that lane's type to `dest` under these settings.
+pub(crate) fn lane_delivers(cfg: &Config, lane: &str, dest: &str) -> bool {
+    cfg.find(lane).is_some_and(|r| cfg.delivers(lane, dest, r.kind))
 }
 
 /// Every destination other than Copilot, in the settings' order.
@@ -1357,7 +1363,7 @@ impl Board {
             let slot = self.copies.entry(copy.destination.clone()).or_default();
             slot.unavailable = copy.unavailable.clone();
             if let Some(mut look) = report.of_destination(&copy.destination) {
-                look.lanes.retain(|lane| cfg.delivers(lane, &copy.destination, SourceKind::Skills));
+                look.lanes.retain(|lane| lane_delivers(cfg, lane, &copy.destination));
                 slot.board.note_verify(&look, now);
             }
         }
@@ -1495,7 +1501,7 @@ impl Board {
                     // (`engine::root`); the source's last complete listing, which found none of the type, says so too.
                     let listed_none = board.is_some_and(|b| b.lists_nothing) || seen.is_some_and(|s| s.summary.found[index] == 0);
                     let need = board.and_then(|b| b.check.as_ref()).and_then(Outcome::need);
-                    let copies = if kind == SourceKind::Skills { self.copy_lanes(cfg, source, repo, now) } else { Vec::new() };
+                    let copies = if kind == SourceKind::Plugins { Vec::new() } else { self.copy_lanes(cfg, source, repo, now) };
                     let view = if copies.is_empty() { view } else { with_copies(cfg, view, &copies) };
                     let empty = listed_none && view.skills.is_empty() && view.level != Level::Error;
                     let attention = view.skills.iter().filter(|r| r.level >= Level::Attention).count();
@@ -1618,8 +1624,9 @@ impl Board {
         cut(&format!("{APP_NAME}: {body}"), TOOLTIP_UNITS)
     }
 
-    /// The copies of one Skills lane in the other destinations, in the order of the settings: one for each destination
-    /// the source sends it to, and one for each destination that still has something of it while switched off.
+    /// The copies of one skills, agents or instructions lane in the other destinations, in the order of the settings:
+    /// one for each destination the source sends it to, and one for each destination that still has something of it
+    /// while switched off.
     fn copy_lanes(&self, cfg: &Config, source: &SourceConfig, repo: &RepoConfig, now: UnixSecs) -> Vec<CopyLane> {
         if self.copies.is_empty() {
             return Vec::new();
@@ -1627,7 +1634,7 @@ impl Board {
         other_destinations(cfg)
             .filter_map(|d| {
                 let slot = self.copies.get(d)?;
-                let delivered = cfg.delivers(&source.id, d, SourceKind::Skills);
+                let delivered = cfg.delivers(&source.id, d, repo.kind);
                 if !delivered && !slot.board.repos.contains_key(&repo.id) {
                     return None;
                 }
@@ -1715,7 +1722,7 @@ fn judge(repo: &RepoConfig, board: Option<&RepoBoard>, rows: &[Row], now: UnixSe
     (level, status, None)
 }
 
-/// A Skills lane that also goes to other destinations. Once one of them has rows, each skill gets one row with an
+/// A lane that also goes to other destinations. Once one of them has rows, each skill or file gets one row with an
 /// entry for each copy, Copilot's first; until then the rows stay Copilot's own. The lane's status covers every copy
 /// the source sends it to: a failure first, then a destination that could not be looked at, then what needs attention.
 fn with_copies(cfg: &Config, mut view: RepoView, copies: &[CopyLane]) -> RepoView {
@@ -2334,6 +2341,46 @@ mod tests {
         assert_eq!((codex.tag.as_str(), codex.level, codex.needs_attention), (DESTINATION_OFF_TAG, Level::Ok, false));
         assert!(!codex.can_preview, "a copy that is off is not read for a Preview");
         assert_eq!((view.level, view.kinds[0].status.contains("could not")), (Level::Ok, false));
+        assert_eq!(board.health(&cfg), Health::Ok);
+    }
+
+    #[test]
+    fn an_agent_edited_only_in_a_custom_destination_needs_attention_there_alone() {
+        let mut cfg = mixed();
+        let team = cfg.add_custom_destination("Team").unwrap();
+        cfg.set_custom_folder(&team, SourceKind::Agents, Some(r"D:\team\agents")).unwrap();
+        cfg.set_destination_default(&team, SourceKind::Agents, Some(true)).unwrap();
+        let mut agents = report("s-agents", Outcome::Unchanged, vec![in_sync("review.agent.md")]);
+        agents.copies = vec![crate::engine::CopyReport {
+            destination: team.clone(),
+            destination_name: "Team".into(),
+            outcome: Outcome::Unchanged,
+            skills: vec![edited_skill("review.agent.md")],
+            rejected: Vec::new(),
+            lists_nothing: false,
+        }];
+        let mut board = Board::new();
+        noted(&mut board, &sync_of(vec![report("s", Outcome::Unchanged, vec![in_sync("alpha")]), agents]), &cfg);
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let kind = |k: SourceKind| view.kinds.iter().find(|v| v.kind == k).unwrap();
+        assert!(kind(SourceKind::Skills).rows.iter().all(|r| r.copies.is_empty()), "Team takes no skills, so the skills stay Copilot's own");
+        let rows = &kind(SourceKind::Agents).rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].copies.iter().map(CopyRow::line).collect::<Vec<_>>(), ["Copilot: Up to date", "Team: Edited on this PC"]);
+        let copy = &rows[0].copies[1];
+        assert!(copy.needs_attention && copy.can_compare && !rows[0].copies[0].needs_attention);
+        assert_eq!(copy.actions, [Action::Overwrite, Action::KeepMine]);
+        assert_eq!(Some(&copy.witness), copy_witness(&cfg, "s-agents", &team).as_ref());
+        assert!(copy.witness.0.ends_with(r"D:\team\agents"), "the witness holds Team's agents folder: {:?}", copy.witness);
+        assert_eq!((rows[0].level, view.level), (Level::Attention, Level::Attention));
+        assert_eq!(board.health(&cfg), Health::Attention);
+        let hero = grouped_hero_text(view.kinds.iter().flat_map(|k| k.rows.iter().map(|r| (k.kind, r)))).unwrap();
+        assert_eq!(hero, ("1 agent needs your attention".into(), "Team: review.agent.md was edited locally. The other destination is up to date.".into()));
+
+        cfg.set_source_route("s", &team, SourceKind::Agents, Some(false)).unwrap();
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let copy = &view.kinds.iter().find(|v| v.kind == SourceKind::Agents).unwrap().rows[0].copies[1];
+        assert_eq!((copy.tag.as_str(), copy.needs_attention), (DESTINATION_OFF_TAG, false));
         assert_eq!(board.health(&cfg), Health::Ok);
     }
 

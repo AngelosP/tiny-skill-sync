@@ -1625,7 +1625,8 @@ fn grouped_skill(hwnd: HWND, repo: RepoConfig, label: &str, row: Row, part: Part
     let target = if files { page::folder_copy(&row, selected.as_deref()) } else { page::copy_target(&row, selected.as_deref()) };
     let Some(chosen) = target.cloned() else { return };
     match part {
-        Part::Open | Part::CopyPath => {
+        // Like a plain row, only a skill has a folder of its own to open or copy.
+        Part::Open | Part::CopyPath if repo.kind == SourceKind::Skills => {
             // Copilot's copy is the very folder a plain row opens.
             let root = if chosen.destination_id == COPILOT {
                 None
