@@ -27,7 +27,8 @@
     changes       six kinds of upstream change reach the disk through the tray's "Sync now"
     local-edit    an edit made while the app runs, then an upstream change to the same skill
     destinations  one source to Copilot, Claude Code, Codex and a custom folder: each copy held and settled on its own,
-                  the Settings pages from the keyboard, and the folder picker in its short-lived copy of the app
+                  the Settings pages from the keyboard, a source's own choices in its preview, and the folder picker
+                  in its short-lived copy of the app
     converged     an edit made here that GitHub has too is marked as in sync; one GitHub does not have stays held
     edit-stopped  edits made while the app was not running, including ones that keep the file's size and time
     holds         a skill deleted locally, a skill deleted upstream after being edited, every skill deleted upstream
@@ -52,7 +53,7 @@
   The names of the scenarios to run.
 
 .PARAMETER Shots
-  Where the ui, plugins and token-wizard scenarios save screenshots. Default: bench\out\shots-STAMP.
+  Where the scenarios save their screenshots. Default: bench\out\shots-STAMP.
 
 .PARAMETER Keep
   Keep the throwaway folders, to look at them afterwards.
@@ -4510,6 +4511,26 @@ function Test-Destinations {
         $previewRows = & $readRows $win $UiId.SourceDestRow
         Check 'the preview lists every destination for this source, each following Settings' ($previewRows.Count -eq 4 -and ($previewRows -join ' | ') -match 'Codex / .* / Follows Settings') ($previewRows -join ' | ')
         [void](Save-Shot $win 'destinations-preview')
+        # This source's own choice for Codex, still in the preview: Default follows Settings, On overrides it for this
+        # source alone, and Reset to defaults puts it back. The Cancel check below proves none of it was saved.
+        $codexAt = [array]::IndexOf([string[]]@($previewRows | ForEach-Object { ($_ -split ' / ')[0] }), 'Codex')
+        if ($codexAt -ge 0) {
+            Click-Ui $win $UiPanel.Page ($UiId.SourceDestRow + $codexAt)
+            [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.SourceDestHeading) -ceq 'Codex' } "the preview's choices for Codex" 10)
+            $skillsChoice = { "$(Read-Ui $win $UiPanel.Page $UiId.SourceDestKind)" -replace '\r?\n', ' / ' }
+            $wasDefault = & $skillsChoice
+            Choose-Ui $win $UiPanel.Page $UiId.SourceDestKind 'On'
+            $nowOn = Wait-Maybe { $t = & $skillsChoice; if ($t -match 'on for this source / On$') { $t } } 5
+            $resetOn = Wait-Maybe { $h = Find-Ui $win $UiPanel.Page $UiId.SourceDestReset; if ($h -ne [IntPtr]::Zero -and [TssLive]::IsWindowEnabled($h)) { $true } } 5
+            Check "the preview offers Codex's Skills as Default (Off), On or Off, and On turns them on for this source alone" (
+                $wasDefault -match 'Settings default: Off / Default \(Off\)$' -and $nowOn -and $resetOn) "before: $wasDefault; after: $(& $skillsChoice); Reset to defaults enabled: $([bool]$resetOn)"
+            Test-Painted (Save-Shot $win 'destinations-preview-codex') $win "the preview's choices for Codex" @(@($UiPanel.Page, $UiId.SourceDestHeading), @($UiPanel.Page, $UiId.SourceDestKind), @($UiPanel.Page, $UiId.SourceDestReset))
+            Click-Ui $win $UiPanel.Page $UiId.SourceDestReset
+            $back = Wait-Maybe { $t = & $skillsChoice; if ($t -match 'Settings default: Off / Default \(Off\)$') { $t } } 5
+            Click-Ui $win $UiPanel.Page $UiId.SourceDestBack
+            $row = Wait-Maybe { $t = Read-Ui $win $UiPanel.Page ($UiId.SourceDestRow + $codexAt); if ($t) { $t -replace '\r?\n', ' / ' } } 5
+            Check 'Reset to defaults puts Codex back to following Settings, and Back returns to the Destinations card' ($null -ne $back -and $row -match '^Codex / .* / Follows Settings$') "row: $row"
+        } else { Check 'the preview lists Codex' $false ($previewRows -join ' | ') }
         Click-Ui $win $UiPanel.Page $UiId.CancelSource
         [void](Wait-Live { $null -eq (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) } 'the preview to close')
         Check 'the preview and Cancel save nothing and copy nothing into any destination' ((& $written) -eq $before) ''
@@ -5040,7 +5061,11 @@ function Test-Destinations {
         Check 'the alpha row marks only its Codex copy; Copilot, Claude Code and Team library read as fine' ($copyLine['Codex'] -match 'edited|held' -and $fine) (($lines -join ' | ') -replace '[^\x20-\x7E]', '-')
         $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Sub -match 'Codex') { $h } } 10
         Check 'the window heading names the Codex copy and says the other destinations are up to date' ($hero.Sub -match 'Codex: alpha was edited locally' -and $hero.Sub -match 'other destinations are up to date') "$($hero.Title) / $($hero.Sub)"
-        [void](Save-Shot $win 'destinations-held')
+        if ($alphaRow) {
+            # Scrolled to the row, so the picture shows its copy lines and choices, not just the heading.
+            Show-PageControl $win ($alphaRow.Id + 2)
+            Test-Painted (Save-Shot $win 'destinations-held') $win 'the alpha row with its held Codex copy' @(@($UiPanel.Page, $alphaRow.Id), @($UiPanel.Page, ($alphaRow.Id + 2)))
+        } else { [void](Save-Shot $win 'destinations-held') }
         if ($alphaRow) {
             Click-Ui $win $UiPanel.Page ($alphaRow.Id + 2)
             $head = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t -match 'Keep Codex copy') { $t } } 15
