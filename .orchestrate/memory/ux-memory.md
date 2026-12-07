@@ -138,3 +138,15 @@
   "Destination choices cannot be changed now." while a check is queued/running) are dropped with `let _ =` in
   `window.rs` `destination_default`/`source_destination_choice`; older switches drop `shell::edit_*` errors the same way;
   `shell::tell` is the existing way to show one. `-Quick -Filter destination`: 52 lib + 6 integration passed.
+
+- Grouped copies (#10 wiring, reviewed 2026-12-06 by inspection): copy lines in the open card and the row's accessible
+  name are `page::copy_line` = "<Dest>: " + lower_first(copy.text), where copy.text is the board's long `row.text`
+  ("In sync", "Update held: edited locally (...)"), not the tag; page tests use fixture text, not board text. The
+  CopyCombo paints only its value (`combo_value`); "Copy to repair" is only in the window text. `VerifyReport::
+  of_destination` returns None for an unavailable destination, so that copy board keeps its old rows and actions.
+  Grouped rows drop Open folder/Preview/Copy path (`row_commands`), unlike mock-up 03-source.png.
+- #10 fix pass (re-reviewed 2026-12-06, inspection): `CopyRow::line` now uses the tag (+ "update held"); unavailable
+  copies get `UNAVAILABLE_TAG`, no actions; visible Caption "Copy to repair" 20 DIP above the combo; `open_key` marks
+  the default a toggle changed; `update()` refocuses the held row by name (`focused_row`/`focus_skill`). Grouped rows'
+  Open folder/Copy path/Preview target `page::folder_copy` (chosen copy, else first needing attention, else first) but
+  `RowCmd` labels in control.rs:86 are static, so the icon never names the destination.

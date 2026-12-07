@@ -169,7 +169,9 @@ pub struct Row {
     pub copies: Vec<CopyRow>,
 }
 
-/// The display layer carries this through unchanged; the worker will check the real binding witness.
+/// Which copy a row showed: its lane, its destination and where the settings said that destination keeps skills. The
+/// display layer carries it through unchanged; the worker compares it with `copy_witness` under the settings the job
+/// runs with, so a choice made on one copy can never reach another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyWitness(String);
 
@@ -178,6 +180,27 @@ impl From<String> for CopyWitness {
         Self(value)
     }
 }
+
+/// The witness of one lane's copy in one destination under these settings; `None` for a destination they do not have.
+/// A built-in destination's folder comes from the environment, not the settings, so its ID stands for it.
+pub fn copy_witness(cfg: &Config, lane: &str, dest: &str) -> Option<CopyWitness> {
+    let folder = match cfg.destinations.custom(dest) {
+        Some(custom) => custom.folder(SourceKind::Skills).unwrap_or_default(),
+        None => crate::destination::builtin_name(dest).map(|_| "")?,
+    };
+    Some(CopyWitness(format!("{lane}\n{dest}\n{folder}")))
+}
+
+/// Every destination other than Copilot, in the settings' order.
+pub(crate) fn other_destinations(cfg: &Config) -> impl Iterator<Item = &str> {
+    [crate::destination::CLAUDE, crate::destination::CODEX].into_iter().chain(cfg.destinations.custom.iter().map(|c| c.id.as_str()))
+}
+
+/// The tag of a copy in a destination that is switched off for its source.
+pub const DESTINATION_OFF_TAG: &str = "Off for this source";
+const DESTINATION_OFF_TEXT: &str = "This destination is off for this source; what is there is left as it is.";
+/// The tag of a copy in a destination whose folder could not be read.
+const UNAVAILABLE_TAG: &str = "Could not be checked";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyRow {
@@ -190,9 +213,45 @@ pub struct CopyRow {
     pub level: Level,
     pub needs_attention: bool,
     pub edited_locally: bool,
+    /// Whether its folder should be there, for Open folder and Copy path.
+    pub has_folder: bool,
+    /// Whether Preview can show what GitHub put in it.
+    pub can_preview: bool,
     pub witness: CopyWitness,
     pub can_compare: bool,
     pub actions: Vec<Action>,
+}
+
+impl CopyRow {
+    /// What its long text says is held: "update held" or "removal held".
+    pub fn hold(&self) -> Option<&'static str> {
+        if self.text.starts_with("Update held") {
+            Some("update held")
+        } else if self.text.starts_with("Removal held") {
+            Some("removal held")
+        } else {
+            None
+        }
+    }
+
+    /// The copy's line on its grouped row, for example "Codex: Edited on this PC · update held". A copy that could not
+    /// be checked says why instead.
+    pub fn line(&self) -> String {
+        if self.tag == UNAVAILABLE_TAG {
+            return printable(&self.text).into_owned();
+        }
+        let mut line = format!("{}: {}", printable(&self.destination_name), printable(&self.tag));
+        if let Some(hold) = self.hold() {
+            line.push_str(" · ");
+            line.push_str(hold);
+        }
+        line
+    }
+}
+
+/// "Codex could not be checked. Its folder is missing." The name comes first, so the sentence never starts with a path.
+fn unavailable_text(name: &str, why: &str) -> String {
+    format!("{name} could not be checked. {}.", capitalized(why.trim_end_matches('.')))
 }
 
 /// Count items, not copies. Leave mixed legacy attention to the usual source summary.
@@ -206,7 +265,7 @@ pub fn grouped_hero_text<'a>(rows: impl IntoIterator<Item = (SourceKind, &'a Row
             return None;
         }
         let mut needs = false;
-        for copy in &row.copies {
+        for copy in row.copies.iter().filter(|c| c.tag != DESTINATION_OFF_TAG) {
             destinations.insert(copy.destination_id.as_str());
             if copy.needs_attention {
                 affected.insert(copy.destination_id.as_str(), copy.destination_name.as_str());
@@ -1080,6 +1139,26 @@ pub struct Board {
     messages: VecDeque<Message>,
     /// What each source's last complete listing held, by source ID. Display only.
     seen: BTreeMap<String, Seen>,
+    /// The copies of the Skills lanes in each destination other than Copilot, by destination ID: each one a board of
+    /// its own, fed the same way, so one destination's news never changes what another one shows.
+    copies: BTreeMap<String, CopyBoard>,
+}
+
+#[derive(Debug, Default)]
+struct CopyBoard {
+    /// Why the last look could not read this destination's folder.
+    unavailable: Option<String>,
+    board: Board,
+}
+
+/// One destination's copy of a Skills lane, as its own board shows it.
+struct CopyLane {
+    id: String,
+    name: String,
+    /// The source sends this lane's skills there; otherwise what is there is dormant and left as it is.
+    delivered: bool,
+    unavailable: Option<String>,
+    view: RepoView,
 }
 
 impl Board {
@@ -1271,6 +1350,52 @@ impl Board {
         repo.facts = facts.iter().map(|f| (fold(&f.name), f.clone())).collect();
     }
 
+    /// A look at the disk, for the copies in the other destinations. A destination missing from the report keeps
+    /// what was known. A lane the destination does not receive is not looked at there, so its rows stay.
+    pub fn note_copy_verify(&mut self, report: &VerifyReport, cfg: &Config, now: UnixSecs) {
+        for copy in &report.copies {
+            let slot = self.copies.entry(copy.destination.clone()).or_default();
+            slot.unavailable = copy.unavailable.clone();
+            if let Some(mut look) = report.of_destination(&copy.destination) {
+                look.lanes.retain(|lane| cfg.delivers(lane, &copy.destination, SourceKind::Skills));
+                slot.board.note_verify(&look, now);
+            }
+        }
+    }
+
+    /// A check, for the copies in the other destinations. Each destination's board takes its own part of it.
+    pub fn note_copy_sync(&mut self, report: &SyncReport, now: UnixSecs, cfg: &Config) {
+        let mut dests: Vec<&str> = report.repos.iter().flat_map(|r| r.copies.iter().map(|c| c.destination.as_str())).collect();
+        dests.sort_unstable();
+        dests.dedup();
+        for dest in dests {
+            let part = report.of_destination(dest);
+            let slot = self.copies.entry(dest.to_owned()).or_default();
+            if part.repos.iter().any(|r| !matches!(r.outcome, Outcome::Failed(_))) {
+                slot.unavailable = None;
+            }
+            slot.board.note_source_sync(&part, now, cfg);
+        }
+    }
+
+    /// The user settled one copy of a skill in a destination other than Copilot.
+    pub fn note_copy_resolved(&mut self, dest: &str, repo_id: &str, skill: &str, how: Resolution) {
+        self.copies.entry(dest.to_owned()).or_default().board.note_resolved(repo_id, skill, how);
+    }
+
+    /// What one destination's record says about one lane: the last check, the skills kept as the user's and the facts.
+    pub fn note_copy_records(&mut self, dest: &str, lane: &str, last_check: Option<UnixSecs>, kept: &[String], facts: &[SkillFacts]) {
+        if last_check.is_none() && kept.is_empty() && facts.is_empty() && !self.copies.contains_key(dest) {
+            return;
+        }
+        let board = &mut self.copies.entry(dest.to_owned()).or_default().board;
+        if let Some(at) = last_check {
+            board.note_last_check(lane, at);
+        }
+        board.note_kept(lane, kept);
+        board.note_facts(lane, facts);
+    }
+
     /// The engine could not do its work at all (`Some`), or did it again (`None`). A new failure is also told once.
     pub fn note_failure(&mut self, now: UnixSecs, failure: Option<&str>) {
         if let Some(why) = failure {
@@ -1288,6 +1413,14 @@ impl Board {
     /// The repository was removed from the settings.
     pub fn forget_repo(&mut self, repo_id: &str) {
         self.repos.remove(repo_id);
+        for copy in self.copies.values_mut() {
+            copy.board.forget_repo(repo_id);
+        }
+    }
+
+    /// Forgets what was known about destinations the settings no longer have.
+    pub fn retain_destinations(&mut self, cfg: &Config) {
+        self.copies.retain(|id, _| other_destinations(cfg).any(|d| d == id));
     }
 
     pub fn set_working(&mut self, working: bool) {
@@ -1361,9 +1494,11 @@ impl Board {
                     // A later process does not remember an agents or instructions lane that listed nothing
                     // (`engine::root`); the source's last complete listing, which found none of the type, says so too.
                     let listed_none = board.is_some_and(|b| b.lists_nothing) || seen.is_some_and(|s| s.summary.found[index] == 0);
+                    let need = board.and_then(|b| b.check.as_ref()).and_then(Outcome::need);
+                    let copies = if kind == SourceKind::Skills { self.copy_lanes(cfg, source, repo, now) } else { Vec::new() };
+                    let view = if copies.is_empty() { view } else { with_copies(cfg, view, &copies) };
                     let empty = listed_none && view.skills.is_empty() && view.level != Level::Error;
                     let attention = view.skills.iter().filter(|r| r.level >= Level::Attention).count();
-                    let need = board.and_then(|b| b.check.as_ref()).and_then(Outcome::need);
                     lanes.push(LaneStatus { level: view.level, status: view.status.clone(), detail: view.detail.clone(), attention, empty, need });
                     (view.skills, view.status, view.level)
                 }
@@ -1463,6 +1598,10 @@ impl Board {
                 match (count, empty.as_slice()) {
                     (0, [one]) => format!("{}: {}", one.label, one.status),
                     (0, many) if !many.is_empty() => format!("{} repositories have no {many_items}", many.len()),
+                    // No row to blame: a destination could not be looked at, say.
+                    (0, _) => {
+                        enabled().find(|view| view.level >= Level::Attention).map_or_else(|| "needs attention".into(), |v| format!("{}: {}", v.label, v.status))
+                    }
                     (1, _) => format!("1 {one_item} needs attention"),
                     (n, _) => format!("{n} {many_items} need attention"),
                 }
@@ -1477,6 +1616,26 @@ impl Board {
             }
         };
         cut(&format!("{APP_NAME}: {body}"), TOOLTIP_UNITS)
+    }
+
+    /// The copies of one Skills lane in the other destinations, in the order of the settings: one for each destination
+    /// the source sends it to, and one for each destination that still has something of it while switched off.
+    fn copy_lanes(&self, cfg: &Config, source: &SourceConfig, repo: &RepoConfig, now: UnixSecs) -> Vec<CopyLane> {
+        if self.copies.is_empty() {
+            return Vec::new();
+        }
+        other_destinations(cfg)
+            .filter_map(|d| {
+                let slot = self.copies.get(d)?;
+                let delivered = cfg.delivers(&source.id, d, SourceKind::Skills);
+                if !delivered && !slot.board.repos.contains_key(&repo.id) {
+                    return None;
+                }
+                let view = slot.board.view_of(repo, now);
+                let unavailable = slot.unavailable.clone().filter(|_| delivered);
+                Some(CopyLane { id: d.to_owned(), name: cfg.destinations.name_of(d).unwrap_or_default(), delivered, unavailable, view })
+            })
+            .collect()
     }
 
     fn view_of(&self, repo: &RepoConfig, now: UnixSecs) -> RepoView {
@@ -1554,6 +1713,95 @@ fn judge(repo: &RepoConfig, board: Option<&RepoBoard>, rows: &[Row], now: UnixSe
         _ => "Up to date".to_string(),
     };
     (level, status, None)
+}
+
+/// A Skills lane that also goes to other destinations. Once one of them has rows, each skill gets one row with an
+/// entry for each copy, Copilot's first; until then the rows stay Copilot's own. The lane's status covers every copy
+/// the source sends it to: a failure first, then a destination that could not be looked at, then what needs attention.
+fn with_copies(cfg: &Config, mut view: RepoView, copies: &[CopyLane]) -> RepoView {
+    if !view.enabled {
+        return view;
+    }
+    if copies.iter().any(|c| !c.view.skills.is_empty()) {
+        view.skills = grouped_rows(cfg, &view, copies);
+    }
+    let attention = view.skills.iter().filter(|r| r.level >= Level::Attention).count();
+    let mut delivered = copies.iter().filter(|c| c.delivered);
+    if view.level == Level::Error {
+        return view;
+    }
+    if let Some(failed) = delivered.clone().find(|c| c.view.level == Level::Error) {
+        (view.level, view.status, view.detail) = (Level::Error, format!("{}: {}", printable(&failed.name), failed.view.status), failed.view.detail.clone());
+    } else if let Some((name, why)) = delivered.find_map(|c| c.unavailable.as_deref().map(|why| (printable(&c.name), why))) {
+        (view.level, view.status, view.detail) = (Level::Attention, format!("{name} could not be checked"), Some(unavailable_text(&name, why)));
+    } else if attention > 0 {
+        (view.level, view.status, view.detail) = (Level::Attention, format!("Needs attention ({attention})"), None);
+    }
+    view
+}
+
+/// One row per skill, merged by its case-folded name, each with its copies in destination order.
+fn grouped_rows(cfg: &Config, copilot: &RepoView, copies: &[CopyLane]) -> Vec<Row> {
+    use crate::destination::COPILOT;
+    let lane = copilot.id.as_str();
+    let copilot_name = cfg.destinations.name_of(COPILOT).unwrap_or_default();
+    let all = std::iter::once((COPILOT, copilot_name.as_str(), true, None, &copilot.skills))
+        .chain(copies.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.delivered, c.unavailable.as_deref(), &c.view.skills)));
+    let mut grouped: BTreeMap<String, Row> = BTreeMap::new();
+    for (dest, name, delivered, unavailable, rows) in all {
+        let witness = copy_witness(cfg, lane, dest).unwrap_or_else(|| CopyWitness(String::new()));
+        for row in rows {
+            let group = grouped.entry(fold(&row.name)).or_insert_with(|| Row { actions: Vec::new(), plugin: None, copies: Vec::new(), ..row.clone() });
+            group.listed |= row.listed;
+            group.copies.push(copy_row(row, [dest, name, lane], delivered, unavailable, witness.clone()));
+        }
+    }
+    let mut rows: Vec<Row> = grouped
+        .into_values()
+        .map(|mut row| {
+            row.level = row.copies.iter().filter(|c| c.needs_attention).map(|c| c.level.max(Level::Attention)).max().unwrap_or(Level::Ok);
+            row
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.level));
+    rows
+}
+
+fn copy_row(row: &Row, [dest, name, lane]: [&str; 3], delivered: bool, unavailable: Option<&str>, witness: CopyWitness) -> CopyRow {
+    let copy = CopyRow {
+        destination_id: dest.to_owned(),
+        destination_name: name.to_owned(),
+        lane: lane.to_owned(),
+        text: row.text.clone(),
+        tag: row.tag.to_owned(),
+        level: row.level,
+        needs_attention: row.level >= Level::Attention,
+        edited_locally: row.tag == EDITED_TAG,
+        has_folder: row.has_folder(),
+        can_preview: row.has_folder() && row.facts.is_some(),
+        witness,
+        can_compare: row.can_compare(),
+        actions: row.actions.clone(),
+    };
+    // What a destination that is off, or could not be read, last showed is not offered for repair or Preview. The folder
+    // of one that is off is left as it is, so it can still be opened.
+    let (text, tag, level) = match (delivered, unavailable) {
+        (true, None) => return copy,
+        (_, Some(why)) => (unavailable_text(name, why), UNAVAILABLE_TAG, Level::Attention),
+        (false, None) => (DESTINATION_OFF_TEXT.into(), DESTINATION_OFF_TAG, Level::Ok),
+    };
+    CopyRow {
+        text,
+        tag: tag.into(),
+        level,
+        needs_attention: level == Level::Attention,
+        edited_locally: false,
+        has_folder: copy.has_folder && unavailable.is_none(),
+        can_preview: false,
+        can_compare: false,
+        actions: Vec::new(),
+        ..copy
+    }
 }
 
 const NO_SKILLS: &str = "No skills found";
@@ -1900,6 +2148,8 @@ mod tests {
             level: if edited { Level::Attention } else { Level::Ok },
             needs_attention: edited,
             edited_locally: edited,
+            has_folder: true,
+            can_preview: false,
             witness: id.to_string().into(),
             can_compare: edited,
             actions: Vec::new(),
@@ -1924,6 +2174,167 @@ mod tests {
 
     fn names(board: &Board) -> Vec<String> {
         view(board).skills.into_iter().map(|r| r.name).collect()
+    }
+
+    /// Source `a`, sent to Claude Code and Codex too.
+    fn three_destinations() -> Config {
+        let mut cfg = one();
+        for dest in ["claude", "codex"] {
+            cfg.set_destination_default(dest, SourceKind::Skills, Some(true)).unwrap();
+        }
+        cfg
+    }
+
+    /// One check of lane `a`: Copilot's copy in sync, and the copies in Claude Code and Codex as given.
+    fn copies_checked(claude: Vec<SkillReport>, codex: Vec<SkillReport>) -> SyncReport {
+        let copy = |destination: &str, name: &str, skills| crate::engine::CopyReport {
+            destination: destination.into(),
+            destination_name: name.into(),
+            outcome: Outcome::Unchanged,
+            skills,
+            rejected: Vec::new(),
+            lists_nothing: false,
+        };
+        let mut lane = report("a", Outcome::Unchanged, vec![in_sync("alpha"), in_sync("beta")]);
+        lane.copies = vec![copy("claude", "Claude Code", claude), copy("codex", "Codex", codex)];
+        sync_of(vec![lane])
+    }
+
+    fn noted(board: &mut Board, sync: &SyncReport, cfg: &Config) {
+        board.note_source_sync(sync, NOW, cfg);
+        board.note_copy_sync(sync, NOW, cfg);
+    }
+
+    fn edited_skill(name: &str) -> SkillReport {
+        skill(name, Verdict::ModifiedLocally(info("SKILL.md")), ApplyResult::NotApplicable)
+    }
+
+    #[test]
+    fn a_skill_edited_only_in_codex_needs_attention_there_alone() {
+        let cfg = three_destinations();
+        let mut board = Board::new();
+        noted(&mut board, &copies_checked(vec![in_sync("alpha"), in_sync("beta")], vec![edited_skill("alpha"), in_sync("beta")]), &cfg);
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let rows = &view.kinds[0].rows;
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["alpha", "beta"], "one row per skill, the one that needs attention first");
+        let copies = |r: &Row| r.copies.iter().map(|c| (c.destination_id.clone(), c.level, c.needs_attention)).collect::<Vec<_>>();
+        let each = |codex: Level| vec![("copilot".into(), Level::Ok, false), ("claude".into(), Level::Ok, false), ("codex".into(), codex, codex != Level::Ok)];
+        assert_eq!(copies(&rows[0]), each(Level::Attention));
+        assert_eq!(copies(&rows[1]), each(Level::Ok));
+        let codex = &rows[0].copies[2];
+        assert!(codex.edited_locally && codex.can_compare);
+        assert_eq!(codex.actions, [Action::Overwrite, Action::KeepMine]);
+        assert_eq!(Some(&codex.witness), copy_witness(&cfg, "a", "codex").as_ref());
+        assert_eq!((rows[0].level, rows[1].level), (Level::Attention, Level::Ok));
+        assert_eq!((view.level, view.status.as_str()), (Level::Attention, "Needs attention (1)"));
+        assert_eq!(board.health(&cfg), Health::Attention);
+        let hero = grouped_hero_text(rows.iter().map(|r| (SourceKind::Skills, r))).unwrap();
+        assert_eq!(hero.1, "Codex: alpha was edited locally. The other destinations are up to date.");
+
+        // Settling the Codex copy settles that copy only.
+        board.note_copy_resolved("codex", "a", "alpha", Resolution::KeepMine);
+        let rows = board.source_views(&cfg, NOW).remove(0).kinds.remove(0).rows;
+        let alpha = rows.iter().find(|r| r.name == "alpha").unwrap();
+        assert_eq!(alpha.copies[2].tag, "Kept as yours");
+        assert_eq!(copies(alpha)[..2], each(Level::Ok)[..2]);
+        assert_eq!(board.health(&cfg), Health::Ok);
+    }
+
+    #[test]
+    fn a_deleted_destination_is_forgotten() {
+        let cfg = three_destinations();
+        let mut board = Board::new();
+        for dest in ["codex", "custom-1"] {
+            board.note_copy_resolved(dest, "a", "alpha", Resolution::KeepMine);
+        }
+        board.retain_destinations(&cfg);
+        assert!(board.copies.contains_key("codex") && !board.copies.contains_key("custom-1"));
+    }
+
+    #[test]
+    fn a_copys_line_is_its_short_status_and_what_is_held() {
+        let cfg = three_destinations();
+        let mut board = Board::new();
+        let held = |name: &str, hold| skill(name, Verdict::Held(hold), ApplyResult::NotApplicable);
+        let codex = vec![held("alpha", Hold::UpdateBlocked(info("SKILL.md"))), held("beta", Hold::DeleteBlocked(info("SKILL.md"))), edited_skill("gamma")];
+        noted(&mut board, &copies_checked(vec![in_sync("alpha"), in_sync("beta")], codex), &cfg);
+        let rows = board.source_views(&cfg, NOW).remove(0).kinds.remove(0).rows;
+        let lines = |name: &str| rows.iter().find(|r| r.name == name).unwrap().copies.iter().map(CopyRow::line).collect::<Vec<_>>();
+        assert_eq!(lines("alpha"), ["Copilot: Up to date", "Claude Code: Up to date", "Codex: Edited on this PC · update held"]);
+        assert_eq!(lines("beta"), ["Copilot: Up to date", "Claude Code: Up to date", "Codex: Edited on this PC · removal held"]);
+        assert_eq!(lines("gamma"), ["Codex: Edited on this PC"]);
+        let alpha = &rows.iter().find(|r| r.name == "alpha").unwrap().copies[2];
+        assert!(alpha.text.starts_with("Update held: edited locally"), "the long explanation stays for the card: {}", alpha.text);
+    }
+
+    #[test]
+    fn a_destination_switched_off_for_the_source_shows_its_copy_without_raising_health() {
+        let mut cfg = three_destinations();
+        let mut board = Board::new();
+        noted(&mut board, &copies_checked(vec![edited_skill("alpha"), in_sync("beta")], vec![in_sync("alpha"), in_sync("beta")]), &cfg);
+        assert_eq!(board.health(&cfg), Health::Attention);
+        cfg.set_source_route("a", "claude", SourceKind::Skills, Some(false)).unwrap();
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let alpha = view.kinds[0].rows.iter().find(|r| r.name == "alpha").unwrap();
+        let claude = alpha.copies.iter().find(|c| c.destination_id == "claude").expect("the copy left there still shows");
+        assert_eq!((claude.tag.as_str(), claude.text.as_str()), (DESTINATION_OFF_TAG, DESTINATION_OFF_TEXT));
+        assert!(!claude.needs_attention && claude.actions.is_empty() && !claude.can_compare);
+        assert_eq!((alpha.level, view.level), (Level::Ok, Level::Ok));
+        assert_eq!(board.health(&cfg), Health::Ok);
+        assert_eq!(grouped_hero_text(view.kinds[0].rows.iter().map(|r| (SourceKind::Skills, r))), None);
+    }
+
+    #[test]
+    fn a_destination_that_could_not_be_looked_at_says_so_by_name() {
+        let cfg = three_destinations();
+        let mut board = Board::new();
+        board.note_sync(&sync_of(vec![report("a", Outcome::Unchanged, vec![in_sync("alpha")])]), NOW);
+        let mut look = walked(&["a"], vec![("a", "alpha", clean())]);
+        look.copies = vec![crate::engine::CopyVerify {
+            destination: "codex".into(),
+            destination_name: "Codex".into(),
+            unavailable: Some("its folder is on a drive that is not there".into()),
+            skills: Vec::new(),
+        }];
+        board.note_copy_verify(&look, &cfg, NOW);
+        let lane = board.source_views(&cfg, NOW).remove(0);
+        assert_eq!((lane.level, lane.kinds[0].status.as_str()), (Level::Attention, "Codex could not be checked"));
+        assert!(lane.kinds[0].rows.iter().all(|r| r.copies.is_empty()), "with no other copy to show, the rows stay Copilot's");
+        assert_eq!(lane.detail.as_deref(), Some("Codex could not be checked. Its folder is on a drive that is not there."));
+        assert_eq!(board.health(&cfg), Health::Attention);
+        assert!(board.tooltip(&cfg).ends_with("Codex could not be checked"), "{}", board.tooltip(&cfg));
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_checked_offers_nothing_unless_its_destination_is_off() {
+        let mut cfg = three_destinations();
+        let mut board = Board::new();
+        noted(&mut board, &copies_checked(vec![in_sync("alpha"), in_sync("beta")], vec![edited_skill("alpha"), in_sync("beta")]), &cfg);
+        let mut look = walked(&["a"], vec![("a", "alpha", clean()), ("a", "beta", clean())]);
+        look.copies = vec![crate::engine::CopyVerify {
+            destination: "codex".into(),
+            destination_name: "Codex".into(),
+            unavailable: Some("its folder is missing".into()),
+            skills: Vec::new(),
+        }];
+        board.note_copy_verify(&look, &cfg, NOW);
+        let rows = board.source_views(&cfg, NOW).remove(0).kinds.remove(0).rows;
+        for row in &rows {
+            let codex = &row.copies[2];
+            assert_eq!(codex.line(), "Codex could not be checked. Its folder is missing.");
+            assert!(codex.needs_attention && codex.actions.is_empty() && !codex.can_compare && !codex.edited_locally, "{codex:?}");
+            assert!(!codex.has_folder && !codex.can_preview, "nothing of an unreadable copy is opened or previewed");
+            assert_eq!(row.level, Level::Attention);
+        }
+        assert_eq!(board.health(&cfg), Health::Attention);
+
+        cfg.set_source_route("a", "codex", SourceKind::Skills, Some(false)).unwrap();
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let codex = &view.kinds[0].rows[0].copies[2];
+        assert_eq!((codex.tag.as_str(), codex.level, codex.needs_attention), (DESTINATION_OFF_TAG, Level::Ok, false));
+        assert!(!codex.can_preview, "a copy that is off is not read for a Preview");
+        assert_eq!((view.level, view.kinds[0].status.contains("could not")), (Level::Ok, false));
+        assert_eq!(board.health(&cfg), Health::Ok);
     }
 
     fn sorted(mut list: Vec<String>) -> Vec<String> {

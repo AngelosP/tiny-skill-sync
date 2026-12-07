@@ -68,7 +68,7 @@ pub fn job_label(job: &Job) -> &'static str {
         Job::AppUpdate(_) | Job::ScheduledUpdate => "job-app-update",
         Job::InstallOnQuit { .. } => "job-quit-install",
         Job::Resolve { .. } | Job::ResolvePlugin { .. } => "job-resolve",
-        Job::DeleteGone(_) => "job-delete-gone",
+        Job::DeleteGone(..) => "job-delete-gone",
         Job::Remove { .. } => "job-remove",
         Job::Diff { .. } => "job-diff",
         Job::Flush => "job-flush",

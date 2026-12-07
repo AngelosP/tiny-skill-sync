@@ -452,6 +452,7 @@ impl Shell {
                     plugin_records: Vec::new(),
                     lists_nothing: Vec::new(),
                     private: Vec::new(),
+                    copy_records: Vec::new(),
                     stamp: None,
                     settings: None,
                     config_saves: order.config_saves.into_iter().map(|save| save.outcome(Err(why.clone()))).collect(),
@@ -695,6 +696,11 @@ pub fn snapshot() -> Option<Snapshot> {
     })
 }
 
+/// The skills folder of the destination `dest`, from the settings as they are now: the same place the worker writes.
+pub fn destination_root(dest: &str) -> Option<PathBuf> {
+    with_shell(|s| s.paths().destination_root(s.app.cfg(), dest, crate::source::SourceKind::Skills).ok()).flatten()
+}
+
 fn with_source_edit<T>(edit: impl FnOnce(&mut App) -> Result<T, String>) -> Result<T, String> {
     let result = with_shell(|s| {
         if s.cfg_error || !s.app.settings_initialized() || s.saving_settings || s.app.portable_probe_pending() {
@@ -812,7 +818,7 @@ pub fn want(job: Job, origin: ActionOrigin) -> bool {
     let queued = with_shell(|s| {
         s.feedback = None;
         if matches!(job, Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::Remove { .. })
-            && matches!(s.app.busy(), Some(Job::Poll | Job::Check(_) | Job::DeleteGone(_)))
+            && matches!(s.app.busy(), Some(Job::Poll | Job::Check(_) | Job::DeleteGone(..)))
         {
             s.cancel.store(true, Ordering::Relaxed);
         }
@@ -901,8 +907,8 @@ fn run_sign_in(owner: HWND, candidate: Option<&SignInCandidate>, auto_key: Optio
         next
     })
     .flatten();
-    if let Some(Job::Diff { repo, skill, preview }) = &next {
-        window::recheck_diff(repo, skill, *preview);
+    if let Some(Job::Diff { repo, skill, preview, copy }) = &next {
+        window::recheck_diff(repo, skill, *preview, copy);
     }
     if outcome.shown {
         window::refresh_token_state();

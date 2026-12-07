@@ -192,3 +192,16 @@
   behaviour-neutral today: removing it survives every test. `generated_settings` destinations mutant is killed by
   tests\app.rs `draft_destination_choice_...`; `destination_default_edit` supported_type mutant by `destination_settings_only_offers_...`.
 - Untested glue: `window.rs` `back_destination` focus, `destination_default` (BM_GETCHECK), `edit_custom_destination` loop.
+
+## Grouped copy rows #10 (review, uncommitted on b66371f)
+
+- New tests run by `-Filter copy` (lib 14, app 3, plus destination engine tests), `-Filter codex`, `-Filter could_not_be_looked_at`:
+  all 7 new tests (3 board.rs, 4 tests\app.rs) observed passing. tests\app.rs helpers: `three_copies`, `grouped`, `copy_of`.
+- Mutant `Board::forget_repo` without the `self.copies` loop survives `-Filter remov` (61 tests): no test re-adds a removed
+  source and checks its copy rows are gone. Restored by copy-back, hash 7B777B0F... confirmed.
+- Untested at review: stale witness on `Job::Diff` and `Job::DeleteGone` (only Resolve is checked), an unavailable
+  destination switched off for the source (`copy_lanes` `.filter(|_| delivered)`), page.rs `grouped_tag` "off for this
+  source" text, `is_open` default-closed Manage again rows, window.rs `selected_copies` retain and `choose_copy`.
+- Fix pass (re-review, read only): `CopyRef::still_same` now also refuses a destination the source no longer delivers to.
+  tests\app.rs `copy_jobs` + `refused` helpers run Resolve x2, Diff preview false/true and DeleteGone. Grouped-row
+  open state uses `page::open_key` (a `\n` suffix when the row is closed by default), so a toggle stays tied to the default it changed.

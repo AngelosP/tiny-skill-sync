@@ -123,6 +123,20 @@
   - Tray Quit while a modal is open posts IDCANCEL + CMD_QUIT again (`shell.rs` on_command), so it loops until the
     modal ends.
 
+- Per-copy actions (#10, reviewed 2026-12-06, uncommitted tree on b66371f; static + tests):
+  - `app::CopyRef { dest, witness }`; `still_same` passes Copilot only with no witness, else needs
+    `witness == board::copy_witness(cfg, lane, dest)` = "lane\ndest\nSkills folder setting" (built-ins: empty folder).
+    After the fix pass it also requires `cfg.delivers(lane, dest, Skills)`. Grouped Open folder and Copy path
+    resolve the root through `shell::destination_root` (current settings, read-only) and `skill_dir`'s plain-name check.
+  - `grouped_rows` gives an unknown destination an empty witness, so it fails closed.
+  - Queue dedup uses full `Job` equality, so jobs for two copies are never merged.
+  - DeleteGone: `engine\root.rs` ~394 confirms Copilot only when `confirm_destination` is None or COPILOT. ~452
+    confirms another copy only when it is `Some(dest)`. `sync_copies` iterates only `extra_destinations` (delivered).
+  - Overwrite refuses a `skill_review` from another dest (`apply::STALE_REVIEW`). `within(changing)` refuses a
+    moved slot. resolve/diff/preview `_at` run `pathsafe::check_component(skill)`.
+  - Grouped rows: `row_commands` offers only CopyLink/OnGitHub. `skill()` sends other parts to `grouped_skill`
+    (Compare and Action on `copy_target`). `still_offers` matches the copy by its full CopyRef.
+
 ## Baselines
 
 - 2026-11-20 relaunch review: `cargo test --lib only_a_tray_proven` and `cargo test --lib restarted` pass (debug);
@@ -140,6 +154,9 @@
   was in progress. Cargo.toml and Cargo.lock were unchanged.
 - 2026-12-06 destination UI review: `scripts\dev.ps1 test -Quick -Filter folder_pick` passed 2 lib tests (exit 0).
   Cargo.toml and Cargo.lock were unchanged. No picker, e2e or scanner was run.
+
+- 2026-12-06 per-copy actions review: `scripts\dev.ps1 test -Quick -Filter copy` (lib 14, app 3 + others) and
+  `-Filter settled_in_codex` (app 1) exited 0. No app, e2e, bench, clean or scanner was run.
 
 ## Open proposals
 

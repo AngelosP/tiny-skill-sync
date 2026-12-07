@@ -67,6 +67,12 @@
   - Custom modal: window.rs `edit_custom_destination` loops `destination_dialog::run` + `Request::retry`; stale results are guarded by `page_revision` (`same_modal_page`) and `destination_form::check_original`.
   - Page ids: DEST_ROW 600..699, SOURCE_DEST_ROW 700..799; 438 and 451 are reserved comments. Modal ids 600..624 live in their own window.
   - `-Filter destination`: 58 passed (52 lib + 1 + 4 + 1), exit 0.
+- Grouped copies (#10, uncommitted at HEAD b66371f, 2026-12-06):
+  - `app::CopyRef::still_same` gates Resolve/Diff/DeleteGone on the worker. `board::copy_witness` is lane + dest + Skills folder only; it does not include delivery. `Engine::resolve_at` does not check `cfg.delivers` either. `Order.cfg` is cloned at dispatch (app.rs `next_order`).
+  - DeleteGone scoping: root.rs:396/452 confirm Copilot only when `confirm_destination` is None, and only the named destination otherwise.
+  - Board keeps `copies: BTreeMap<dest, CopyBoard>`. `forget_repo` clears every copy board. Slots of deleted custom destinations are never dropped.
+  - Fix pass: `still_same` now checks the witness, then `cfg.delivers`. `with_copies` returns early for a disabled `view.enabled`. `App::retain_current_work` calls `Board::retain_destinations`. `board::other_destinations` hard-codes the order Claude, Codex, then the custom destinations. Grouped Open folder and Copy path go through `shell::destination_root` (window.rs `grouped_skill`).
+  - Filters: `copy` 14 lib + 3 + 1 + 1 + 6 + 1 + 2 + 2 passed; `codex` 3 + 2; `one_copy` 1 + 1 + 3. All exited 0.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.

@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use common::*;
 use tiny_skill_sync::app::{
-    self, Answer, App, BUSY_RETRY, Done, DraftStage, FAILURE_BACKOFF, Job, MIN_POLL_GAP, RESUME_GRACE, SIGN_IN_GRACE, SettingsSource, Settled, SignInCandidate,
-    SignInTarget, SignInUi, SignInUiFacts,
+    self, Answer, App, BUSY_RETRY, CopyRef, Done, DraftStage, FAILURE_BACKOFF, Job, MIN_POLL_GAP, RESUME_GRACE, SIGN_IN_GRACE, SettingsSource, Settled,
+    SignInCandidate, SignInTarget, SignInUi, SignInUiFacts,
 };
-use tiny_skill_sync::board::{Action, Health, Level, Row};
+use tiny_skill_sync::board::{Action, CopyRow, Health, Level, Row};
 use tiny_skill_sync::config::Config;
 use tiny_skill_sync::engine::{self, Engine, EngineError, Failure, Outcome, RepoReport, Resolution, SyncReport};
 use tiny_skill_sync::github::{FailureKind, RemoteError};
@@ -41,7 +41,7 @@ fn historical_search_rows_and_timer_survive_restart_and_pause() {
     assert_eq!(app.arm(T0), Some(T0 + 30));
     app.on_timer(T0);
     assert!(app.queued().is_empty());
-    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::PauseHistory });
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::PauseHistory, copy: CopyRef::copilot() });
     run(&mut app, &mut engine, T0);
     let (mut engine, _) = w.engine_at(&remote, &FakeTokens::none());
     let mut app = App::new(cfg, w.skills.clone());
@@ -97,6 +97,7 @@ fn answer(app: &mut App, result: Result<Answer, EngineError>, next_wake: Option<
             plugin_records: Vec::new(),
             lists_nothing: Vec::new(),
             private: Vec::new(),
+            copy_records: Vec::new(),
             stamp: None,
             settings: None,
             config_saves: Vec::new(),
@@ -1162,7 +1163,7 @@ fn a_job_that_is_already_waiting_covers_a_smaller_one() {
     assert!(!app.want(Job::check_source(fx())));
     assert!(!app.want(Job::Look));
     assert!(!app.want(Job::Plan), "every job works out when to wake up");
-    let keep = Job::Resolve { repo: fx(), skill: "alpha".to_string(), how: Resolution::KeepMine };
+    let keep = Job::Resolve { repo: fx(), skill: "alpha".to_string(), how: Resolution::KeepMine, copy: CopyRef::copilot() };
     assert!(app.want(keep.clone()), "a choice the user made is never covered");
     assert_eq!(app.queued(), &[Job::Startup, keep, Job::Check(None)]);
 
@@ -1197,6 +1198,7 @@ fn quitting_drops_what_is_waiting_and_saves_last() {
         plugin_records: Vec::new(),
         lists_nothing: Vec::new(),
         private: Vec::new(),
+        copy_records: Vec::new(),
         stamp: None,
         settings: None,
         config_saves: Vec::new(),
@@ -1230,6 +1232,7 @@ fn checking_settings_blocks_local_edits_until_the_worker_finishes() {
             plugin_records: Vec::new(),
             lists_nothing: Vec::new(),
             private: Vec::new(),
+            copy_records: Vec::new(),
             stamp: None,
             settings: None,
             config_saves: Vec::new(),
@@ -1484,13 +1487,219 @@ fn a_conflict_is_shown_and_settled_as_the_user_chose() {
     assert!(row(&app, "alpha").actions.contains(&Action::Overwrite));
     assert_eq!(s.w.read("alpha/SKILL.md"), "my alpha\n");
 
-    app.want(Job::Resolve { repo: fx(), skill: "alpha".to_string(), how: Resolution::Overwrite });
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".to_string(), how: Resolution::Overwrite, copy: CopyRef::copilot() });
     let told = last(run(&mut app, &mut s.engine, T0));
     assert_eq!(s.w.read("alpha/SKILL.md"), ALPHA_V2);
     assert!(told.feedback.unwrap().starts_with("'alpha' now matches the repository"));
     let news = app.board.messages().last().unwrap().text.clone();
     assert!(news.contains("The replaced copy is in "), "{news}");
     assert_eq!(app.health(), Health::Ok);
+}
+
+/// Copilot, Claude Code and Codex each hold alpha, beta and gamma from `fx`. The app has not started yet.
+fn three_copies(name: &str) -> Setup {
+    let mut s = Setup::fresh(name);
+    for dest in ["claude", "codex"] {
+        s.cfg.set_destination_default(dest, SourceKind::Skills, Some(true)).unwrap();
+    }
+    assert!(matches!(only(&s.sync()).outcome, Outcome::Synced));
+    s.remote.reset();
+    s
+}
+
+/// The saved source page's row for a skill, with its copies.
+fn grouped(app: &App, name: &str) -> Row {
+    let view = app.board.source_views(app.cfg(), T0).remove(0);
+    view.kinds.into_iter().flat_map(|k| k.rows).find(|r| r.name == name).unwrap_or_else(|| panic!("no row for {name}"))
+}
+
+fn copy_of(row: &Row, dest: &str) -> CopyRow {
+    row.copies.iter().find(|c| c.destination_id == dest).cloned().unwrap_or_else(|| panic!("no {dest} copy of {}", row.name))
+}
+
+fn copy_levels(row: &Row) -> Vec<(String, Level)> {
+    row.copies.iter().map(|c| (c.destination_id.clone(), c.level)).collect()
+}
+
+fn levels(copilot: Level, claude: Level, codex: Level) -> Vec<(String, Level)> {
+    vec![("copilot".into(), copilot), ("claude".into(), claude), ("codex".into(), codex)]
+}
+
+#[test]
+fn a_skill_edited_only_in_codex_is_settled_in_codex_alone() {
+    let mut s = three_copies("app-codex-only");
+    std::fs::write(s.w.codex_skills().join("alpha").join("SKILL.md"), "my own words in Codex\n").unwrap();
+    let mut app = started(&mut s);
+
+    let alpha = grouped(&app, "alpha");
+    assert_eq!(copy_levels(&alpha), levels(Level::Ok, Level::Ok, Level::Attention));
+    assert_eq!(copy_levels(&grouped(&app, "beta")), levels(Level::Ok, Level::Ok, Level::Ok));
+    assert_eq!(app.health(), Health::Attention);
+    let codex = copy_of(&alpha, "codex");
+    assert!(codex.actions.contains(&Action::Overwrite), "{:?}", codex.actions);
+    let copilot = (snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir()));
+    let claude = snapshot_of(&s.w.claude_skills());
+
+    let copy = CopyRef::of(&codex);
+    assert!(codex.has_folder && codex.can_preview);
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: true, copy: copy.clone() });
+    let previewed = last(run(&mut app, &mut s.engine, T0)).diff.unwrap().result.expect("Codex's copy previews");
+    let read = |f: &tiny_skill_sync::diff::FileChange| matches!(&f.body, tiny_skill_sync::diff::Body::Text(t) if t.new.join("\n") == "my own words in Codex");
+    assert!(previewed.files.iter().any(read), "Preview reads the Codex copy: {previewed:?}");
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false, copy: copy.clone() });
+    let shown = last(run(&mut app, &mut s.engine, T0)).diff.expect("an answer for the window");
+    assert_eq!(shown.copy, copy, "the answer says which copy it compared");
+    assert!(shown.result.expect("Codex's copy compares").here);
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite, copy });
+    let told = last(run(&mut app, &mut s.engine, T0));
+
+    assert!(told.feedback.unwrap().starts_with("'alpha' now matches the repository"));
+    assert_eq!(std::fs::read_to_string(s.w.codex_skills().join("alpha").join("SKILL.md")).unwrap(), ALPHA_V1);
+    assert_eq!((snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir())), copilot, "Copilot's copy is untouched");
+    assert_eq!(snapshot_of(&s.w.claude_skills()), claude, "Claude Code's copy is untouched");
+    assert_eq!(copy_levels(&grouped(&app, "alpha")), levels(Level::Ok, Level::Ok, Level::Ok));
+    assert_eq!(app.health(), Health::Ok);
+    app.want(Job::Look);
+    run(&mut app, &mut s.engine, T0);
+    assert_eq!(copy_levels(&grouped(&app, "alpha")), levels(Level::Ok, Level::Ok, Level::Ok));
+    assert_eq!(app.health(), Health::Ok);
+}
+
+#[test]
+fn a_copy_shown_before_its_folder_setting_changed_is_left_alone() {
+    let mut s = Setup::fresh("app-copy-witness");
+    let team = s.cfg.add_custom_destination("Team").unwrap();
+    let first = s.w.root.join("team").join("skills");
+    s.cfg.set_custom_folder(&team, SourceKind::Skills, Some(&first.to_string_lossy())).unwrap();
+    s.cfg.set_destination_default(&team, SourceKind::Skills, Some(true)).unwrap();
+    s.sync();
+    std::fs::write(first.join("alpha").join("SKILL.md"), "my own words for the team\n").unwrap();
+    let mut app = started(&mut s);
+    let shown = CopyRef::of(&copy_of(&grouped(&app, "alpha"), &team));
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false, copy: shown.clone() });
+    assert!(last(run(&mut app, &mut s.engine, T0)).diff.unwrap().result.is_ok());
+    let before = (snapshot_of(&first), snapshot_of(&s.w.skills), snapshot_of(&s.w.home));
+
+    let mut moved = s.cfg.clone();
+    let second = s.w.root.join("team-elsewhere").join("skills");
+    moved.set_custom_folder(&team, SourceKind::Skills, Some(&second.to_string_lossy())).unwrap();
+    app.set_cfg(moved, s.w.skills.clone());
+    run(&mut app, &mut s.engine, T0);
+    for job in copy_jobs(&shown) {
+        assert_eq!(refused(&mut app, &mut s, job), "The Team folder changed after this was shown. Look at the skill again.");
+    }
+
+    assert_eq!((snapshot_of(&first), snapshot_of(&s.w.skills), snapshot_of(&s.w.home)), before, "nothing was changed");
+    assert!(!second.exists());
+}
+
+/// Every job that acts on, or reads, one copy of alpha.
+fn copy_jobs(copy: &CopyRef) -> Vec<Job> {
+    let skill = || "alpha".to_string();
+    vec![
+        Job::Resolve { repo: fx(), skill: skill(), how: Resolution::Overwrite, copy: copy.clone() },
+        Job::Resolve { repo: fx(), skill: skill(), how: Resolution::KeepMine, copy: copy.clone() },
+        Job::Diff { repo: fx(), skill: skill(), preview: false, copy: copy.clone() },
+        Job::Diff { repo: fx(), skill: skill(), preview: true, copy: copy.clone() },
+        Job::DeleteGone(fx(), copy.clone()),
+    ]
+}
+
+/// Runs `job` on the worker and returns why it was refused.
+fn refused(app: &mut App, s: &mut Setup, job: Job) -> String {
+    app.want(job.clone());
+    let done = app::perform(&mut s.engine, &app.next_order().unwrap(), &cancel_flag());
+    let Err(why) = &done.result else { panic!("{job:?} ran on a copy the user did not see") };
+    let why = why.to_string();
+    app.finish(done, T0);
+    why
+}
+
+#[test]
+fn a_copy_switched_off_for_its_source_after_it_was_shown_is_left_alone() {
+    let mut s = three_copies("app-copy-off");
+    std::fs::write(s.w.codex_skills().join("alpha").join("SKILL.md"), "my own words in Codex\n").unwrap();
+    let mut app = started(&mut s);
+    let shown = CopyRef::of(&copy_of(&grouped(&app, "alpha"), "codex"));
+    let before = (snapshot_of(&s.w.codex_skills()), snapshot_of(&s.w.claude_skills()), snapshot_of(&s.w.skills), snapshot_of(&s.w.home));
+
+    let mut off = s.cfg.clone();
+    off.set_source_route(&fx(), "codex", SourceKind::Skills, Some(false)).unwrap();
+    app.set_cfg(off, s.w.skills.clone());
+    run(&mut app, &mut s.engine, T0);
+    for job in copy_jobs(&shown) {
+        assert_eq!(refused(&mut app, &mut s, job), "Codex is off for this source now. Nothing was changed.");
+    }
+
+    let after = (snapshot_of(&s.w.codex_skills()), snapshot_of(&s.w.claude_skills()), snapshot_of(&s.w.skills), snapshot_of(&s.w.home));
+    assert_eq!(after, before, "nothing was changed");
+}
+
+#[test]
+fn a_removed_source_is_forgotten_in_every_destination() {
+    let mut s = three_copies("app-copy-forget");
+    std::fs::write(s.w.codex_skills().join("alpha").join("SKILL.md"), "my own words in Codex\n").unwrap();
+    let mut app = started(&mut s);
+    assert_eq!(app.health(), Health::Attention);
+    let cfg = app.cfg().clone();
+
+    app.want(Job::Remove { repo: fx(), delete_skills: false });
+    assert_eq!(last(run(&mut app, &mut s.engine, T0)).removed.as_deref(), Some("fx"));
+    let mut gone = cfg.clone();
+    gone.remove(&fx());
+    app.set_cfg(gone, s.w.skills.clone());
+    run(&mut app, &mut s.engine, T0);
+    app.set_cfg(cfg, s.w.skills.clone());
+    run(&mut app, &mut s.engine, T0);
+
+    let views = app.board.source_views(app.cfg(), T0);
+    assert!(views.iter().flat_map(|v| &v.kinds).flat_map(|k| &k.rows).all(|r| r.copies.is_empty()), "{views:?}");
+    assert_eq!(app.health(), Health::Ok);
+}
+
+#[test]
+fn a_comparison_of_the_codex_copy_cannot_replace_the_copilot_copy() {
+    let mut s = three_copies("app-cross-copy");
+    std::fs::write(s.w.codex_skills().join("alpha").join("SKILL.md"), "my alpha\n").unwrap();
+    s.w.write("alpha/SKILL.md", "my alpha\n");
+    let mut app = started(&mut s);
+    let codex = CopyRef::of(&copy_of(&grouped(&app, "alpha"), "codex"));
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false, copy: codex });
+    run(&mut app, &mut s.engine, T0);
+    let before = (snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir()));
+
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite, copy: CopyRef::copilot() });
+    let done = app::perform(&mut s.engine, &app.next_order().unwrap(), &cancel_flag());
+
+    let Err(refused) = &done.result else { panic!("Codex's comparison replaced Copilot's copy") };
+    assert!(refused.to_string().contains("The comparison changed"), "{refused}");
+    app.finish(done, T0);
+    assert_eq!((snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir())), before);
+}
+
+#[test]
+fn deleting_the_skills_gone_upstream_from_one_copy_leaves_the_others() {
+    let mut s = three_copies("app-gone-one-copy");
+    let mut app = started(&mut s);
+    for name in ["alpha", "beta", "gamma"] {
+        s.remote.remove(REPO, &format!("skills/{name}"));
+    }
+    app.want(Job::check_source(fx()));
+    run(&mut app, &mut s.engine, T0);
+    let alpha = grouped(&app, "alpha");
+    for dest in ["copilot", "claude", "codex"] {
+        assert_eq!(copy_of(&alpha, dest).actions, [Action::RemoveThem, Action::KeepMine], "{dest}");
+    }
+
+    app.want(Job::DeleteGone(fx(), CopyRef::of(&copy_of(&alpha, "codex"))));
+    run(&mut app, &mut s.engine, T0);
+
+    assert!(snapshot_of(&s.w.codex_skills()).is_empty(), "Codex's copies are gone");
+    assert_eq!(s.w.skill_names(), ["alpha", "beta", "gamma"], "Copilot's are still there");
+    assert!(s.w.claude_skills().join("alpha").join("SKILL.md").exists(), "Claude Code's are still there");
+    let alpha = grouped(&app, "alpha");
+    assert!(alpha.copies.iter().find(|c| c.destination_id == "codex").is_none_or(|c| c.actions.is_empty()), "{:?}", alpha.copies);
+    assert_eq!(copy_of(&alpha, "claude").actions, [Action::RemoveThem, Action::KeepMine]);
 }
 
 #[test]
@@ -1540,7 +1749,7 @@ fn skills_gone_upstream_all_at_once_are_deleted_only_when_the_user_says_so() {
     assert_eq!(row(&app, "alpha").actions, [Action::RemoveThem, Action::KeepMine]);
     assert_eq!(s.w.skill_names(), ["alpha", "beta", "gamma"]);
 
-    app.want(Job::DeleteGone(fx()));
+    app.want(Job::DeleteGone(fx(), CopyRef::copilot()));
     let told = last(run(&mut app, &mut s.engine, T0));
     assert!(s.w.skill_names().is_empty());
     assert_eq!(told.feedback.as_deref(), Some("Checked: skills were updated"));
@@ -1656,7 +1865,7 @@ fn what_is_different_is_answered_to_the_window_and_is_neither_news_nor_a_failure
     let mut app = started(&mut s);
     s.w.write("alpha/SKILL.md", "my alpha\n");
     let news = app.board.messages().count();
-    let alpha = || Job::Diff { repo: fx(), skill: "alpha".to_string(), preview: false };
+    let alpha = || Job::Diff { repo: fx(), skill: "alpha".to_string(), preview: false, copy: CopyRef::copilot() };
 
     assert!(app.want(alpha()));
     let order = app.next_order().unwrap();
@@ -1668,7 +1877,7 @@ fn what_is_different_is_answered_to_the_window_and_is_neither_news_nor_a_failure
     assert_eq!(shown.result.unwrap().files.len(), 1);
     assert_eq!(s.w.read("alpha/SKILL.md"), "my alpha\n");
 
-    assert!(app.want(Job::Diff { repo: fx(), skill: "alpha".to_string(), preview: true }));
+    assert!(app.want(Job::Diff { repo: fx(), skill: "alpha".to_string(), preview: true, copy: CopyRef::copilot() }));
     let order = app.next_order().unwrap();
     let shown = app.finish(app::perform(&mut s.engine, &order, &cancel_flag()), T0).diff.expect("an answer for the window");
     assert!(shown.preview, "an answer says which it is, so the window never takes one for the other");
@@ -1705,12 +1914,12 @@ fn signin_need_survives_the_worker_without_changing_failure_text() {
     assert_eq!(saved.detail.as_deref(), Some("GitHub refused access"));
     assert!(!saved.private, "a failed read does not prove a repository is private");
 
-    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false });
+    app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false, copy: CopyRef::copilot() });
     let shown = last(run(&mut app, &mut s.engine, T0)).diff.unwrap();
     assert_eq!(shown.need.as_ref(), Some(&need));
     assert_eq!(shown.result, Err("GitHub refused access".into()));
 
-    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite });
+    app.want(Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite, copy: CopyRef::copilot() });
     let resolved = last(run(&mut app, &mut s.engine, T0));
     assert_eq!(resolved.need.as_ref(), Some(&need));
     assert_eq!(resolved.feedback.as_deref(), Some("GitHub refused access"));
@@ -2006,7 +2215,7 @@ fn signin_candidates_cannot_follow_a_draft_edit_or_survive_source_removal() {
 #[test]
 fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
     let mut app = signin_app(standard_config());
-    let diff = |preview| Job::Diff { repo: fx(), skill: "alpha".into(), preview };
+    let diff = |preview| Job::Diff { repo: fx(), skill: "alpha".into(), preview, copy: CopyRef::copilot() };
     assert!(app.want_from(diff(true), ActionOrigin::RemotePreview));
     answer(&mut app, Err(signin_error(REPO)), None, T0);
     let offline = app.take_sign_in_candidate().unwrap();
@@ -2039,6 +2248,7 @@ fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
             plugin_records: vec![],
             lists_nothing: vec![],
             private: vec![],
+            copy_records: Vec::new(),
             stamp: None,
             settings: None,
             config_saves: vec![],
@@ -2059,7 +2269,7 @@ fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
 
 #[test]
 fn signin_resolve_and_plugin_approval_failures_never_replay_the_choice() {
-    let resolve = Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite };
+    let resolve = Job::Resolve { repo: fx(), skill: "alpha".into(), how: Resolution::Overwrite, copy: CopyRef::copilot() };
     let plugin = Job::ResolvePlugin { repo: fx(), choice: tiny_skill_sync::plugins::Choice::Approve { name: "alpha".into(), publisher: None } };
     for (job, origin, result) in [
         (resolve, ActionOrigin::Resolve, Err(signin_error(REPO))),
@@ -2144,7 +2354,7 @@ fn a_stale_diff_requires_fresh_confirmation_before_overwrite() {
     let neighbor = s.w.files_of("beta");
 
     let review = |app: &mut App, s: &mut Setup| {
-        assert!(app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false }));
+        assert!(app.want(Job::Diff { repo: fx(), skill: "alpha".into(), preview: false, copy: CopyRef::copilot() }));
         let report = last(run(app, &mut s.engine, T0)).diff.unwrap().result.unwrap();
         let [change] = report.files.as_slice() else { panic!("expected one changed file: {report:?}") };
         assert_eq!(change.path, "SKILL.md");
@@ -2158,7 +2368,7 @@ fn a_stale_diff_requires_fresh_confirmation_before_overwrite() {
     s.w.write(file, edited);
     assert!(row(&app, "alpha").actions.contains(&Action::Overwrite), "the window's action check still passes");
     // This is the job diff_action dispatches for "Use the GitHub version".
-    let overwrite = || Job::Resolve { repo: fx(), skill: "alpha".into(), how: Action::Overwrite.resolution().unwrap() };
+    let overwrite = || Job::Resolve { repo: fx(), skill: "alpha".into(), how: Action::Overwrite.resolution().unwrap(), copy: CopyRef::copilot() };
     assert!(app.want(overwrite()));
     let stale = last(run(&mut app, &mut s.engine, T0));
     assert_eq!(s.w.files_of("beta"), neighbor);

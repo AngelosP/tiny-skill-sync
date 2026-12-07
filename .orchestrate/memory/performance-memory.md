@@ -226,3 +226,19 @@
 - `SaveIntent::SaveOnly` skips `fresh_lane_ids` and the re-check loop; `edit_destinations` returns early when
   before == after (no save queued). Poll path unchanged. New painting uses cached fonts and the stock DC_BRUSH.
 - No `target\release` exe existed in this worktree at review time; size headroom is unknown.
+
+## Destination workflow #10 (static review, 2026-12-06, HEAD b66371f plus working tree)
+
+- Copilot-only cost (inspection): `VerifyReport.copies` (engine.rs:1756) and `CopyReport`s (root.rs `sync_copies`) exist
+  only for destinations that `delivers`, so `Board.copies` stays empty and `copy_lanes` returns at once. `Done.copy_records`
+  (app.rs ~888) still runs per Skills lane: `ids()` Vec, then for claude/codex `last_check_at/kept_at/facts_at`
+  (in-memory `records_of` -> `parked` map, no I/O) and `delivers`; all filtered out. No file I/O, timer or thread added.
+- With another destination: `copy_lanes` calls `destination_list()` per Skills lane per `source_views`, and
+  `grouped_rows` calls `copy_witness` (another `destination_list()` + format) per destination: O(D^2) lists per lane.
+  `source_views` runs about 3 times per Done (health x2 via tooltip, plus health before/after). `Board.copies` slots are
+  never dropped when a destination is removed or switched off.
+- No target\release exe existed in this worktree; about 440 production lines added (estimate 4-9 KB).
+- Fix pass (same day): `other_destinations` (board.rs:195) is a borrowed iterator, no Vec; `copy_witness` now looks up
+  the custom destination directly (no `destination_list`), so views are O(D) per lane; `retain_destinations`
+  (board.rs:1422, called from app.rs ~1585 on settings change) drops removed destinations' boards. `copy_records`
+  still does 3 in-memory lookups per (Skills lane, other destination) before filtering; no I/O.
