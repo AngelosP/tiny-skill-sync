@@ -130,3 +130,11 @@
 - Sign-in wizard (proposed 2026-12-03): Enter on a way row selects it before Next (or one radio tab stop whose arrows
   select); first focus on the selected row; move focus from fallback Back to Primary once it enables; grey captions in
   Text2. Shots still wanted: a greyed row, the failure-card and error-box Sign in buttons, dark Add/Settings.
+
+- Destinations (#10, reviewed 2026-12-06 by inspection, no live shot): pages in `page\destinations.rs`; custom modal in
+  `destination_form.rs` (layout, ASK_W, ROW_H 48, STATUS one LINE with ellipsis) + `destination_dialog.rs` (a WH_GETMESSAGE
+  hook turns Enter on ANY focused child, Cancel included, into IDOK; Esc reaches IDCANCEL via IsDialogMessage).
+  `page::settle` sends a removed Destination page back to Settings. Edit refusals (`App::check_destination_edit`
+  "Destination choices cannot be changed now." while a check is queued/running) are dropped with `let _ =` in
+  `window.rs` `destination_default`/`source_destination_choice`; older switches drop `shell::edit_*` errors the same way;
+  `shell::tell` is the existing way to show one. `-Quick -Filter destination`: 52 lib + 6 integration passed.

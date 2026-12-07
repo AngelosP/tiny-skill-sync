@@ -110,6 +110,19 @@
     refuses everything. The e2e sign-in proxy never forwards and logs only flags. `Invoke-InSandbox`
     (`dev.ps1 run`) sets no TSS_GH_EXE/TSS_GIT_EXE, so the real gh, Git and GCM can start there.
 
+- Destination UI (#10, reviewed 2026-12-06 at agents/windows-destination-workflow-implementation, diff ce04ed2..HEAD):
+  - `win::folder_pick`: `LoadLibraryExW(ole32, LOAD_LIBRARY_SEARCH_SYSTEM32)`; drop order Item→Dialog Release→
+    CoUninitialize→FreeLibrary; `ACTIVE` holds the dialog only during Show (`ClearActive`); `close_sent` blocks reentry.
+    Returns a PathBuf only; nothing is opened or written. Cargo.toml has `panic = "abort"`.
+  - `destination_dialog::run`: thread-scoped WH_GETMESSAGE hook (null hmod, current thread id), unhooked on every
+    path after install; Enter on the modal or its children becomes OK.
+  - Save path: `Form::apply` → `Config::set_custom_folder` (validate → `check_folder` → `source::check_root`) via
+    `App::edit_destinations` (SaveIntent::SaveOnly). Overlap/real-profile checks happen only at use (`custom_root`).
+  - `pathsafe::check_component` allows bidi/format characters; the page uses `printable` for folders but the modal
+    (`destination_form.rs` ~347) shows the raw path.
+  - Tray Quit while a modal is open posts IDCANCEL + CMD_QUIT again (`shell.rs` on_command), so it loops until the
+    modal ends.
+
 ## Baselines
 
 - 2026-11-20 relaunch review: `cargo test --lib only_a_tray_proven` and `cargo test --lib restarted` pass (debug);
@@ -125,6 +138,8 @@
   The `release::tests` retry tests were inspected but not run by security.
 - 2026-12-03 sign-in wizard review: static only; no check, test or scanner was run because a timing measurement
   was in progress. Cargo.toml and Cargo.lock were unchanged.
+- 2026-12-06 destination UI review: `scripts\dev.ps1 test -Quick -Filter folder_pick` passed 2 lib tests (exit 0).
+  Cargo.toml and Cargo.lock were unchanged. No picker, e2e or scanner was run.
 
 ## Open proposals
 

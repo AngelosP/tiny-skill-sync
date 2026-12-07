@@ -61,6 +61,12 @@
   - In `remove_token` (github_auth_wizard.rs), `Removal::Keep` and an unreadable token both return true. signin.rs then treats that as removed. Verify this before relying on the token-removal Finish text.
   - The doc comments named coordination work legs ("Frozen contracts", "Wiring", "Settings implements ..."). Grep for such names in later reviews.
   - Live log e2e-20261203-024519 (157 checks) never clicks "Copy code and open GitHub" or a link, and never removes a saved token.
+- Destination UI (#10, branch agents/windows-destination-workflow-implementation, HEAD 6a16430, 2026-12-06):
+  - Destination edits go App::edit_destinations (snapshot, SaveIntent::SaveOnly) through shell::settings_edit; draft choices go App::edit_draft_destination through with_source_edit (no write). `portable_probe_pending` is also set by any queued Job::Check, which is how "refused while a check is pending" works.
+  - shell::settings_edit / with_source_edit already `tell()` every error, so `let _ = shell::edit_*` in window.rs is the local convention, not a dropped error.
+  - Custom modal: window.rs `edit_custom_destination` loops `destination_dialog::run` + `Request::retry`; stale results are guarded by `page_revision` (`same_modal_page`) and `destination_form::check_original`.
+  - Page ids: DEST_ROW 600..699, SOURCE_DEST_ROW 700..799; 438 and 451 are reserved comments. Modal ids 600..624 live in their own window.
+  - `-Filter destination`: 58 passed (52 lib + 1 + 4 + 1), exit 0.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.
