@@ -279,3 +279,38 @@ fn a_moved_folder_is_refused_when_saved_while_it_holds_delivered_files() {
     assert!(fs::read_dir(r.w.root.join("team").join("agents")).is_ok_and(|d| d.count() == 1), "the delivered file is where it was");
     assert!(!moved.exists());
 }
+
+/// A window cuts a long sentence at its end, so a full path in a sentence must come last, never in the middle of it.
+fn ends_with_the_folder(text: &str, folder: &std::path::Path) {
+    let folder = folder.display().to_string();
+    let at = text.find(&folder).unwrap_or_else(|| panic!("{text:?} should say where the files are: {folder}"));
+    let after = &text[at + folder.len()..];
+    assert!(after.chars().all(|c| c == ')' || c == '.'), "{text:?} goes on after the folder");
+    starts_with_a_word(text);
+}
+
+#[test]
+fn a_problem_that_names_where_delivered_files_are_says_it_last() {
+    let mut r = rig("problems-path-last");
+    sync_all(&mut r.engine, &r.cfg);
+    let delivered = r.w.root.join("team").join("agents");
+    let before = r.cfg.clone();
+
+    // The record says the files are in a folder other than the one the destination names now.
+    let moved = r.w.root.join("team-moved").join("agents");
+    r.cfg.set_custom_folder(&r.team, Agents, Some(moved.to_str().unwrap())).unwrap();
+    let refused = check_destination_change(&r.w.paths(), &before, &r.cfg, &r.team).unwrap_err();
+    assert!(refused.starts_with("The Agents folder is not the one"), "{refused}");
+    ends_with_the_folder(&refused, &delivered);
+
+    // Team stops taking agents, and another destination is pointed at the folder its files are in.
+    let mut after = before.clone();
+    after.set_custom_folder(&r.team, Agents, None).unwrap();
+    let other = after.add_custom_destination("Other").unwrap();
+    after.set_custom_folder(&other, Agents, Some(delivered.to_str().unwrap())).unwrap();
+    after.set_destination_default(&other, Agents, Some(true)).unwrap();
+    let refused = check_destination_change(&r.w.paths(), &before, &after, &r.team).unwrap_err();
+    assert!(refused.starts_with("Files already delivered from source"), "{refused}");
+    assert!(refused.contains("overlap the Other agents folder"), "{refused}");
+    ends_with_the_folder(&refused, &delivered);
+}

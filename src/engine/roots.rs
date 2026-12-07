@@ -227,7 +227,7 @@ impl Roots {
                 let root = self.path_of(dest, s.kind)?;
                 if !same_win_name(&root.to_string_lossy(), &binding.root().to_string_lossy()) {
                     return Err(format!(
-                        "The {} folder is not the one that holds the files already delivered from source '{}' (they are in {}): choose that folder again",
+                        "The {} folder is not the one that holds the files already delivered from source '{}'. Choose the folder they are in: {}",
                         s.kind.heading(),
                         s.id,
                         binding.root().display()
@@ -235,11 +235,15 @@ impl Roots {
                 }
             }
         }
-        for r in state.loose_sources().values() {
+        for (id, r) in state.loose_sources() {
             for loc in &self.locations {
                 let own = loc.owner == dest && (loc.role == Role::Destination(r.binding().kind()) || loc.role == Role::Recorded);
                 if !own && (overlap(r.binding().root(), &loc.path) || loc.addresses.iter().any(|(id, _)| Some(*id) == r.directory_id)) {
-                    return Err(format!("Files already delivered to {} overlap {}", r.binding().root().display(), self.label(&loc.owner, loc.role)));
+                    return Err(format!(
+                        "Files already delivered from source '{id}' overlap {} (they are in {})",
+                        self.label(&loc.owner, loc.role),
+                        r.binding().root().display()
+                    ));
                 }
             }
         }
