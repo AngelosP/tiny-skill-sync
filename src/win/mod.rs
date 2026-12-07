@@ -5,6 +5,7 @@ mod clip;
 pub mod console;
 pub(crate) mod copilot;
 pub mod cred;
+pub mod folder_pick;
 pub mod fs;
 pub mod http;
 pub(crate) mod install;
@@ -13,6 +14,8 @@ pub(crate) mod release_hash;
 pub mod signin;
 pub mod signin_run;
 mod ui;
+
+pub use ui::destination_dialog;
 
 /// Runs the tray app until it quits. The process exit code.
 pub use ui::shell::run as run_tray;
