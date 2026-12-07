@@ -16,8 +16,10 @@
   Python executable with Pillow installed. No packages are installed by this script.
 .PARAMETER SkipBuild
   Use the existing release exes.
+.PARAMETER UseToken
+  Use the read-only GitHub CLI stand-in for the two preset sources and when the public fixture needs sign-in.
 #>
-param([string]$Python = 'python', [switch]$SkipBuild)
+param([string]$Python = 'python', [switch]$SkipBuild, [switch]$UseToken)
 
 . "$PSScriptRoot\common.ps1"
 . "$PSScriptRoot\e2e-lib.ps1"
@@ -215,20 +217,26 @@ try {
     Wait-PublicDemo $commit 'review-notes/SKILL.md' $up['review-notes/SKILL.md'].Id
     # The app's usual default, once a day, which the Add question shows. The demo source alone is set to five minutes.
     [IO.File]::WriteAllText((Join-Path $homeDir 'config.json'), '{"version":1,"default_interval":"1d","repos":[]}', $utf8)
-    # Every demo source is public. Sign-in tools point at a path that does not exist, which the app never replaces with
-    # the real ones, and no token variable reaches it.
+    # Every demo source is public. Block sign-in unless the run opts in to the read-only helper.
     $noTool = Join-Path $root 'no-sign-in-tool.exe'
     Assert-Demo (-not (Test-Path -LiteralPath $noTool)) 'the path that disables sign-in tools does not exist'
     $quiet = @{ TSS_API_BASE = $null; TSS_RAW_BASE = $null; TSS_GH_EXE = $noTool; TSS_GIT_EXE = $noTool; GH_TOKEN = $null; GITHUB_TOKEN = $null }
+    $authArgs = @()
+    if ($UseToken) {
+        $tools = New-LiveTokenToolEnv $root
+        foreach ($key in $tools.Keys) { $quiet[$key] = $tools[$key] }
+        $quiet['GH_CONFIG_DIR'] = $null
+        $authArgs = @('--use-token')
+    }
     $envMap = @{ TSS_BENCH_REPORT = $report; TSS_THEME = $null; TSS_ACCENT = $null } + $quiet
     $child = Get-LiveChildEnv $root $envMap
     Assert-Demo ($child.TSS_HOME -eq $homeDir -and $child.TSS_SKILLS_DIR -eq $skills -and $child.TSS_AGENTS_DIR -eq $agents -and
-        $child.TSS_INSTRUCTIONS_DIR -eq $instructions -and $child.TSS_NO_SAVED_TOKEN -eq '1' -and $child.TSS_GH_EXE -eq $noTool -and
-        $child.TSS_GIT_EXE -eq $noTool -and -not $child.ContainsKey('GH_TOKEN') -and -not $child.ContainsKey('GITHUB_TOKEN')) `
-        'the child uses only throwaway app data, skips the saved token and can start no sign-in tool'
+        $child.TSS_INSTRUCTIONS_DIR -eq $instructions -and $child.TSS_NO_SAVED_TOKEN -eq '1' -and $child.TSS_GH_EXE -eq $quiet.TSS_GH_EXE -and
+        $child.TSS_GIT_EXE -eq $quiet.TSS_GIT_EXE -and -not $child.ContainsKey('GH_TOKEN') -and -not $child.ContainsKey('GITHUB_TOKEN')) `
+        'the child uses only throwaway app data and the selected sign-in isolation'
     # Saved only; the tray's first check installs them. Once a day, so the five-minute wait reads only the fixture.
     foreach ($extra in $teamSkills, $agentsAndRules) {
-        $added = Invoke-LiveTss $root @('add', $extra, '--every', '1d', '--yes') $quiet
+        $added = Invoke-LiveTss $root (@('add', $extra, '--every', '1d', '--yes') + $authArgs) $quiet
         $why = if ($added.Code -ne 0) { " (exit $($added.Code): $($added.Text))" } else { '' }
         Assert-Demo ($added.Code -eq 0) "tss add saved $extra$why"
     }
@@ -255,7 +263,7 @@ try {
     Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) "https://github.com/$fixture/tree/$branch/demo-skills"
     Assert-Demo ((Read-Ui $ask $AskPanel $AskId.Combo) -cmatch '^Sync every\r?\nDefault \(1 day\)$') 'Add GitHub folder offers the usual default, once a day'
     Save-DemoScene $ask '02-add' 'Add GitHub folder' 'One setup. No more copying each new version by hand.' `
-        (Get-Ui $ask $AskPanel $AskId.Edit) 'left' 'Public demo data only. No sign-in needed by the app.'
+        (Get-Ui $ask $AskPanel $AskId.Edit) 'left' 'Public repositories work without signing in.'
     Click-Ui $ask $AskPanel $AskId.Ok
     # Without a token, GitHub can miss a branch this new for a little while (each of its servers keeps its own answer).
     # Then the preview is unavailable and may open the sign-in wizard; the demo never signs in, so it closes the wizard
@@ -431,9 +439,9 @@ try {
         }
     }
     Assert-Demo ($null -ne $idle) 'the closed app used no CPU and did no I/O for 10 s'
-    Assert-Demo ($idle.KiB -le 2048) "the closed app's working set ($($idle.KiB) KiB) is within the 2 MiB bench budget"
-    # Whole MiB, as the README says: the trimmed size moves between about 0.7 and 1.7 MiB from run to run.
-    $mib = [string][math]::Round($idle.KiB / 1024, [MidpointRounding]::AwayFromZero)
+    Assert-Demo ($idle.KiB -le 1024) "the closed app's working set ($($idle.KiB) KiB) is within the 1 MiB bench budget"
+    # One decimal, as the README says: the trimmed size is a fraction of a MiB, and it moves a little from run to run.
+    $mib = ([math]::Max(0.1, [math]::Round($idle.KiB / 1024, 1, [MidpointRounding]::AwayFromZero))).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
     # Measured last, shown first, and for longer: it opens the GIF.
     $scenes.Insert(0, [ordered]@{
         card = [ordered]@{

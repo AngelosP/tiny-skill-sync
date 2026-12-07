@@ -13,7 +13,8 @@ your choice. It removes from your PC only
 what came from GitHub and was later removed there; files you add are yours, and the app does not even show them.
 
 - **Small and quiet.** The tray app is about 1.8 MiB, with no runtime to install. In benchmarks, its icon appeared in
-  7.8 ms (median). While idle, its working set after trimming was about 1 MiB, with no CPU, disk or network activity.
+  7.8 ms (median). While idle, its working set after trimming was 0.2 MiB (Task Manager showed 0.1 MiB), with no CPU,
+  disk or network activity.
 - **Starts with Windows, without slowing it down.** Turn on **Start with Windows** (the app offers it when you add your
   first repository). At sign-in it goes straight to the tray, reads settings on the worker, then waits 30 seconds
   before it looks at your skills or checks GitHub, and then does both at low priority.
@@ -940,6 +941,22 @@ historical adoption; the larger install is an earlier baseline.
 Every budget row passed in those earlier runs. The 442-file startup check took 48.2 microseconds per file; an unchanged poll took 438 ms
 wall time and changed no files. The eight-candidate historical quick slice took 11.4 seconds in the live fixture
 check, including an initial install and an older-copy update; its time depends on the network.
+
+**Memory after the two-step trim.** Closing the window and finishing a check both give unused memory back to Windows,
+as long as the window is closed and no more work is waiting. The app trims again half a second later. In one bench run on the public fixture (3 skills, 5 files), signed in through the read-only
+stand-in, with the same budgets as the bench now uses:
+
+| State | Working set | Private working set (Task Manager) | Private bytes | Budget (working set) |
+| --- | --- | --- | --- | --- |
+| Idle, after start-up | 0.2 MiB | 0.1 MiB | 1.7 MiB | 1 MiB |
+| Window open | 13.7 MiB | 3.8 MiB | 5.0 MiB | 40 MiB |
+| Window closed | 0.2 MiB | 0.1 MiB | 5.0 MiB | 1 MiB |
+| 8 s after an unchanged poll | 0.4 MiB | 0.2 MiB | 3.1 MiB | 1 MiB |
+
+Before the second trim, a closed window left the working set at 1.5 MiB, because closing it touches memory for a few
+hundred milliseconds after the first trim. For that half second the working set is still about 1.4 MiB, and while the
+window is open or a check is running the app does not trim at all. Private bytes are what the app has asked Windows
+for; almost none of it is in RAM once trimmed.
 
 The exe is built for size: in the earlier comparison, building for speed made the 0.89 MiB exe 1.01 MiB,
 and hashed files about 13% faster (384 instead of 339 MB/s). A list of 463 skills opens almost as fast

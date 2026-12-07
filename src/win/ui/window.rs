@@ -37,7 +37,7 @@ use super::page::{
 use super::paint::{self, Font, Rect, glyph};
 use super::shell::{self, SignInFrom, Snapshot};
 use super::theme::{self, Role};
-use super::{bench, local_time, open_folder, place, register_class, scale, sentence, text_of, tray, trim_memory};
+use super::{bench, local_time, open_folder, place, register_class, scale, sentence, text_of, tray};
 use crate::app::{DraftStage, Job, SourceDraft};
 use crate::autostart::{Keys, Startup};
 use crate::board::{APP_NAME, Action, Row, SourceView, source_label};
@@ -1749,9 +1749,7 @@ fn on_destroyed(hwnd: HWND) {
     if dialogs::active().is_null() {
         paint::release();
     }
-    if shell::is_idle() {
-        trim_memory();
-    }
+    shell::memory_used(shell::is_idle());
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

@@ -75,6 +75,9 @@ const TIMER_RESTART: usize = 2;
 const RESTART_RETRY_MS: u32 = 500;
 /// A look at the skills folder waits until it has been quiet this long.
 const LOOK_DELAY_MS: u32 = 2000;
+const TIMER_TRIM: usize = 3;
+/// Memory goes back to Windows this long after work or a closing window last used some.
+const TRIM_DELAY_MS: u32 = 500;
 const STARTUP_OFFER_FILE: &str = "startup-offer-seen";
 /// How long quitting waits for the job that is running and for saving what is waiting to be saved.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
@@ -163,6 +166,19 @@ thread_local! {
     static ENDING: Cell<bool> = const { Cell::new(false) };
     /// The new tray this one started and is quitting for. It waits for this process to end, so it can still be stopped.
     static HANDOFF: Cell<Option<proc::Started>> = const { Cell::new(None) };
+}
+
+/// Work or a window just used memory. It goes back to Windows now, and again once nothing has used any for a moment:
+/// the clean-up after the work, such as a closing window's, touches memory again for a few hundred milliseconds, and
+/// what that touches only leaves with the second trim.
+pub fn memory_used(idle: bool) {
+    if idle && !window::is_open() {
+        trim_memory();
+    }
+    let hwnd = main_window();
+    if !hwnd.is_null() {
+        unsafe { SetTimer(hwnd, TIMER_TRIM, TRIM_DELAY_MS, None) };
+    }
 }
 
 fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
@@ -554,9 +570,7 @@ impl Shell {
         if self.home_watch.is_none() {
             self.home_watch = Watch::open(&self.home, false, HOME_CHANGES);
         }
-        if matches!(job, Job::Startup | Job::Poll | Job::AppUpdate(_) | Job::ScheduledUpdate) && self.app.is_idle() && !window::is_open() {
-            trim_memory();
-        }
+        memory_used(self.app.is_idle());
         config_saves.iter().all(|s| s.result.is_ok())
     }
 
@@ -1425,6 +1439,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 None => unsafe {
                     SetTimer(hwnd, TIMER_LOOK, 100, None);
                 },
+            }
+        }
+        WM_TIMER if wp == TIMER_TRIM => {
+            unsafe { KillTimer(hwnd, TIMER_TRIM) };
+            // Work that is running or a window that is open still needs its memory; whatever ends them asks again.
+            if is_idle() && !window::is_open() {
+                trim_memory();
             }
         }
         WM_TIMER if wp == TIMER_RESTART => {

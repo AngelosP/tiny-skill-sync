@@ -13,7 +13,7 @@
   bench    Measure startup, memory, CPU and disk use against the budgets. Options: see scripts\bench.ps1
   e2e      Check the real app against GitHub test repositories or a local fixture. Options: see scripts\e2e.ps1
   soak     Leave the app running for an hour or so against a test repository and measure it. Options: see scripts\soak.ps1
-  demo     Make the captioned README GIF with throwaway fixture data. Options: -Python PATH -SkipBuild
+  demo     Make the captioned README GIF with throwaway fixture data. Options: -Python PATH -SkipBuild -UseToken
   clean    Close the sandbox copy and any copy a live script left running, delete the sandbox, test leftovers in %TEMP%,
            the test startup entries (HKCU\Software\tiny-skill-sync-test), test credentials (tiny-skill-sync-test:*)
            and bench results. Keeps target\ (use 'cargo clean' for that).

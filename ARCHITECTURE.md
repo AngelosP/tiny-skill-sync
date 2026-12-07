@@ -109,17 +109,20 @@ sequenceDiagram
     W->>E: startup: finish interrupted changes, load the record, quick check
     E-->>W: report
     W-->>UI: done
-    UI->>UI: update the icon, trim memory, set the timer
+    UI->>UI: update the icon, trim memory (now and again after 0.5 s), set the timer
     Note over UI: asleep: 0 CPU, 0 I/O
     UI->>W: Check job (timer fired, or "Sync now")
     W->>E: sync
     E-->>W: report
     W-->>UI: done
+    UI->>UI: if idle with the window closed, trim now and again after 0.5 s
 ```
 
 Timed checks run in Windows' background mode (low I/O and CPU priority); the start-up look and checks you ask for run
-at normal priority, except the start-up look after a start at sign-in (below). After the start-up job, after a timed
-check and when the window closes, the app trims its working set so it holds about 1 MiB while idle.
+at normal priority, except the start-up look after a start at sign-in (below). Whenever a job ends or the window closes
+and nothing else is running, the app trims its working set at once, and again half a second after the last use (the
+clean-up after a job or a closing window touches memory for a few hundred milliseconds, and only the second trim lets
+go of that). A sleeping app touches nothing, so while idle it holds well under 1 MiB of working set.
 
 `app.rs` guards against busy loops whatever the engine answers: a job that could not run at all is retried after
 5 minutes, doubling up to an hour; a job that found `tss` working is retried after a minute; two timed checks are at

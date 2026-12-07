@@ -25,10 +25,10 @@ Start with `scripts\dev.ps1`; it runs the others.
 | `scripts\dev.ps1 test` | Formatting, clippy and every test. `-Quick` (tests only), `-Filter TEXT`, `-Root FOLDER` (see below). |
 | `scripts\dev.ps1 tss ARGS` | Run `tss` on the sandbox, for example `scripts\dev.ps1 tss check --dry-run`. |
 | `scripts\dev.ps1 dry-run [-Repo OWNER/NAME]` | Show what would change for the sandbox sources or one repository in throwaway folders. `-UseToken` uses an existing GitHub CLI sign-in. |
-| `scripts\dev.ps1 bench` | Measure the release app against its budgets (see [Measuring](#measuring)). |
+| `scripts\dev.ps1 bench` | Measure the release app against its budgets (see [Measuring](#measuring)). `-UseToken` fetches with your GitHub CLI sign-in (through the read-only stand-in) instead of the anonymous 60 requests an hour. |
 | `scripts\dev.ps1 e2e` | Run the real exes against GitHub test repositories or a local sign-in fixture (see [Live end-to-end runs](#live-end-to-end-runs)). `-Only NAME,NAME`, `-Keep`, `-SkipBuild`. |
 | `scripts\dev.ps1 soak` | Leave the release app running for 75 minutes against a repository that changes every 10 minutes, and sample its memory, handles, threads, CPU and file I/O. `-Minutes`, `-Every`, `-ChangeEveryMinutes`, `-Keep`. |
-| `scripts\dev.ps1 demo` | Make `docs\demo.gif` from the real app and disposable public fixture data. `-Python PATH`, `-SkipBuild`. See [Remaking the README demo](#remaking-the-readme-demo). |
+| `scripts\dev.ps1 demo` | Make `docs\demo.gif` from the real app and disposable public fixture data. `-Python PATH`, `-SkipBuild`, `-UseToken`. See [Remaking the README demo](#remaking-the-readme-demo). |
 | `scripts\dev.ps1 clean` | Close sandbox and leftover live copies. Remove sandbox and test leftovers, test startup keys (`HKCU\Software\tiny-skill-sync-test`) and test credentials (`tiny-skill-sync-test:*`). Keeps `target\`. Never run it while another worktree or live run is active. |
 | `scripts\dev.ps1 logo` | Write the files in `assets\` again from `src\logo.rs`: `logo.svg`, `logo-16.png` to `logo-256.png`, `favicon.ico` and `tiny-skill-sync.ico` (the exes' icon). Run it after changing the logo, look at the files, and commit them with the change; a test fails while they differ from what the code draws. |
 
@@ -203,7 +203,8 @@ way a person would, and checks what ends up on disk, what the app says and what 
   It points `USERPROFILE` and `LOCALAPPDATA` into `%TEMP%`, checks the launch settings, and confirms the paths with
   `tss status`. Its `PATH` is just the test copy's `bin` folder. It refuses to start the app if `gh.exe` or `git.exe`
   is in that folder or the Windows folders, and points Copilot CLI at a missing file. The app makes anonymous
-  requests, subject to GitHub's 60 requests per hour limit. The bench also uses anonymous requests.
+  requests, subject to GitHub's 60 requests per hour limit. The bench also uses anonymous requests unless you give it
+  `-UseToken`, which supplies the same read-only stand-in as the other scenarios.
 - **Other scenarios and `soak`:** The usual settings stay in place, including `--use-token` where already used.
   `New-LiveTokenToolEnv` builds `gh-readonly.exe` and supplies it to the app through
   `TSS_GH_EXE`. It forwards only `auth token --hostname github.com` to the developer's real `gh` and refuses all
@@ -283,13 +284,13 @@ two instruction files). Keep both public, since the demo depends on them. The sc
 ```powershell
 python -m venv bench\out\demo-venv
 bench\out\demo-venv\Scripts\python.exe -m pip install -r scripts\requirements-demo.txt
-scripts\dev.ps1 demo -Python bench\out\demo-venv\Scripts\python.exe
+scripts\dev.ps1 demo -Python bench\out\demo-venv\Scripts\python.exe -UseToken
 ```
 
-It takes about eight minutes plus GitHub's cache delays, and uses most of the 60 requests an hour GitHub allows
-without a token. Check `https://api.github.com/rate_limit` several times first, also with `curl.exe -4`: a PC with
-more than one network route has a separate allowance per route, and one may be spent while another reads 60. A
-spent allowance shows up as an update that never arrives. It creates its own `e2e-demo-*` branch in
+It takes about eight minutes plus GitHub's cache delays. Use `-UseToken` to avoid waiting for anonymous quota:
+the app reads the two preset sources with the read-only GitHub CLI stand-in and can retry the source added in the
+window with the same sign-in if GitHub rate-limits it. An anonymous run can use most of the 60 requests an hour.
+The demo creates its own `e2e-demo-*` branch in
 that fixed public fixture, adds the two demo repositories with `tss add` (checked once a day, so the scheduled wait
 reads only the fixture), waits for the app's first check of them to finish (a check keeps the settings locked, and a
 preview asked for meanwhile is refused), then adds two small skills through the app's window and proves that every
@@ -303,12 +304,13 @@ uses **Sync now**, opens **Show changes**, and chooses **Keep my version**. Asse
 the other skill is unchanged, and the window reports each result. Finally it closes the window, checks that the app
 is still running in the tray, and measures its working set, CPU time and I/O operations (reads, writes and other)
 over 10 seconds without a job, as the bench does, trying up to three times when a scheduled job gets in the way. It
-fails above the bench's 2 MiB closed-window budget or with any CPU use or I/O, and the first scene, shown longest,
+fails above the bench's 1 MiB closed-window budget or with any CPU use or I/O, and the first scene, shown longest,
 holds the measured figures.
 
 Every app process uses a throwaway `%TEMP%\tss-demo-*` install, with `TSS_HOME` and the skills, agents and
-instructions folders set, `TSS_NO_SAVED_TOKEN=1`, both sign-in tools pointed at a path that does not exist, and no
-`GH_TOKEN` or `GITHUB_TOKEN`. The child environment is checked before starting. The startup offer is declined.
+instructions folders set, `TSS_NO_SAVED_TOKEN=1`, and no `GH_TOKEN` or `GITHUB_TOKEN`. Both sign-in tools point at
+a path that does not exist unless `-UseToken` selects the read-only stand-in and disabled Git. The child environment
+is checked before starting. The startup offer is declined.
 The branch and app install are removed in `finally`, including on failure. Cleanup failures are reported and make
 the script fail. There is no repository or branch override, so it cannot be pointed at a real skill repository.
 
@@ -389,10 +391,10 @@ The budgets, agreed before the app was written:
 | Start-up check | 10 ms for an install of 84 files; 75 µs per file at scale |
 | Start at sign-in | no job in the first 3 s after the icon; under 300 ms of CPU and 300 KB of file I/O by then (Task Manager's "low" startup impact) |
 | Idle | 0 CPU, 0 disk or network operations, 0 page faults |
-| Idle memory | 12 MiB working set, 2 MiB once trimmed; 4 MiB private |
-| Window | open to painted in 100 ms; 40 MiB working set while open; 2 MiB (trimmed) after it closes |
+| Idle memory | 1 MiB working set once trimmed; 4 MiB private |
+| Window | open to painted in 100 ms; 40 MiB working set while open; 1 MiB (trimmed) after it closes |
 | Unchanged poll | 50 ms CPU, 0 file reads or writes, 1 request |
-| After a poll | 20 MiB working set, 5 MiB private, 10 threads, 350 handles |
+| After a poll | 1 MiB working set (trimmed), 5 MiB private, 10 threads, 350 handles |
 | Quit | 2 s at most |
 | `tiny-skill-sync.exe` | 1.90 MiB or less |
 

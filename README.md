@@ -7,7 +7,7 @@ instructions and plugins there and shows them before anything is saved.
 This small Windows tray app checks on a schedule, updates unchanged copies and holds files with your edits.
 You decide what happens next.
 
-![Demo: first, the memory, CPU and disk the app uses in the tray between checks; then add a GitHub folder next to two other sources, see that agents, instructions and plugins sync too, install skills, receive an update, inspect a held edit, keep your version, and close the window while the app keeps working from the tray.](docs/demo.gif)
+![Demo: the tray uses about 0.5 MiB of RAM, 0 ms of CPU time and no disk reads or writes over 10 idle seconds. Then a GitHub folder is added, skills update on schedule, and a local edit is kept.](docs/demo.gif)
 
 *Real app, throwaway demo data. The five-minute scheduled wait is shortened.
 [Read the demo as text](#what-the-demo-shows).*
@@ -17,8 +17,7 @@ You decide what happens next.
 - **Set it up once.** Follow several repositories without downloading each new version yourself.
 - **Keep your edits.** Review differences in the window before choosing GitHub's version or keeping yours.
 - **Keep your own files.** Files you add to a skill stay yours; the app does not list them as changes.
-- **Stay out of the way.** It lives in the tray, can start with Windows, and does no work while idle.
-  The tray exe is about 1.8 MiB; [it uses about 1 MiB of RAM while idle after trimming](docs/GUIDE.md#measured-cost).
+- **Under 1 MiB of RAM while idle.** [We measured](docs/GUIDE.md#measured-cost) 0.2 MiB after closing the window and 0.4 MiB after a background check found no changes. The tray used no CPU time and did no disk reads or writes over 10 idle seconds. Opening the window or running a check uses more memory.
 
 ## Get started
 
@@ -80,10 +79,7 @@ Skill downloads are copied, never run.
 
 ### What the demo shows
 
-1. The first panel shows what the app used in the tray over 10 seconds between checks, measured at the end of that
-   recording, after the window closed: its memory (working set), CPU time and disk reads or writes. The demo fails
-   if the memory goes over the [benchmark budget](docs/GUIDE.md#measured-cost) or if the app used any CPU or did
-   any I/O.
+1. The opening panel shows the measurement from the end of this recording: with three sources set up and the window closed, the tray used about **0.5 MiB of RAM**, **0 ms of CPU time** and **no disk reads or writes** over 10 idle seconds.
 2. Add a public repository's skills folder. Two other public sources are already set up: one with skills, one with
    agents and instructions. The dialog offers the usual schedule, once a day; the demo then sets this source to
    every 5 minutes, the shortest allowed, so its next check comes soon.

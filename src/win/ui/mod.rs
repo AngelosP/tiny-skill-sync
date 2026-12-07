@@ -127,7 +127,8 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
     super::proc::explorer(path.as_os_str()).map_err(|e| format!("File Explorer could not be started: {e}"))
 }
 
-/// Gives memory the app is not using back to Windows. Pages it touches again come back on demand.
+/// Gives memory the app is not using back to Windows: the pages it holds but has not touched lately leave its working
+/// set. Pages it touches again come back on demand.
 pub fn trim_memory() {
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
