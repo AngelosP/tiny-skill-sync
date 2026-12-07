@@ -147,7 +147,7 @@ impl Win {
 
     fn destination(&self) -> Option<DestinationInfo> {
         let Some(Page::Destination(id)) = &self.page else { return None };
-        self.snap.as_ref()?.cfg.destination_list().into_iter().find(|d| d.id == *id)
+        self.snap.as_ref()?.destinations.iter().find(|d| d.id == *id).cloned()
     }
 }
 
@@ -647,7 +647,7 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
                 app_update_status: &snap.app_update_status,
                 global: snap.cfg.global(),
             };
-            page::settings_page_with_destinations(&settings, &snap.cfg.destination_list(), w, fit)
+            page::settings_page_with_destinations(&settings, &snap.destinations, w, fit)
         }
         None => page::welcome(w, fit),
     }
@@ -761,6 +761,9 @@ fn go(hwnd: HWND, page: Option<Page>) {
             return;
         }
         shell::dismiss_source();
+    }
+    if matches!(page, Some(Page::Settings | Page::Destination(_))) {
+        shell::list_destinations();
     }
     // Read before the state is borrowed, and again each time: it may have been changed in Task Manager meanwhile.
     let startup = (page == Some(Page::Settings)).then(startup_now);
@@ -1222,7 +1225,7 @@ fn destination_default(hwnd: HWND, n: i32, toggle: HWND) {
     let on = unsafe { SendMessageW(toggle, BM_GETCHECK, 0, 0) } != 0;
     let edit = with_state(|st| destinations::destination_default_edit(n, on, &st.destination()?)).flatten();
     if let Some(edit) = edit {
-        let _ = shell::edit_destinations(|cfg| edit.apply(cfg));
+        let _ = shell::edit_destination(|cfg| edit.apply(cfg));
     }
     update(hwnd);
 }
@@ -1285,9 +1288,10 @@ fn edit_custom_destination(hwnd: HWND, mode: Mode) {
             return;
         }
         let Some(retry) = request.retry(outcome, |form| {
-            shell::edit_destinations_quiet(|cfg| {
-                saved_id = Some(form.apply(cfg, original.as_ref())?);
-                Ok(())
+            shell::edit_destination_quiet(|cfg| {
+                let id = form.apply(cfg, original.as_ref())?;
+                saved_id = Some(id.clone());
+                Ok(id)
             })
             .map(drop)
         }) else {
@@ -1445,17 +1449,21 @@ fn row_command(hwnd: HWND, button: HWND, index: usize, code: u32) {
         preview_row_command(hwnd, button, index, code);
         return;
     }
-    let Some((repo, name, commands)) = shown_source(|s, v| {
+    let Some((lane, name)) = shown_source(|_, v| page::row_at(v, index).map(|(k, row)| (k.lane.clone(), row.name.clone()))).flatten() else { return };
+    let selected = chosen_copy(&lane, &name);
+    let Some((repo, commands, folder)) = shown_source(|s, v| {
         let (k, row) = page::row_at(v, index)?;
         let lane = page::lane_config(s, k.kind, &k.lane);
-        let commands = page::kind_commands(row, k, web_url(&lane, None).is_some());
-        Some((lane, row.name.clone(), commands))
+        let selected = selected.as_deref();
+        let commands = page::kind_commands(row, k, web_url(&lane, None).is_some(), selected);
+        Some((lane, commands, page::folder_name(row, selected)))
     })
     .flatten() else {
         return;
     };
     let cmd = if code == control::ROW_MENU && !commands.is_empty() {
-        let labels: Vec<_> = commands.iter().map(|cmd| cmd.label()).collect();
+        let labels: Vec<_> = commands.iter().map(|cmd| cmd.label_for(folder.as_deref())).collect();
+        let labels: Vec<&str> = labels.iter().map(AsRef::as_ref).collect();
         let picked = control::menu(button, &labels, None, false).map(|i| commands[i]);
         if unsafe { GetFocus() } == button && lane_shown(&repo, |_| true) {
             focus_skill(hwnd, &repo.id, &name, false);
@@ -1466,10 +1474,17 @@ fn row_command(hwnd: HWND, button: HWND, index: usize, code: u32) {
     };
     let Some(cmd) = cmd else { return };
     // The popup runs a message loop: a refresh can remove, reorder, or resolve this skill.
-    let target = shown_source(|s, v| command_target(s, v, &repo, &name, cmd)).flatten();
+    let selected = chosen_copy(&repo.id, &name);
+    let target = shown_source(|s, v| command_target(s, v, &repo, &name, cmd, selected.as_deref())).flatten();
     if let Some((index, part)) = target {
         skill(hwnd, index, part);
     }
+}
+
+/// The copy chosen in the "Copy to repair" of the grouped row `name` of `lane`, if any.
+fn chosen_copy(lane: &str, name: &str) -> Option<String> {
+    let key = page::toggle_key(lane, name);
+    with_state(|st| st.selected_copies.get(&key).cloned()).flatten()
 }
 
 fn preview_row_command(hwnd: HWND, button: HWND, index: usize, code: u32) {
@@ -1511,14 +1526,14 @@ fn preview_row_target(draft: &SourceDraft, index: usize) -> Option<(SourceKind, 
 }
 
 /// The row, on the source's page as it is now, that a command chosen for the row `name` of `lane` goes to.
-fn command_target(source: &SourceConfig, view: &SourceView, lane: &RepoConfig, name: &str, cmd: RowCmd) -> Option<(usize, Part)> {
+fn command_target(source: &SourceConfig, view: &SourceView, lane: &RepoConfig, name: &str, cmd: RowCmd, selected: Option<&str>) -> Option<(usize, Part)> {
     let k = view.kinds.iter().find(|k| k.lane == lane.id)?;
     if page::lane_config(source, k.kind, &k.lane) != *lane {
         return None;
     }
     let index = page::row_index(view, &lane.id, name)?;
     let row = k.rows.iter().find(|row| row.name == name)?;
-    if !page::kind_commands(row, k, web_url(lane, None).is_some()).contains(&cmd) {
+    if !page::kind_commands(row, k, web_url(lane, None).is_some(), selected).contains(&cmd) {
         return None;
     }
     let part = match cmd {
@@ -1606,20 +1621,34 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
 }
 
 /// A grouped row's Show changes or repair choice: it goes to the copy chosen in "Copy to repair", or the one the card
-/// shows by default. Open folder, Copy path and Preview read that copy (or the first copy), in the folder the worker
-/// uses for it.
+/// shows by default. Open folder, Copy path and Preview read the copy their labels name (`page::folder_copy`), in the
+/// folder the worker uses for it.
 fn grouped_skill(hwnd: HWND, repo: RepoConfig, label: &str, row: Row, part: Part) {
-    let key = page::toggle_key(&repo.id, &row.name);
-    let selected = with_state(|st| st.selected_copies.get(&key).cloned()).flatten();
+    let selected = chosen_copy(&repo.id, &row.name);
     let files = matches!(part, Part::Open | Part::CopyPath | Part::Preview);
     let target = if files { page::folder_copy(&row, selected.as_deref()) } else { page::copy_target(&row, selected.as_deref()) };
     let Some(chosen) = target.cloned() else { return };
     match part {
-        Part::Open | Part::CopyPath => {
-            let Some(root) = shell::destination_root(&chosen.destination_id) else { return };
+        // Like a plain row, only a skill has a folder of its own to open or copy.
+        Part::Open | Part::CopyPath if repo.kind == SourceKind::Skills => {
+            // Copilot's copy is the very folder a plain row opens.
+            let root = if chosen.destination_id == COPILOT {
+                None
+            } else {
+                match shell::destination_root(&chosen.destination_id) {
+                    Ok(root) => Some(root),
+                    Err(why) => {
+                        return shell::tell(format!(
+                            "The {} folder can’t be used. {}.",
+                            printable(&chosen.destination_name),
+                            sentence(why.trim_end_matches('.'))
+                        ));
+                    }
+                }
+            };
             if part == Part::Open {
-                open_skill(&row.name, Some(root));
-            } else if let Some(dir) = skill_dir(&row.name, Some(root)) {
+                open_skill(&row.name, root);
+            } else if let Some(dir) = skill_dir(&row.name, root) {
                 copy(hwnd, dir.as_os_str());
             }
         }
@@ -2268,7 +2297,7 @@ mod tests {
         let source = cfg.find_source("one").unwrap().clone();
         let skills = cfg.find("one").unwrap().clone();
         let agents = cfg.find("one-agents").unwrap().clone();
-        let resolve = |view: &SourceView, lane: &RepoConfig| command_target(&source, view, lane, "alpha", RowCmd::ManageAgain);
+        let resolve = |view: &SourceView, lane: &RepoConfig| command_target(&source, view, lane, "alpha", RowCmd::ManageAgain, None);
         assert_eq!(resolve(&view, &skills), Some((1, Part::Action(0))));
         assert_eq!(resolve(&view, &agents), Some((2, Part::Action(0))), "an agent row is numbered after the skills");
         assert_eq!(resolve(&view, &RepoConfig { id: "other".into(), ..skills.clone() }), None);

@@ -128,6 +128,11 @@
     `witness == board::copy_witness(cfg, lane, dest)` = "lane\ndest\nSkills folder setting" (built-ins: empty folder).
     After the fix pass it also requires `cfg.delivers(lane, dest, Skills)`. Grouped Open folder and Copy path
     resolve the root through `shell::destination_root` (current settings, read-only) and `skill_dir`'s plain-name check.
+  - e7e3935 (agents/instructions copies): the witness and `board::lane_delivers` use the lane's own kind. The engine
+    `resolve_at` refuses a destination the source no longer sends to. File diff, preview and resolve run in
+    `s.within(dest)`; `lane_files` takes the root from `s.roots.path_of(&s.dest, kind)`, and
+    `FileReview.dest`/`binding` must match before an Overwrite. `swap_slot` does not swap `s.roots`, so a file path
+    built from `s.roots.path(kind)` alone would be Copilot's (root.rs:326 and :567 are checks only).
   - `grouped_rows` gives an unknown destination an empty witness, so it fails closed.
   - Queue dedup uses full `Job` equality, so jobs for two copies are never merged.
   - DeleteGone: `engine\root.rs` ~394 confirms Copilot only when `confirm_destination` is None or COPILOT. ~452
@@ -136,6 +141,18 @@
     moved slot. resolve/diff/preview `_at` run `pathsafe::check_component(skill)`.
   - Grouped rows: `row_commands` offers only CopyLink/OnGitHub. `skill()` sends other parts to `grouped_skill`
     (Compare and Action on `copy_target`). `still_offers` matches the copy by its full CopyRef.
+
+- Settings saves (seen 2026-12-06 in the settings-problems worktree, 179953b):
+  - One order carries every queued `ConfigSave`, run in order. The local save is `save_if_unchanged`, which compares
+    the file with the save's `before`, so a save that follows a refused one fails. A portable save goes through
+    `portable::save_changes(before, after)`.
+  - `App::finish` reverts a failed save only when `cfg == save.requested`. Edits are therefore made one save at a time:
+    every Shell edit path (`settings_edit_quiet`, `edit_config`, `edit_app_update`) refuses while
+    `Shell.saving_settings` is set. That flag is cleared when an order carrying saves is answered. After 75c4b2c,
+    `App::check_destination_edit` also refuses while `config_saves` is queued or `saves_sent` is set.
+    `drop_from_config` queues a save after `finish`, with the current settings as `before`.
+  - `engine::roots::judge` reads state files only. At use, Copilot is placed first, then used destinations in
+    settings order; a clash blocks the later one. `check_destination_change` judges the edited destination last.
 
 ## Baselines
 

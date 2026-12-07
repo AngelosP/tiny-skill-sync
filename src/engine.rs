@@ -951,6 +951,11 @@ fn root_len(applier: &Applier) -> usize {
     skills.max(work)
 }
 
+/// A name that cannot be a folder or a file, in the words of what the lane delivers (a skill, or a file).
+fn not_a_name(kind: SourceKind, name: &str, why: impl fmt::Display) -> EngineError {
+    failed(format!("'{name}' is not a {} name ({why})", if kind.is_skills() { "skill" } else { "file" }))
+}
+
 /// Whether a skill's folder is on this PC. A link is never followed, so a link there is an error.
 fn here(dir: &Path) -> Result<bool, EngineError> {
     match winfs::kind_at(dir).map_err(|e| failed(format!("{} cannot be read: {e}", dir.display())))? {
@@ -2763,7 +2768,7 @@ impl Engine {
         if repo.kind == SourceKind::Plugins {
             return Err(failed("Copilot plugins cannot be compared as local files."));
         }
-        pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
+        pathsafe::check_component(skill).map_err(|e| not_a_name(repo.kind, skill, e))?;
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, false, |s| self.diff_in(s, repo, skill, cancel)).map(|(report, review)| {
@@ -2852,7 +2857,7 @@ impl Engine {
         if repo.kind == SourceKind::Plugins {
             return Err(failed("Copilot plugins cannot be opened as local files."));
         }
-        pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
+        pathsafe::check_component(skill).map_err(|e| not_a_name(repo.kind, skill, e))?;
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, false, |s| preview_in(s, repo_id, skill, cancel))

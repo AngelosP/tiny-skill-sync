@@ -152,6 +152,8 @@ pub mod id {
     pub const SOURCE_DEST_KIND: i32 = 452;
     pub const DESTINATIONS_COUNT: i32 = 456;
     pub const REMOVE_DESTINATION: i32 = 457;
+    /// Why a destination cannot be used, on its page.
+    pub const DEST_PROBLEM: i32 = 458;
     pub const SECTION_WHAT: i32 = 470;
     pub const SECTION_KIND: i32 = 471;
     pub const SECTION_NEVER: i32 = 475;
@@ -928,10 +930,16 @@ fn repairable(copy: &CopyRow) -> bool {
     copy.needs_attention || !copy.actions.is_empty()
 }
 
-/// The copy a grouped row's Open folder and Copy path go to: the one its card is about, or else the first, if its
-/// folder should be there.
+/// The copy a grouped row's Open folder, Copy path and Preview read: the one chosen in "Copy to repair", else the first
+/// that needs attention, else the first, of those whose folder should be there.
 pub fn folder_copy<'a>(row: &'a Row, selected: Option<&str>) -> Option<&'a CopyRow> {
-    copy_target(row, selected).or(row.copies.first()).filter(|c| c.has_folder)
+    let mut folders = row.copies.iter().filter(|c| c.has_folder);
+    selected.and_then(|id| folders.clone().find(|c| c.destination_id == id)).or_else(|| folders.clone().find(|c| c.needs_attention)).or_else(|| folders.next())
+}
+
+/// The printable name of the copy a grouped row's folder commands read, which their labels name.
+pub fn folder_name(row: &Row, selected: Option<&str>) -> Option<String> {
+    folder_copy(row, selected).map(|c| printable(&c.destination_name).into_owned())
 }
 
 /// The colour and mark of a skill's label.
@@ -981,37 +989,30 @@ pub fn open_key(row: &Row, lane: &str) -> String {
     key
 }
 
-/// Commands shared by the inline icons and the row's menu, in display order.
-pub fn row_commands(row: &Row, kind: SourceKind, linkable: bool) -> Vec<RowCmd> {
-    // A grouped row reads the folder of the copy its card is about.
-    if kind == SourceKind::Plugins || !row.copies.is_empty() {
-        let mut commands = Vec::new();
-        if let Some(copy) = folder_copy(row, None) {
-            commands.push(RowCmd::Open);
-            if copy.can_preview {
-                commands.push(RowCmd::Preview);
-            }
-            commands.push(RowCmd::CopyPath);
-        }
-        if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
-            commands.extend([RowCmd::CopyLink, RowCmd::OnGitHub]);
-        }
-        return commands;
-    }
+/// Commands shared by the inline icons and the row's menu, in display order. `selected` is the copy chosen in a grouped
+/// row's "Copy to repair".
+pub fn row_commands(row: &Row, kind: SourceKind, linkable: bool, selected: Option<&str>) -> Vec<RowCmd> {
+    // A grouped row reads the folder of one copy. Only a skill has a folder of its own to open or copy.
+    let grouped = kind == SourceKind::Plugins || !row.copies.is_empty();
+    let folder = if grouped { folder_copy(row, selected).map(|c| c.can_preview) } else { row.has_folder().then_some(row.facts.is_some()) };
     let mut commands = Vec::new();
-    if row.has_folder() {
-        if kind == SourceKind::Skills {
+    if let Some(preview) = folder {
+        let skill = kind == SourceKind::Skills;
+        if skill {
             commands.push(RowCmd::Open);
         }
-        if row.facts.is_some() {
+        if preview {
             commands.push(RowCmd::Preview);
         }
-        if kind == SourceKind::Skills {
+        if skill {
             commands.push(RowCmd::CopyPath);
         }
     }
-    if row.listed && linkable && kind == SourceKind::Skills {
+    if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
         commands.extend([RowCmd::CopyLink, RowCmd::OnGitHub]);
+    }
+    if grouped {
+        return commands;
     }
     if !expandable(row) {
         if row.can_compare() {
@@ -1063,8 +1064,8 @@ pub fn toggle_key(lane: &str, name: &str) -> String {
 }
 
 /// The commands of a row of a type. A type that is off only offers what reads the files already there.
-pub fn kind_commands(row: &Row, k: &KindView, linkable: bool) -> Vec<RowCmd> {
-    let mut commands = row_commands(row, k.kind, linkable);
+pub fn kind_commands(row: &Row, k: &KindView, linkable: bool, selected: Option<&str>) -> Vec<RowCmd> {
+    let mut commands = row_commands(row, k.kind, linkable, selected);
     if !k.on {
         commands.retain(|c| matches!(c, RowCmd::Open | RowCmd::CopyPath | RowCmd::CopyLink | RowCmd::OnGitHub));
     }
@@ -1562,11 +1563,11 @@ fn sections(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i
         let heading = format!("{} ({count})", k.kind.heading());
         let warn = !open && on && kind_badge(k).1;
         let mut text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
-        let summary = if on && k.kind == SourceKind::Skills {
+        let summary = if on && k.kind != SourceKind::Plugins {
             let n = if destinations.catalogue.is_empty() {
                 k.rows.iter().flat_map(|r| &r.copies).map(|c| c.destination_id.as_str()).collect::<HashSet<_>>().len()
             } else {
-                destinations.catalogue.iter().filter(|d| d.uses_kind(SourceKind::Skills)).count()
+                destinations.catalogue.iter().filter(|d| d.uses_kind(k.kind)).count()
             };
             (n > 1).then(|| format!("Syncs to {n} destinations"))
         } else {
@@ -1730,7 +1731,10 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDes
         let can_open = p.draft.is_none() && (!grouped || k.on) && expandable(row);
         let open = can_open && is_open(row, &k.lane, p.toggled);
         let (tone, pill) = if p.draft.is_some() && !row.copies.is_empty() { (Tone::Off, None) } else { pill_of(row) };
-        let look = Look::Row { tone, glyph: pill, commands: source_row_commands(p, k, row), disclosure: can_open.then_some(open) };
+        let key = grouped.then(|| toggle_key(&k.lane, &row.name));
+        let selected = key.as_ref().and_then(|key| destinations.selected_copies?.get(key)).map(String::as_str);
+        let copy = if grouped { folder_name(row, selected) } else { None };
+        let look = Look::Row { tone, glyph: pill, commands: source_row_commands(p, k, row, selected), disclosure: can_open.then_some(open), copy };
         let facts = match &row.plugin {
             Some(plugin) => printable(&plugin.facts()).into_owned(),
             None => row.facts.as_ref().map(|f| printable(&board::facts_text(f, p.now)).into_owned()).unwrap_or_default(),
@@ -1755,9 +1759,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDes
             y += o.para(base + 8, [tx, y, tw], wrap_report(details, tw, Font::Caption, o.fit), Font::Caption, Role::Text2) + 6;
         }
         if open {
-            y = if grouped {
-                let key = toggle_key(&k.lane, &row.name);
-                let selected = destinations.selected_copies.and_then(|copies| copies.get(&key)).map(String::as_str);
+            y = if let Some(key) = key {
                 grouped_skill_card(o, row, key, selected, base, [tx, y, tw])
             } else {
                 skill_card(o, &row.actions, row.can_compare(), None, base, [tx, y, tw])
@@ -1776,7 +1778,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDes
     y
 }
 
-fn source_row_commands(p: &SourcePage, k: &KindView, row: &Row) -> Vec<RowCmd> {
+fn source_row_commands(p: &SourcePage, k: &KindView, row: &Row, selected: Option<&str>) -> Vec<RowCmd> {
     let lane = lane_config(p.source, k.kind, &k.lane);
     if p.draft.is_some() {
         return row
@@ -1786,7 +1788,7 @@ fn source_row_commands(p: &SourcePage, k: &KindView, row: &Row) -> Vec<RowCmd> {
             .map(|_| vec![RowCmd::CopyLink, RowCmd::OnGitHub])
             .unwrap_or_default();
     }
-    kind_commands(row, k, crate::github::web_url(&lane, None).is_some())
+    kind_commands(row, k, crate::github::web_url(&lane, None).is_some(), selected)
 }
 
 /// "Codex · update held": the copy and what is held there, or its short status.
@@ -3330,11 +3332,58 @@ pub(super) mod tests {
         expected.set_destination_default("codex", SourceKind::Skills, Some(true)).unwrap();
         let mut app = App::new(cfg.clone(), "unused".into());
         let edit = destination_default_edit(id::DEST_KIND, true, codex).unwrap();
-        assert_eq!(app.edit_destinations(|cfg| edit.apply(cfg)), Ok(true));
+        assert_eq!(app.edit_destination(|cfg| edit.apply(cfg)), Ok(true));
         let order = app.next_order().unwrap();
         let [saved] = order.config_saves.as_slice() else { panic!("one settings edit") };
         assert_eq!(saved.before, cfg);
         assert_eq!(saved.after, expected);
+    }
+
+    #[test]
+    fn a_destination_problem_takes_the_second_line_of_its_row_and_heads_its_page() {
+        use crate::config::Paths;
+        let base = std::env::var_os("TSS_TEST_ROOT").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = base.join(format!("tss-page-problem-{}", crate::fsx::unique_suffix()));
+        let skills = base.join("skills");
+        for dir in [base.join("home"), skills.join("codex"), base.join("claude"), base.join("agents"), base.join("instructions")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let paths = Paths::new(base.join("home"), skills.clone())
+            .with_file_roots(base.join("agents"), base.join("instructions"))
+            .with_skill_roots(base.join("claude"), skills.join("codex"));
+        let cfg = Config::default();
+        let found = crate::engine::destination_list(&paths, &cfg);
+        std::fs::remove_dir_all(&base).unwrap();
+        let n = found.iter().position(|d| d.id == crate::destination::CODEX).unwrap();
+        let why = found[n].problem.clone().expect("a Codex folder inside the Copilot skills folder is a problem");
+        assert!(why.starts_with("The ") && why.contains("overlaps"), "{why}");
+        assert_eq!(found.iter().filter(|d| d.problem.is_some()).count(), 1, "{found:?}");
+        let claude = found.iter().find(|d| d.id == crate::destination::CLAUDE).unwrap();
+        let claude_folder = base.join("claude").display().to_string();
+        assert_eq!(claude.types[0].folder.as_deref(), Some(claude_folder.as_str()));
+
+        let input = settings(Ok(&Startup::Off));
+        for w in [344, 900] {
+            let plain = settings_page_with_destinations(&input, &cfg.destination_list(), w, &fit);
+            let s = settings_page_with_destinations(&input, &found, w, &fit);
+            fits_in(&s, w);
+            let (row, before) = (item(&s, destination_row_id(n).unwrap()), item(&plain, destination_row_id(n).unwrap()));
+            assert_eq!(row.text, format!("Codex\n{why}\nOff by default"));
+            assert!(matches!(row.look, Look::DestinationRow { problem: true, .. }));
+            assert_eq!(row.at, before.at, "the problem keeps the row's place and height");
+            assert_eq!(s.height, plain.height);
+            assert!(matches!(item(&s, destination_row_id(0).unwrap()).look, Look::DestinationRow { problem: false, .. }));
+
+            let page = destination_page(&found[n], w, &fit);
+            fits_in(&page, w);
+            assert_unique_ids(&page);
+            assert_eq!(item(&page, id::DEST_PROBLEM).text, why);
+            assert!(item(&page, id::DEST_PROBLEM).at[1] < item(&page, id::DEST_TEXT).at[1]);
+            let page = destination_page(claude, w, &fit);
+            fits_in(&page, w);
+            assert!(page.items.iter().all(|i| i.id != id::DEST_PROBLEM));
+            assert!(item(&page, id::DEST_FOLDERS_TEXT).text.replace('\n', "").contains(&format!("Skills: {claude_folder}")));
+        }
     }
 
     #[test]
@@ -3534,7 +3583,14 @@ pub(super) mod tests {
             let explained = "Update held: edited locally (SKILL.md)\nThese choices affect only the Codex copy of alpha.";
             assert!(s.decos.iter().any(|d| deco_text(d) == explained));
             assert!(matches!(&item(&s, id::SECTION_KIND).look, Look::Section { summary: Some(s), .. } if s == "Syncs to 3 destinations"));
+            assert!(matches!(&item(&s, id::SKILL).look, Look::Row { copy: Some(c), .. } if c == "Codex"), "the folder icons name the copy they read");
+            assert!(matches!(&item(&s, skill_id(1, 0)).look, Look::Row { copy: Some(c), .. } if c == "Copilot"));
         }
+        let off = |id: &str, name: &str| CopyRow { tag: board::DESTINATION_OFF_TAG.into(), ..copy_fixture(id, name, false) };
+        let one_off = Row { copies: vec![copies[0].clone(), off("app-3", "Codex")], ..ok("gamma") };
+        assert_eq!(grouped_tag(&one_off), "Up to date; Codex is off for this source");
+        let two_off = Row { copies: vec![copies[0].clone(), off("app-2", "Claude Code"), off("app-3", "Codex")], ..ok("gamma") };
+        assert_eq!(grouped_tag(&two_off), "Up to date; 2 destinations are off for this source");
         let h = hero_of(&[skills_view("o/a", vec![alpha, beta])], None, "", false, NOW);
         assert_eq!(h.title, "1 skill needs your attention");
         assert_eq!(h.sub, "Codex: alpha was edited locally. The other destinations are up to date.");
@@ -5114,25 +5170,41 @@ pub(super) mod tests {
         assert!(!expandable(&kept));
         assert!(!expandable(&failed));
         assert!(expandable(&deleted));
-        assert_eq!(row_commands(&kept, SourceKind::Skills, false), [Open, CopyPath, Compare, ManageAgain]);
-        assert_eq!(row_commands(&failed, SourceKind::Skills, false), [Open, CopyPath, Compare]);
-        assert_eq!(row_commands(&deleted, SourceKind::Skills, true), [CopyLink, OnGitHub], "a record alone cannot be previewed");
-        assert!(row_commands(&deleted, SourceKind::Skills, false).is_empty());
-        assert_eq!(row_commands(&kept, SourceKind::Agents, true), [Compare, ManageAgain], "file actions must not use a skills folder or a guessed URL");
+        assert_eq!(row_commands(&kept, SourceKind::Skills, false, None), [Open, CopyPath, Compare, ManageAgain]);
+        assert_eq!(row_commands(&failed, SourceKind::Skills, false, None), [Open, CopyPath, Compare]);
+        assert_eq!(row_commands(&deleted, SourceKind::Skills, true, None), [CopyLink, OnGitHub], "a record alone cannot be previewed");
+        assert!(row_commands(&deleted, SourceKind::Skills, false, None).is_empty());
+        assert_eq!(row_commands(&kept, SourceKind::Agents, true, None), [Compare, ManageAgain], "file actions must not use a skills folder or a guessed URL");
         let absent = Row { folder_missing: true, facts: Some(facts("busy")), ..failed };
         assert_eq!(
-            row_commands(&absent, SourceKind::Skills, true),
+            row_commands(&absent, SourceKind::Skills, true, None),
             [CopyLink, OnGitHub],
             "neither the failure tag nor an install record proves the folder exists"
         );
-        // A grouped row's folder commands follow the copy its card is about: Codex's here, then Copilot's.
+        // A grouped row's folder commands read the chosen copy, else the first needing attention, else the first, of
+        // those with a folder; their labels name it.
         let codex = CopyRow { can_preview: true, ..copy_fixture("codex", "Codex", true) };
-        let grouped =
-            Row { copies: vec![copy_fixture("copilot", "Copilot", false), codex.clone()], listed: true, ..row("alpha", Level::Attention, "", vec![]) };
+        let copilot = copy_fixture("copilot", "Copilot", false);
+        let grouped = Row { copies: vec![copilot.clone(), codex.clone()], listed: true, ..row("alpha", Level::Attention, "", vec![]) };
         assert_eq!(folder_copy(&grouped, None), Some(&codex));
-        assert_eq!(row_commands(&grouped, SourceKind::Skills, true), [Open, Preview, CopyPath, CopyLink, OnGitHub]);
-        let unreadable = Row { copies: vec![copy_fixture("copilot", "Copilot", false), CopyRow { has_folder: false, ..codex }], ..grouped };
-        assert!(row_commands(&unreadable, SourceKind::Skills, false).is_empty(), "a copy that could not be read has no folder to open");
+        assert_eq!(folder_copy(&grouped, Some("copilot")), Some(&copilot), "the copy chosen in Copy to repair, even when it is healthy");
+        assert_eq!(row_commands(&grouped, SourceKind::Skills, true, None), [Open, Preview, CopyPath, CopyLink, OnGitHub]);
+        assert_eq!(row_commands(&grouped, SourceKind::Skills, true, Some("copilot")), [Open, CopyPath, CopyLink, OnGitHub]);
+        assert_eq!(row_commands(&grouped, SourceKind::Agents, true, None), [Preview], "a grouped file row offers what a plain one does");
+        let labels = |selected| {
+            let name = folder_name(&grouped, selected);
+            row_commands(&grouped, SourceKind::Skills, false, selected).into_iter().map(|c| c.label_for(name.as_deref()).into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(None), ["Open Codex folder", "Preview Codex copy", "Copy Codex path"]);
+        assert_eq!(labels(Some("copilot")), ["Open Copilot folder", "Copy Copilot path"]);
+        assert_eq!(Open.label_for(folder_name(&kept, None).as_deref()), "Open folder", "a plain row keeps its wording");
+        let codex_unread = CopyRow { has_folder: false, ..codex };
+        let unreadable = Row { copies: vec![copilot.clone(), codex_unread.clone()], ..grouped };
+        assert_eq!(folder_copy(&unreadable, Some("codex")), Some(&copilot), "a copy without a folder falls back to one with a folder");
+        assert_eq!(folder_name(&unreadable, Some("codex")).as_deref(), Some("Copilot"));
+        let claude = CopyRow { has_folder: false, ..copy_fixture("claude", "Claude Code", false) };
+        let none = Row { copies: vec![claude, codex_unread], ..unreadable };
+        assert!(row_commands(&none, SourceKind::Skills, false, None).is_empty(), "no copy has a folder to open");
     }
 
     #[test]
@@ -5157,7 +5229,7 @@ pub(super) mod tests {
             let s = page_of(&v, &source_cfg("o/a"), &toggled, w);
             fits_in(&s, w);
             let look = |j, tone, glyph, commands, disclosure| {
-                assert_eq!(item(&s, at(j, 0)).look, Look::Row { tone, glyph, commands, disclosure });
+                assert_eq!(item(&s, at(j, 0)).look, Look::Row { tone, glyph, commands, disclosure, copy: None });
             };
             let facts = "Version 1a2b3c4 · 3 files, 12 KB · Updated 2 days ago";
             assert_eq!(item(&s, at(0, 0)).text, format!("alpha\nUp to date\n{facts}\n"));

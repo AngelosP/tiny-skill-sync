@@ -104,6 +104,7 @@ fn answer(app: &mut App, result: Result<Answer, EngineError>, next_wake: Option<
             settings_checked: false,
             update: None,
             seen: None,
+            destinations: None,
         },
         now,
     )
@@ -750,7 +751,62 @@ fn destination_edit_saves_settings_file_without_renaming_lanes() {
     assert_eq!(source.destinations[CODEX].skills, Some(true));
     assert_eq!(source.lanes, initial.find_source("fx").unwrap().lanes);
     assert_eq!(&saved, app.cfg());
-    assert!(app.queued().is_empty());
+    let lanes: Vec<Job> = initial.repos().iter().filter(|r| r.source == "fx" && r.kind == SourceKind::Skills).map(|r| Job::check_lane(r.id.clone())).collect();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(app.queued().iter().cloned().collect::<Vec<_>>(), lanes, "the Skills lane that now reaches Codex is checked, and nothing else");
+}
+
+#[test]
+fn a_custom_folder_inside_the_copilot_skills_folder_is_refused_and_nothing_is_saved() {
+    let mut s = Setup::fresh("app-destination-clash");
+    let initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    let bytes = std::fs::read(&file).unwrap();
+
+    let nested = s.w.skills.join("team").to_string_lossy().into_owned();
+    let add = |cfg: &mut Config| {
+        let id = cfg.add_custom_destination("Team")?;
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(&nested))?;
+        cfg.set_destination_default(&id, SourceKind::Skills, Some(true))?;
+        Ok(id)
+    };
+    assert_eq!(app.edit_destination(add), Ok(true));
+    let told = last(run(&mut app, &mut s.engine, T0));
+    let text = told.feedback.unwrap_or_default();
+    assert!(text.starts_with("Settings could not be saved: The Skills folder") && text.contains("overlaps"), "{text}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "a refused change leaves the settings file as it was");
+    assert_eq!(app.cfg(), &initial);
+    assert!(!app.queued().iter().any(|job| matches!(job, Job::Check(_))), "{:?}", app.queued());
+}
+
+#[test]
+fn a_refused_folder_change_leaves_no_problem_shown_for_the_settings_that_stand() {
+    let mut s = Setup::fresh("app-destination-refused-list");
+    let mut initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let team = initial.add_custom_destination("Team").unwrap();
+    initial.set_custom_folder(&team, SourceKind::Skills, Some(&s.w.root.join("team").to_string_lossy())).unwrap();
+    initial.set_destination_default(&team, SourceKind::Skills, Some(true)).unwrap();
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    let bytes = std::fs::read(&file).unwrap();
+
+    let inside = s.w.skills.join("team").to_string_lossy().into_owned();
+    assert_eq!(app.edit_destination(|cfg| cfg.set_custom_folder(&team, SourceKind::Skills, Some(&inside)).map(|()| team.clone())), Ok(true));
+    let told = run(&mut app, &mut s.engine, T0);
+    assert!(told.iter().any(|(_, t)| t.feedback.as_deref().is_some_and(|f| f.starts_with("Settings could not be saved: The Skills folder"))), "{told:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(app.cfg(), &initial);
+    let shown = app.destination_list();
+    let shown = shown.iter().find(|d| d.id == team).unwrap();
+    assert_eq!(shown.problem, None, "the refused folder's problem is not shown against the settings that stand");
+    assert_eq!(shown.types[0].folder, initial.destination_list().iter().find(|d| d.id == team).unwrap().types[0].folder);
 }
 
 #[test]
@@ -1205,6 +1261,7 @@ fn quitting_drops_what_is_waiting_and_saves_last() {
         settings_checked: false,
         update: None,
         seen: None,
+        destinations: None,
     };
     app.finish(done, T0);
     assert!(app.is_idle());
@@ -1239,6 +1296,7 @@ fn checking_settings_blocks_local_edits_until_the_worker_finishes() {
             settings_checked: true,
             update: None,
             seen: None,
+            destinations: None,
         },
         T0,
     );
@@ -1585,7 +1643,7 @@ fn a_copy_shown_before_its_folder_setting_changed_is_left_alone() {
     moved.set_custom_folder(&team, SourceKind::Skills, Some(&second.to_string_lossy())).unwrap();
     app.set_cfg(moved, s.w.skills.clone());
     run(&mut app, &mut s.engine, T0);
-    for job in copy_jobs(&shown) {
+    for job in copy_jobs(&shown, "alpha") {
         assert_eq!(refused(&mut app, &mut s, job), "The Team folder changed after this was shown. Look at the skill again.");
     }
 
@@ -1593,9 +1651,9 @@ fn a_copy_shown_before_its_folder_setting_changed_is_left_alone() {
     assert!(!second.exists());
 }
 
-/// Every job that acts on, or reads, one copy of alpha.
-fn copy_jobs(copy: &CopyRef) -> Vec<Job> {
-    let skill = || "alpha".to_string();
+/// Every job that acts on, or reads, one copy of `name`.
+fn copy_jobs(copy: &CopyRef, name: &str) -> Vec<Job> {
+    let skill = || name.to_string();
     vec![
         Job::Resolve { repo: fx(), skill: skill(), how: Resolution::Overwrite, copy: copy.clone() },
         Job::Resolve { repo: fx(), skill: skill(), how: Resolution::KeepMine, copy: copy.clone() },
@@ -1627,12 +1685,129 @@ fn a_copy_switched_off_for_its_source_after_it_was_shown_is_left_alone() {
     off.set_source_route(&fx(), "codex", SourceKind::Skills, Some(false)).unwrap();
     app.set_cfg(off, s.w.skills.clone());
     run(&mut app, &mut s.engine, T0);
-    for job in copy_jobs(&shown) {
+    for job in copy_jobs(&shown, "alpha") {
         assert_eq!(refused(&mut app, &mut s, job), "Codex is off for this source now. Nothing was changed.");
     }
 
     let after = (snapshot_of(&s.w.codex_skills()), snapshot_of(&s.w.claude_skills()), snapshot_of(&s.w.skills), snapshot_of(&s.w.home));
     assert_eq!(after, before, "nothing was changed");
+}
+
+const AGENT: &str = "review.agent.md";
+
+/// The folder and the one file of a test source of agents or instructions.
+fn file_lane(kind: SourceKind) -> (&'static str, &'static str) {
+    if kind == SourceKind::Agents { ("agents", AGENT) } else { ("instructions", "style.instructions.md") }
+}
+
+/// Source `fx` sends its `kind` files to Copilot and to a custom destination "Team", which has an agents and an
+/// instructions folder under the test root; both hold the one file of `kind`. The app has not started yet. Returns
+/// Team's ID and its folder for `kind`.
+fn files_in_team(name: &str, kind: SourceKind) -> (Setup, String, PathBuf) {
+    let (folder, file) = file_lane(kind);
+    let mut s = Setup::fresh(name);
+    s.remote.put(REPO, &format!("{folder}/{file}"), "v1");
+    s.cfg = config(vec![tiny_skill_sync::config::RepoConfig { kind, ..repo("fx", REPO, "") }]);
+    let team = s.cfg.add_custom_destination("Team").unwrap();
+    for k in [SourceKind::Agents, SourceKind::Instructions] {
+        let dir = s.w.root.join("team").join(file_lane(k).0);
+        s.cfg.set_custom_folder(&team, k, Some(&dir.to_string_lossy())).unwrap();
+        s.cfg.set_destination_default(&team, k, Some(true)).unwrap();
+    }
+    assert!(matches!(only(&s.sync()).outcome, Outcome::Synced));
+    let dir = s.w.root.join("team").join(folder);
+    assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "v1");
+    s.remote.reset();
+    (s, team, dir)
+}
+
+#[test]
+fn an_agent_edited_only_in_a_custom_destination_is_settled_there_alone() {
+    for how in [Resolution::KeepMine, Resolution::Overwrite] {
+        let (mut s, team, dir) = files_in_team(&format!("app-team-agent-{how:?}"), SourceKind::Agents);
+        std::fs::write(dir.join(AGENT), "my own words in Team\n").unwrap();
+        let mut app = started(&mut s);
+        let row = grouped(&app, AGENT);
+        let attention = |row: &Row| row.copies.iter().map(|c| (c.destination_id.clone(), c.needs_attention)).collect::<Vec<_>>();
+        assert_eq!(attention(&row), [("copilot".to_string(), false), (team.clone(), true)]);
+        assert_eq!(app.health(), Health::Attention);
+        let copy = copy_of(&row, &team);
+        assert!(copy.actions.contains(&Action::Overwrite) && copy.actions.contains(&Action::KeepMine), "{:?}", copy.actions);
+        let copilot = snapshot_of(&s.w.root.join("agents"));
+
+        let shown = CopyRef::of(&copy);
+        assert!(copy.can_preview);
+        app.want(Job::Diff { repo: fx(), skill: AGENT.into(), preview: true, copy: shown.clone() });
+        let previewed = last(run(&mut app, &mut s.engine, T0)).diff.unwrap().result.expect("Team's copy previews");
+        let read =
+            |f: &tiny_skill_sync::diff::FileChange| matches!(&f.body, tiny_skill_sync::diff::Body::Text(t) if t.new.join("\n") == "my own words in Team");
+        assert!(previewed.files.iter().any(read), "Preview reads Team's copy: {previewed:?}");
+        app.want(Job::Diff { repo: fx(), skill: AGENT.into(), preview: false, copy: shown.clone() });
+        assert!(last(run(&mut app, &mut s.engine, T0)).diff.unwrap().result.expect("Team's copy compares").here);
+        app.want(Job::Resolve { repo: fx(), skill: AGENT.into(), how, copy: shown });
+        assert!(last(run(&mut app, &mut s.engine, T0)).feedback.is_some());
+
+        let kept = if how == Resolution::KeepMine { "my own words in Team\n" } else { "v1" };
+        assert_eq!(std::fs::read_to_string(dir.join(AGENT)).unwrap(), kept, "{how:?}");
+        assert_eq!(snapshot_of(&s.w.root.join("agents")), copilot, "Copilot's copy is untouched");
+        assert_eq!(attention(&grouped(&app, AGENT)), [("copilot".to_string(), false), (team.clone(), false)], "{how:?}");
+        assert_eq!(app.health(), Health::Ok);
+    }
+}
+
+#[test]
+fn a_file_copy_in_a_custom_destination_shown_before_its_folder_changed_or_was_switched_off_is_left_alone() {
+    for (kind, item) in [(SourceKind::Agents, "agent"), (SourceKind::Instructions, "instruction file")] {
+        let (folder, file) = file_lane(kind);
+        let (mut s, team, dir) = files_in_team(&format!("app-team-{folder}-stale"), kind);
+        std::fs::write(dir.join(file), "my own words in Team\n").unwrap();
+        let mut app = started(&mut s);
+        let shown = CopyRef::of(&copy_of(&grouped(&app, file), &team));
+        let snapshot = |s: &Setup| (snapshot_of(&s.w.root.join("team")), snapshot_of(&s.w.root.join(folder)), snapshot_of(&s.w.home));
+        let before = snapshot(&s);
+
+        // Only the folder for this lane's type moves; Team's folder for the other type stays where it was.
+        let mut moved = s.cfg.clone();
+        let second = s.w.root.join("team-elsewhere").join(folder);
+        moved.set_custom_folder(&team, kind, Some(&second.to_string_lossy())).unwrap();
+        let mut off = s.cfg.clone();
+        off.set_source_route(&fx(), &team, kind, Some(false)).unwrap();
+        let moved_text = format!("The Team folder changed after this was shown. Look at the {item} again.");
+        for (cfg, why) in [(moved, moved_text.as_str()), (off, "Team is off for this source now. Nothing was changed.")] {
+            app.set_cfg(cfg, s.w.skills.clone());
+            run(&mut app, &mut s.engine, T0);
+            for job in copy_jobs(&shown, file) {
+                assert_eq!(refused(&mut app, &mut s, job), why, "{kind:?}");
+            }
+        }
+
+        assert_eq!(snapshot(&s), before, "{kind:?}: nothing was changed");
+        assert!(!second.exists());
+    }
+}
+
+#[test]
+fn deleting_the_agents_gone_upstream_from_a_custom_destination_leaves_copilots() {
+    let (mut s, team, dir) = files_in_team("app-team-agent-gone", SourceKind::Agents);
+    let mut app = started(&mut s);
+    s.remote.remove(REPO, &format!("agents/{AGENT}"));
+    app.want(Job::check_source(fx()));
+    run(&mut app, &mut s.engine, T0);
+    let row = grouped(&app, AGENT);
+    for dest in ["copilot", team.as_str()] {
+        assert_eq!(copy_of(&row, dest).actions, [Action::RemoveThem, Action::KeepMine], "{dest}");
+    }
+    let copilot = snapshot_of(&s.w.root.join("agents"));
+    assert!(copilot.keys().any(|path| path.ends_with(AGENT)), "{copilot:?}");
+
+    app.want(Job::DeleteGone(fx(), CopyRef::of(&copy_of(&row, &team))));
+    run(&mut app, &mut s.engine, T0);
+
+    assert!(!dir.join(AGENT).exists(), "Team's copy is gone");
+    assert_eq!(snapshot_of(&s.w.root.join("agents")), copilot, "Copilot's copy is untouched");
+    // Team holds nothing of this source now, so the row is Copilot's plain one again, still waiting for the user.
+    let after = grouped(&app, AGENT);
+    assert_eq!((after.copies.is_empty(), after.actions), (true, vec![Action::RemoveThem, Action::KeepMine]));
 }
 
 #[test]
@@ -2254,6 +2429,7 @@ fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
             config_saves: vec![],
             settings_checked: false,
             seen: None,
+            destinations: None,
             update: None,
         },
         T0,

@@ -10,6 +10,7 @@
 //! A control has no background of its own: it asks its parent to draw what is under it into the same bitmap first
 //! ([`WM_PAINTBG`]), so rounded corners and tints blend with the card or page beneath.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
@@ -90,6 +91,17 @@ impl RowCmd {
             Self::OnGitHub => "Open on GitHub",
             Self::Compare => "Show changes",
             Self::ManageAgain => "Manage again",
+        }
+    }
+
+    /// The label, naming the copy a grouped row's folder commands read ("Open Codex folder"); `copy` is its printable
+    /// destination name, or None for a plain row.
+    pub fn label_for(self, copy: Option<&str>) -> Cow<'static, str> {
+        match (self, copy) {
+            (Self::Open, Some(name)) => format!("Open {name} folder").into(),
+            (Self::CopyPath, Some(name)) => format!("Copy {name} path").into(),
+            (Self::Preview, Some(name)) => format!("Preview {name} copy").into(),
+            _ => self.label().into(),
         }
     }
 
@@ -211,13 +223,17 @@ pub enum Look {
         destination_id: String,
         custom: bool,
         overridden: bool,
+        /// The caption is why the destination cannot be used, on one line in the warning ink.
+        problem: bool,
     },
-    /// A skill header. `disclosure` is its expanded state, or None for a flat row.
+    /// A skill header. `disclosure` is its expanded state, or None for a flat row. `copy` names the copy a grouped row's
+    /// folder commands read.
     Row {
         tone: Tone,
         glyph: Option<char>,
         commands: Vec<RowCmd>,
         disclosure: Option<bool>,
+        copy: Option<String>,
     },
     Pill {
         tone: Tone,
@@ -613,12 +629,12 @@ impl RowTarget {
         }
     }
 
-    fn tip(self) -> &'static str {
+    fn tip(self, copy: Option<&str>) -> Cow<'static, str> {
         match self {
-            Self::Cmd(RowCmd::Open) => "Open this skill’s folder in File Explorer.",
-            Self::Cmd(cmd) => cmd.label(),
-            Self::More => "More actions",
-            Self::Disclosure => "Show or hide repair choices",
+            Self::Cmd(RowCmd::Open) if copy.is_none() => "Open this skill’s folder in File Explorer.".into(),
+            Self::Cmd(cmd) => cmd.label_for(copy),
+            Self::More => "More actions".into(),
+            Self::Disclosure => "Show or hide repair choices".into(),
         }
     }
 }
@@ -849,7 +865,7 @@ pub(super) fn destination_caption_width(w: i32, status_w: i32) -> i32 {
     (w - DEST_TEXT_INSET - DEST_STATUS_INSET - destination_status_width(w, status_w) - 8).max(0)
 }
 
-fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bool, interactive: bool, dpi: u32) {
+fn draw_destination([x, y, w, h]: Rect, text: &str, [custom, overridden, problem, interactive]: [bool; 4], dpi: u32) {
     let mut fields = text.splitn(3, '\n');
     let title = fields.next().unwrap_or_default();
     let caption = fields.next().unwrap_or_default();
@@ -872,7 +888,11 @@ fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bo
     } else {
         paint::line([left, top, tw, 20], title, Font::Body, Role::Text);
     }
-    paint::text([left, top + 20, tw, h - 36], caption, Font::Caption, Role::Text2, DT_WORDBREAK | DT_EDITCONTROL);
+    if problem {
+        paint::text([left, top + 20, tw, 16], caption, Font::Caption, Role::Warn, DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        paint::text([left, top + 20, tw, h - 36], caption, Font::Caption, Role::Text2, DT_WORDBREAK | DT_EDITCONTROL);
+    }
     let sw = destination_status_width(w, status_w);
     let right = x + w - DEST_STATUS_INSET;
     let ink = if overridden { Role::AccentText } else { Role::Text2 };
@@ -974,12 +994,12 @@ fn draw_ctl(hwnd: HWND) {
         }
         Look::Source { mark, selected, parts } => draw_source(c.at, mark, *selected, tint, parts),
         Look::Nav { mark, ink, selected } => draw_nav(c.at, mark, *ink, *selected, tint, &text),
-        Look::DestinationRow { custom, overridden, .. } => {
+        Look::DestinationRow { custom, overridden, problem, .. } => {
             if tint == Role::Sel {
                 let lit = panel_of(unsafe { GetParent(hwnd) }).and_then(|p| p.try_borrow().ok()?.hot_band);
                 draw_row_tint(c.at, lit.map_or((0, 0), |(_, band)| band.corners_of(c.at)), tint);
             }
-            draw_destination(c.at, &text, *custom, *overridden, enabled, dpi);
+            draw_destination(c.at, &text, [*custom, *overridden, *problem, enabled], dpi);
         }
         Look::Section { title, icon, open, marks, warn, summary } => {
             // The panel lights the whole header under the pointer; only a press is drawn here.
@@ -1003,7 +1023,7 @@ fn draw_ctl(hwnd: HWND) {
                 paint::glyph(at, mark, 14, ink);
             }
         }
-        Look::Row { tone, glyph, disclosure, commands } => {
+        Look::Row { tone, glyph, disclosure, commands, .. } => {
             let RowText { name: text, tag, .. } = RowText::parse(&text);
             if tint == Role::Sel {
                 // A pressed row is as round as a lit one.
@@ -2008,8 +2028,12 @@ fn row_tool_move(hwnd: HWND, c: &mut Ctl, wp: WPARAM, lp: LPARAM) {
             unsafe { SendMessageW(tip, TTM_ADDTOOLW, 0, (&raw const info) as isize) };
             strings.push(s);
         };
+        let copy = match &c.look {
+            Look::Row { copy, .. } => copy.as_deref(),
+            _ => None,
+        };
         for (target, rect) in parts.icons.iter().copied().chain(disclosure) {
-            add(rect, target.tip());
+            add(rect, &target.tip(copy));
         }
         // Native tools must not overlap. The disclosure spans the row height; command
         // slots form one contiguous band, with body space above and below it.
@@ -2125,7 +2149,7 @@ mod tests {
             id: FIRST + i,
             at: [0, i * 48, 560, 44],
             text: format!("skill {i}"),
-            look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: None },
+            look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: None, copy: None },
             enabled: true,
         };
         Surface { items: (0..ROWS).map(row).collect(), height: ROWS * 48, ..Surface::default() }
@@ -2432,7 +2456,7 @@ mod tests {
                 id: n,
                 at,
                 text: text.into(),
-                look: Look::DestinationRow { destination_id: id.into(), custom: true, overridden: true },
+                look: Look::DestinationRow { destination_id: id.into(), custom: true, overridden: true, problem: false },
                 enabled: true,
             }],
             row_bands: vec![RowBand { at, round: (5, 5) }],
@@ -2808,7 +2832,7 @@ mod tests {
                     id: page::skill_id(0, 0),
                     at: [0, 0, 500, 40],
                     text: skill.into(),
-                    look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: Some(true) },
+                    look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: Some(true), copy: None },
                     enabled: true,
                 },
                 Item {
@@ -2847,7 +2871,13 @@ mod tests {
         let (top, panel) = test_panel();
         let at = [8, 5, 510, 48];
         let page = |text: &str, commands| Surface {
-            items: vec![Item { id: FIRST, at, text: text.into(), look: Look::Row { tone: Tone::Ok, glyph: None, commands, disclosure: None }, enabled: true }],
+            items: vec![Item {
+                id: FIRST,
+                at,
+                text: text.into(),
+                look: Look::Row { tone: Tone::Ok, glyph: None, commands, disclosure: None, copy: None },
+                enabled: true,
+            }],
             height: 60,
             ..Surface::default()
         };
@@ -2945,7 +2975,7 @@ mod tests {
                 id: FIRST,
                 at,
                 text: "alpha\nUp to date".to_string(),
-                look: Look::Row { tone: Tone::Ok, glyph: Some(glyph::OK), commands: vec![RowCmd::Open, RowCmd::Preview], disclosure },
+                look: Look::Row { tone: Tone::Ok, glyph: Some(glyph::OK), commands: vec![RowCmd::Open, RowCmd::Preview], disclosure, copy: None },
                 enabled: true,
             }],
             height: 42,

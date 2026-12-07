@@ -150,3 +150,13 @@
   the default a toggle changed; `update()` refocuses the held row by name (`focused_row`/`focus_skill`). Grouped rows'
   Open folder/Copy path/Preview target `page::folder_copy` (chosen copy, else first needing attention, else first) but
   `RowCmd` labels in control.rs:86 are static, so the icon never names the destination.
+- Destination problems (#10 settings leg, commit 179953b in worktree windows-destination-settings-problems, reviewed
+  2026-12-06 by inspection): a problem replaces the Settings row caption as ONE line, Warn ink, ellipsis (control.rs
+  `draw_destination`), full text only in the window text and the page notice (DEST_PROBLEM 458, a para, not a tab stop).
+  `check_destination_edit` refuses with "Settings are being checked. Try again in a moment." whenever
+  `portable_probe_pending`, which `want(Job::Check)` sets until that check ends, so a turn-on check (network) blocks every
+  destination edit. Refusals via `shell::settings_edit` now reach `tell` (status feedback); clash refusals arrive after
+  the custom form closed, as "Settings could not be saved: ...", and the typed folder is reverted.
+- 75c4b2c (settings leg fixes): edit refusals are `app::CHECK_RUNNING` "A check is running. Try again when it finishes."
+  (whenever `portable_probe_pending`, which `request_settings_reload` also sets) and `STILL_SAVING` (a save queued or
+  unanswered). Problems show only while the listed `Config` equals the current one. Clash-in-dialog fix deferred by owner.

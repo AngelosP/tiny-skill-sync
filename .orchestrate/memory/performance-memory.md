@@ -242,3 +242,17 @@
   the custom destination directly (no `destination_list`), so views are O(D) per lane; `retain_destinations`
   (board.rs:1422, called from app.rs ~1585 on settings change) drops removed destinations' boards. `copy_records`
   still does 3 in-memory lookups per (Skills lane, other destination) before filtering; no I/O.
+
+## Destination settings problems #10 (static review, 2026-12-06, commit 179953b in worktree windows-destination-settings-problems)
+
+- `engine::destination_list` (roots.rs:338 -> `judge`, :281) reads and parses Copilot's `state.json` (`State::load_sources_with`,
+  not the engine cache) plus one stamp and one state load for EACH other destination id (Claude, Codex always, customs).
+  `check_destination_change` (:365) runs `judge` twice per destination save.
+- Triggered via `App.destinations_wanted` (app.rs ~1843, excluded for Poll/ScheduledUpdate/InstallOnQuit/Flush): at App::new
+  (first job), every `request_settings_reload` - which `window::open` calls (window.rs:403), so EVERY window open, not only
+  Settings - every config save, a settings load that changed cfg, and each navigation to Settings/Destination (window.rs:765).
+  An unchanged poll does not list. A save that rides on a poll queues a follow-up Plan.
+- Fix 75c4b2c: `request_settings_reload` no longer sets `destinations_wanted`, so opening the window lists nothing unless the
+  reload changed cfg (or moved). Still re-listed on each Settings/Destination navigation (window.rs:765) and `judge` still
+  parses Copilot's state.json from disk (roots.rs:284), separate from the engine cache. `App::destination_list` clones the
+  cached list per snapshot (window update only).

@@ -73,6 +73,17 @@
   - Board keeps `copies: BTreeMap<dest, CopyBoard>`. `forget_repo` clears every copy board. Slots of deleted custom destinations are never dropped.
   - Fix pass: `still_same` now checks the witness, then `cfg.delivers`. `with_copies` returns early for a disabled `view.enabled`. `App::retain_current_work` calls `Board::retain_destinations`. `board::other_destinations` hard-codes the order Claude, Codex, then the custom destinations. Grouped Open folder and Copy path go through `shell::destination_root` (window.rs `grouped_skill`).
   - Filters: `copy` 14 lib + 3 + 1 + 1 + 6 + 1 + 2 + 2 passed; `codex` 3 + 2; `one_copy` 1 + 1 + 3. All exited 0.
+- Commit e7e3935 (agents and instructions in grouped rows):
+  - `copy_witness` and `lane_delivers` take the kind from `cfg.find(lane)`.
+  - The engine's `resolve_at` checks `delivers` itself (backend 4d6fee7). `loose::resolve_file` Overwrite refuses with STALE_REVIEW when `file_review.dest` differs.
+  - `shell::destination_root` is hard-coded to Skills, but only Skills rows open or copy folders.
+  - No grouped-row test covers an instructions lane.
+- Commit 179953b (worktree windows-destination-settings-problems: problem lines in Settings):
+  - The worker lists the destinations from `cfg = order.cfg`. That is the requested `after` even when a save was refused, because `perform_with_updates` never reverts `cfg`.
+  - On a failed save, the UI's revert (`self.cfg = save.before` in `finish`) does not set `destinations_wanted`.
+  - `App::destination_list` keeps the worker's problems and folders only while the destination IDs match the settings.
+  - Fixed in 75c4b2c: `Done.destinations` is now a `Listed` (cfg, list) pair, shown only while that cfg equals `self.cfg`. A failed save sets `destinations_wanted`. `check_destination_edit` refuses with STILL_SAVING while `saves_sent` is set or a save is queued.
+  - `CHECK_RUNNING` is chosen by `portable_probe_pending`, which `request_settings_reload` also sets.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.
