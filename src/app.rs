@@ -1521,8 +1521,8 @@ impl App {
     }
 
     fn check_destination_edit(&self) -> Result<(), String> {
-        if self.portable_probe_pending() {
-            Err(CHECK_RUNNING.into())
+        if let Some(wait) = self.settings_wait() {
+            Err(wait.into())
         } else if self.saves_sent || !self.config_saves.is_empty() {
             // One destination edit at a time, so the worker checks each against the settings that stand.
             Err(STILL_SAVING.into())
@@ -1560,6 +1560,18 @@ impl App {
 
     pub fn portable_probe_pending(&self) -> bool {
         self.portable_probe_pending
+    }
+
+    /// Why a settings edit must wait for the settings to be checked: a check only when one is queued or running.
+    pub fn settings_wait(&self) -> Option<&'static str> {
+        let check = |job: &Job| matches!(job, Job::Check(_));
+        if !self.portable_probe_pending {
+            None
+        } else if self.busy.as_ref().is_some_and(|(job, _)| check(job)) || self.queue.iter().any(check) {
+            Some(CHECK_RUNNING)
+        } else {
+            Some("Settings are being checked. Try again in a moment.")
+        }
     }
 
     pub fn request_settings_reload(&mut self) {
@@ -3072,6 +3084,20 @@ mod tests {
         app.queue.clear();
         app.request_settings_reload();
         assert!(!app.next_order().unwrap().list_destinations);
+    }
+
+    #[test]
+    fn a_settings_reload_without_a_check_does_not_say_a_check_is_running() {
+        use crate::destination::CODEX;
+        let mut app = App::new(Config::default(), "unused".into());
+        app.busy = None;
+        app.queue.clear();
+        app.request_settings_reload();
+        let on = |cfg: &mut Config| cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).map(|()| CODEX.to_owned());
+        let refusal = app.edit_destination(on).unwrap_err();
+        assert_ne!(refusal, CHECK_RUNNING, "only a reload waits");
+        app.want(Job::Check(None));
+        assert_eq!(app.edit_destination(on), Err(CHECK_RUNNING.into()), "a check is queued");
     }
 
     #[test]

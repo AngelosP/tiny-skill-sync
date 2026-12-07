@@ -774,8 +774,8 @@ pub fn edit_source_destination(source: &str, dest: &str, edit: crate::app::Sourc
 fn settings_ready(s: &Shell, busy: bool) -> Result<(), String> {
     if s.cfg_error || !s.app.settings_initialized() || busy {
         Err("Settings are unavailable or still being checked. Try again after they load.".into())
-    } else if s.app.portable_probe_pending() {
-        Err(crate::app::CHECK_RUNNING.into())
+    } else if let Some(wait) = s.app.settings_wait() {
+        Err(wait.into())
     } else {
         Ok(())
     }

@@ -392,7 +392,8 @@ behind a poll gets a `Plan` of its own. The list comes back in `Done::destinatio
 made from; `App::destination_list` shows it only while those settings equal the current ones, and otherwise shows the
 plain `Config::destination_list`, so a refused folder's problem is never shown against the settings that stand. A
 destination edit is refused while a settings save is queued or unanswered ("Settings are still being saved. Try again
-in a moment.") and while a check is pending ("A check is running. Try again when it finishes."). A row with a
+in a moment.") and while the settings wait to be checked (`App::settings_wait`): "A check is running. Try again when
+it finishes." when a check is queued or running, otherwise "Settings are being checked. Try again in a moment.". A row with a
 problem shows the sentence on its second line in the warning ink (the row keeps its height), and the destination's page
 heads it with a notice; the pages of Claude Code and Codex show their resolved Skills folder. A destination edit
 carries the ID it changes (`ConfigSave::dest`), and the worker calls `check_destination_change` before it saves: a
