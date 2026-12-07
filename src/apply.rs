@@ -115,6 +115,9 @@ type Hook = Box<dyn FnMut(Step) -> Result<(), RemoteError> + Send>;
 pub struct Applier {
     pub skills_dir: PathBuf,
     pub work_dir: PathBuf,
+    /// The name of the folder, beside a file destination, where this applier stages loose files. Copilot's is
+    /// `.tss-leaf-work`; every other destination has a name of its own, so nobody else's stage is ever touched.
+    pub leaf_work: String,
     pub state_path: PathBuf,
     pub hasher: FileHasher,
     /// The time a change made now is recorded at.
@@ -286,7 +289,13 @@ enum Retired {
 
 impl Applier {
     pub fn new(skills_dir: PathBuf, work_dir: PathBuf, state_path: PathBuf, now: UnixSecs) -> Applier {
-        Applier { skills_dir, work_dir, state_path, hasher: FileHasher::default(), now, hook: None }
+        Applier { skills_dir, work_dir, leaf_work: leaf::WORK.into(), state_path, hasher: FileHasher::default(), now, hook: None }
+    }
+
+    /// The same applier, staging loose files in the folder `name` instead of Copilot's.
+    pub fn with_leaf_work(mut self, name: String) -> Applier {
+        self.leaf_work = name;
+        self
     }
 
     fn at(&mut self, step: Step) -> Result<(), RemoteError> {

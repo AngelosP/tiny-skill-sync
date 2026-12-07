@@ -761,12 +761,13 @@ impl Session {
 
     fn needs_global_recovery(&self, cfg: &Config, target: &CheckTarget) -> bool {
         // A Skills marker does not record where the interrupted change came from; the lane's last listing is not proof.
-        self.state.has_pending()
-            || self.slots.iter().any(|slot| slot.state.has_pending())
-            || self.state.loose_sources().iter().any(|(id, record)| {
+        let loose = |state: &State| {
+            state.loose_sources().iter().any(|(id, record)| {
                 let Some(lane) = cfg.find(id).filter(|lane| !target.includes(lane)) else { return false };
                 record.leaves().iter().any(|l| l.interrupted()) && record.recorded_source(id).is_some_and(|old| tree::same_source_scope(lane, &old))
             })
+        };
+        self.state.has_pending() || self.slots.iter().any(|slot| slot.state.has_pending() || loose(&slot.state)) || loose(&self.state)
     }
 
     /// Finishes or undoes the changes a crash interrupted. Only a call that may write does it.
@@ -800,6 +801,9 @@ impl Session {
                     }
                     Some(Err(e)) => return Err(e.into()),
                     _ => {}
+                }
+                if let Some(Err(e)) = self.at(&id, |s| s.recover_files(cfg)) {
+                    return Err(e);
                 }
             }
             self.recover_files(cfg)?;
@@ -1396,7 +1400,7 @@ impl Engine {
         };
         // From here on the state lives in the session; `end` puts it back.
         self.cache.stamp = None;
-        roots.validate_state(&state, cfg).map_err(failed)?;
+        roots.validate_state(crate::destination::COPILOT, &state, cfg).map_err(failed)?;
 
         // Records made for another skills folder must not be applied to this one, nor their interrupted changes
         // finished here. `begin` does that after this, so this comes first.
@@ -1484,7 +1488,7 @@ impl Engine {
         primary: &State,
         warnings: &mut Vec<String>,
     ) -> (Vec<Slot>, Vec<(String, String)>) {
-        use crate::destination::{COPILOT, skill_work_dir};
+        use crate::destination::{self, COPILOT, leaf_work_dir, leaf_work_name, skill_work_dir};
         let mut slots = Vec::new();
         let mut blocked = Vec::new();
         if !cfg.uses_destinations() {
@@ -1494,15 +1498,19 @@ impl Engine {
         struct Loaded {
             id: String,
             name: String,
+            /// The skills folder, or for a destination with no skills folder a stand-in under TSS_HOME that is never made
+            /// and never registered: it only gives the record a name for "no skills folder here".
             root: PathBuf,
+            skills: bool,
+            files: Vec<(SourceKind, PathBuf)>,
             state: State,
             must_save: bool,
             suspect: bool,
             moved: bool,
         }
         let mut loaded = Vec::new();
-        for id in cfg.destinations.ids().into_iter().filter(|d| d != COPILOT) {
-            let wanted = cfg.repos().iter().any(|r| r.kind.is_skills() && cfg.delivers(&r.id, &id, SourceKind::Skills));
+        'dest: for id in cfg.destinations.ids().into_iter().filter(|d| d != COPILOT) {
+            let wanted = cfg.repos().iter().any(|r| r.kind != SourceKind::Plugins && cfg.delivers(&r.source, &id, r.kind));
             let path = self.paths.state_file_for(&id);
             let stamp = stamp_of(&path);
             if !wanted && stamp == Some(Stamp(None)) {
@@ -1510,14 +1518,28 @@ impl Engine {
                 continue;
             }
             let name = cfg.destinations.name_of(&id).unwrap_or_else(|| id.clone());
-            let root = match self.paths.destination_root(cfg, &id, SourceKind::Skills) {
-                Ok(root) => root,
-                Err(why) => {
-                    self.parked.remove(&id);
-                    blocked.push((id, why));
+            // Every folder this destination can receive into must be usable, or none of it is used.
+            let mut skills = true;
+            let mut root = PathBuf::new();
+            let mut files = Vec::new();
+            for kind in [SourceKind::Skills, SourceKind::Agents, SourceKind::Instructions] {
+                if !cfg.destinations.supports(&id, kind) {
+                    if kind == SourceKind::Skills {
+                        skills = false;
+                        root = destination::no_skills_stand_in(&self.paths.home, &id);
+                    }
                     continue;
                 }
-            };
+                match self.paths.destination_root(cfg, &id, kind) {
+                    Ok(folder) if kind == SourceKind::Skills => root = folder,
+                    Ok(folder) => files.push((kind, folder)),
+                    Err(why) => {
+                        self.parked.remove(&id);
+                        blocked.push((id, why));
+                        continue 'dest;
+                    }
+                }
+            }
             let (mut state, mut must_save, mut suspect) = match self.parked.remove(&id).filter(|c| c.stamp.is_some() && c.stamp == stamp) {
                 Some(cache) => (cache.state, false, false),
                 None => match State::load_sources_with(&path, access == Access::Write) {
@@ -1544,28 +1566,39 @@ impl Engine {
                 Folder::Recorded => must_save |= !state.repos.is_empty(),
                 Folder::Moved { from, managed, unfinished, back } => {
                     must_save = true;
-                    moved = true;
-                    suspect |= access == Access::ReadOnly;
-                    let mut text = if back {
-                        format!("{name}: the folder changed from {from} back to {here}, which was used before: the skills there are managed as they were")
-                    } else if managed {
-                        format!(
-                            "{name}: the folder changed from {from} to {here}: the skills installed in the old folder were left there as they are and are no longer kept up to date, and the new folder gets its own copies"
-                        )
-                    } else {
-                        format!("{name}: the folder changed from {from} to {here}")
-                    };
-                    if !unfinished.is_empty() {
-                        text.push_str(&format!(
-                            "; a change to {} was interrupted in the old folder and will be finished if that folder is used again, and until then what it set aside is in {}",
-                            unfinished.join(", "),
-                            skill_work_dir(Path::new(&from), &id).display()
-                        ));
+                    let from_nothing = from == destination::no_skills_stand_in(&self.paths.home, &id).display().to_string();
+                    let to_nothing = !skills;
+                    // Getting a skills folder for the first time, or none, tells nobody anything: no skills were there.
+                    if !(from_nothing && !managed && unfinished.is_empty()) {
+                        moved = true;
+                        suspect |= access == Access::ReadOnly;
+                        let (from_text, here_text) = (
+                            if from_nothing { "no folder".to_string() } else { from.clone() },
+                            if to_nothing { "no skills folder".to_string() } else { here.clone() },
+                        );
+                        let mut text = if back {
+                            format!(
+                                "{name}: the folder changed from {from_text} back to {here_text}, which was used before: the skills there are managed as they were"
+                            )
+                        } else if managed {
+                            format!(
+                                "{name}: the folder changed from {from_text} to {here_text}: the skills installed in the old folder were left there as they are and are no longer kept up to date, and the new folder gets its own copies"
+                            )
+                        } else {
+                            format!("{name}: the folder changed from {from_text} to {here_text}")
+                        };
+                        if !unfinished.is_empty() {
+                            text.push_str(&format!(
+                                "; a change to {} was interrupted in the old folder and will be finished if that folder is used again, and until then what it set aside is in {}",
+                                unfinished.join(", "),
+                                skill_work_dir(Path::new(&from), &id).display()
+                            ));
+                        }
+                        warnings.push(text);
                     }
-                    warnings.push(text);
                 }
             }
-            loaded.push(Loaded { id, name, root, state, must_save, suspect, moved });
+            loaded.push(Loaded { id, name, root, skills, files, state, must_save, suspect, moved });
         }
         // A folder that still holds an interrupted change of some destination stays that destination's: nobody else may
         // be set up there until it is finished.
@@ -1581,14 +1614,21 @@ impl Engine {
             }
         }
         for l in loaded {
-            let work = skill_work_dir(&l.root, &l.id);
-            if let Err(why) = roots.add_destination(&l.id, l.root.clone(), work.clone()) {
+            let skills = l.skills.then(|| (l.root.clone(), skill_work_dir(&l.root, &l.id)));
+            let files: Vec<(SourceKind, PathBuf, PathBuf)> = l.files.iter().map(|(kind, root)| (*kind, root.clone(), leaf_work_dir(root, &l.id))).collect();
+            if let Err(why) = roots.add_destination(&l.id, skills, &files) {
+                blocked.push((l.id, why));
+                continue;
+            }
+            if let Err(why) = roots.validate_state(&l.id, &l.state, cfg) {
+                roots.release(&l.id);
                 blocked.push((l.id, why));
                 continue;
             }
             let path = self.paths.state_file_for(&l.id);
+            let work = skill_work_dir(&l.root, &l.id);
             slots.push(Slot {
-                applier: Applier::new(l.root, work, path, self.now()),
+                applier: Applier::new(l.root, work, path, self.now()).with_leaf_work(leaf_work_name(&l.id)),
                 id: l.id,
                 name: l.name,
                 state: l.state,
@@ -1757,7 +1797,7 @@ impl Engine {
             let walked: Vec<&RepoConfig> = cfg
                 .repos()
                 .iter()
-                .filter(|r| r.kind.is_skills() && target.is_none_or(|t| t.includes(r)) && cfg.delivers(&r.id, &dest, SourceKind::Skills))
+                .filter(|r| r.kind != SourceKind::Plugins && target.is_none_or(|t| t.includes(r)) && cfg.delivers(&r.source, &dest, r.kind))
                 .collect();
             if walked.is_empty() {
                 continue;
@@ -1769,7 +1809,8 @@ impl Engine {
                 let rows = s.at(&dest, |s| {
                     let mut rows = Vec::new();
                     for repo in &walked {
-                        for (name, status) in verify_repo(s, &repo.id) {
+                        let local = if repo.kind.is_skills() { verify_repo(s, &repo.id) } else { s.verify_files(repo) };
+                        for (name, status) in local {
                             rows.push(LocalReport { repo_id: repo.id.clone(), name, status });
                         }
                     }
@@ -2604,9 +2645,6 @@ impl Engine {
             return Err(failed("Use a plugin choice to resolve a Copilot plugin."));
         }
         pathsafe::check_component(skill).map_err(|why| failed(why.to_string()))?;
-        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
-            return Err(failed("Only a Skills source has a copy in this destination."));
-        }
         let mut s = self.begin_settled(cfg)?.ok_or_else(folder_changed)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, true, |s| {
@@ -2617,7 +2655,7 @@ impl Engine {
                 self.resolve_in(s, repo, skill, how, cancel)
             })
         } else {
-            self.resolve_file(&mut s, repo, skill, how, cancel).map_err(EngineError::from)
+            s.within(dest, true, |s| self.resolve_file(s, repo, skill, how, cancel).map_err(EngineError::from))
         };
         if result.is_ok() && !repo.kind.is_skills() && how == Resolution::Overwrite {
             self.file_review = None;
@@ -2753,9 +2791,6 @@ impl Engine {
             return Err(failed("Copilot plugins cannot be compared as local files."));
         }
         pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
-        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
-            return Err(failed("Only a Skills source has a copy in this destination."));
-        }
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, false, |s| self.diff_in(s, repo, skill, cancel)).map(|(report, review)| {
@@ -2763,12 +2798,10 @@ impl Engine {
                 report
             })
         } else {
-            self.view_file(&mut s, repo, skill, false, cancel)
-                .map(|(report, review)| {
-                    self.file_review = review;
-                    report
-                })
-                .map_err(EngineError::from)
+            s.within(dest, false, |s| self.view_file(s, repo, skill, false, cancel).map_err(EngineError::from)).map(|(report, review)| {
+                self.file_review = review;
+                report
+            })
         };
         self.finish(s);
         result
@@ -2847,14 +2880,11 @@ impl Engine {
             return Err(failed("Copilot plugins cannot be opened as local files."));
         }
         pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
-        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
-            return Err(failed("Only a Skills source has a copy in this destination."));
-        }
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, false, |s| preview_in(s, repo_id, skill, cancel))
         } else {
-            self.view_file(&mut s, repo, skill, true, cancel).map(|(report, _)| report).map_err(EngineError::from)
+            s.within(dest, false, |s| self.view_file(s, repo, skill, true, cancel).map(|(report, _)| report).map_err(EngineError::from))
         };
         self.finish(s);
         result
@@ -2891,15 +2921,28 @@ impl Engine {
         }
         s.authorize()?;
         let mut report = RemoveReport::default();
-        if let Some(record) = s.state.loose_sources().get(repo_id) {
+        let loose_anywhere = s.state.loose_sources().contains_key(repo_id) || s.slots.iter().any(|slot| slot.state.loose_sources().contains_key(repo_id));
+        if loose_anywhere {
             if delete_skills {
                 return Err(failed("--delete-skills is only for a Skills source"));
             }
-            let recorded = record.recorded_source(repo_id);
-            let source = active.or(recorded.as_ref()).ok_or_else(|| failed("cannot verify the detached source identity"))?;
-            report.kept.extend(record.leaves().iter().map(|l| (l.name.clone(), "kept as you asked".into())));
-            s.state.forget_loose_source(source).map_err(failed)?;
-            s.must_save = true;
+            // Every destination that has records of this file source forgets them on its own. The files stay.
+            let ids: Vec<String> = std::iter::once(s.dest.clone()).chain(s.slot_ids()).collect();
+            for id in ids {
+                let outcome = s.at(&id, |s| -> Result<(), EngineError> {
+                    let Some(record) = s.state.loose_sources().get(repo_id) else { return Ok(()) };
+                    let prefix = if s.dest == crate::destination::COPILOT { String::new() } else { format!("{}: ", s.dest_name) };
+                    let recorded = record.recorded_source(repo_id);
+                    let source = active.or(recorded.as_ref()).ok_or_else(|| failed("cannot verify the detached source identity"))?;
+                    report.kept.extend(record.leaves().iter().map(|l| (format!("{prefix}{}", l.name), "kept as you asked".into())));
+                    s.state.forget_loose_source(source).map_err(failed)?;
+                    s.must_save = true;
+                    Ok(())
+                });
+                if let Some(Err(e)) = outcome {
+                    return Err(e);
+                }
+            }
         } else if active.is_some_and(|r| !r.kind.is_skills()) {
             if delete_skills {
                 return Err(failed("--delete-skills is only for a Skills source"));
@@ -2945,6 +2988,12 @@ impl Engine {
         self.lazy.remove(repo_id);
         s.lazy.remove(repo_id);
         s.must_save |= s.state.forget_lane_poll(repo_id);
+        for id in s.slot_ids() {
+            s.at(&id, |s| {
+                s.must_save |= s.state.forget_lane_poll(repo_id);
+                s.lazy.remove(repo_id);
+            });
+        }
         self.conclude(s, Ok(report))
     }
 }

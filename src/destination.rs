@@ -96,6 +96,12 @@ pub fn leaf_work_dir(root: &Path, dest: &str) -> PathBuf {
     beside(root, &leaf_work_name(dest))
 }
 
+/// Where the record of a destination without a skills folder says its skills folder is. Nothing is ever made there; it
+/// only lets the record say "no skills folder", and it lies in the app's own folder so no real folder is ever named.
+pub fn no_skills_stand_in(home: &Path, dest: &str) -> PathBuf {
+    home.join(format!("{dest}-no-skills"))
+}
+
 fn beside(root: &Path, name: &str) -> PathBuf {
     match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(name),
