@@ -862,6 +862,56 @@ fn an_empty_listing_is_confirmed_for_one_destination_at_a_time() {
     assert!(!codex.join("alpha").exists() && !codex.join("beta").exists(), "{ran:?}");
 }
 
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if entry.file_name() == name {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[test]
+fn an_agent_file_is_delivered_to_a_custom_folder_and_settled_there_on_its_own() {
+    let host = TestHost::new("cli-custom-agents");
+    let team = host.world.root.join("team").join("agents");
+    host.remote.put(REPO, "skills/review.agent.md", "review v1\n");
+    expect(&tss(&host, "source fx types agents=on"), 0, &["Saved."]);
+    expect(&tss_words(&host, &["destination", "add", "Team", "--agents", &team.display().to_string()]), 0, &["Team [custom-1]"]);
+    expect(&tss(&host, "destination custom-1 default agents=on"), 0, &["Agents: on by default"]);
+
+    let ran = tss(&host, "check");
+    expect(&ran, 0, &["[fx-agents] in Team [custom-1]: Up to date"]);
+    let copilot = find_file(&host.world.root.join("agents"), "review.agent.md").expect("Copilot got the agent");
+    let theirs = find_file(&team, "review.agent.md").expect("Team got the agent");
+    assert_eq!(std::fs::read_to_string(&copilot).unwrap(), "review v1\n");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "review v1\n");
+
+    // Only Team's copy is edited, and upstream then changes the file.
+    std::fs::write(&theirs, "mine, in Team\n").unwrap();
+    host.remote.put(REPO, "skills/review.agent.md", "review v2\n");
+    let ran = tss(&host, "check");
+    expect(&ran, 1, &["[fx-agents] in Team [custom-1]: Needs attention", "tss resolve fx-agents review.agent.md replace --destination custom-1"]);
+    assert_eq!(std::fs::read_to_string(&copilot).unwrap(), "review v2\n", "Copilot's copy keeps updating");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "mine, in Team\n");
+
+    host.remote.reset();
+    let ran = tss(&host, "status");
+    expect(&ran, 1, &["[fx-agents] in Team [custom-1]: Needs attention"]);
+    assert!(host.remote.log().is_empty(), "status asked GitHub: {:?}", host.remote.log());
+
+    let before = std::fs::read(&copilot).unwrap();
+    expect(&tss(&host, "resolve fx-agents review.agent.md replace --destination custom-1"), 0, &["Backup: "]);
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "review v2\n");
+    assert_eq!(std::fs::read(&copilot).unwrap(), before, "Copilot's copy is not touched");
+    expect(&tss(&host, "check"), 0, &["[fx-agents] in Team [custom-1]: Up to date"]);
+}
+
 #[test]
 fn destination_options_are_refused_where_they_mean_nothing() {
     let host = TestHost::new("cli-destination-options");

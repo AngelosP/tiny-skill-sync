@@ -34,6 +34,7 @@ struct Listing<'a> {
 /// Display rows can omit binary content and bytes that differ only in line endings.
 /// A choice must instead match the exact object and bytes read for the comparison.
 pub(super) struct FileReview {
+    dest: String,
     source: RepoConfig,
     name: String,
     binding: DestinationBinding,
@@ -72,7 +73,7 @@ impl Engine {
             return Err(local(problems.join("; ")));
         }
         let bound = s.state.binding_for(repo).map_err(local)?.cloned();
-        let dest = s.roots.path(repo.kind).map_err(local)?.to_owned();
+        let dest = s.roots.path_of(&s.dest, repo.kind).map_err(local)?.to_owned();
         let reference = RepoRef::of(repo).map_err(local)?;
         let record = s.state.loose_sources().get(&repo.id);
         let recorded = record.and_then(|r| r.recorded_source(&repo.id)).unwrap_or_else(|| repo.clone());
@@ -296,7 +297,7 @@ impl Engine {
                 let review = self.file_review.as_ref().filter(|r| r.source.id == repo.id && fold(&r.name) == fold(name));
                 let list = self.file_listing(s, repo, cancel)?;
                 let item = list.item(name, false)?;
-                if review.is_some_and(|r| r.source != *repo || r.binding != list.binding || r.desired.as_ref() != item.desired()) {
+                if review.is_some_and(|r| r.dest != s.dest || r.source != *repo || r.binding != list.binding || r.desired.as_ref() != item.desired()) {
                     return Err(local(STALE_REVIEW));
                 }
                 let file = item.desired().ok_or_else(|| local("this source no longer lists the file"))?;
@@ -342,7 +343,7 @@ impl Engine {
         if installed.is_none() && desired.is_none() {
             return Err(local("this file is not recorded or listed by this source"));
         }
-        let root = s.roots.path(repo.kind).map_err(local)?;
+        let root = s.roots.path_of(&s.dest, repo.kind).map_err(local)?;
         let binding = list.as_ref().map(|l| &l.binding).or_else(|| r.map(|r| r.binding())).ok_or_else(|| local("the destination is not bound"))?;
         let target = LeafTarget { source: repo, root, binding, other_claim: None };
         let name = leaf.map(|l| l.name.as_str()).or_else(|| desired.map(|f| f.path.as_str())).unwrap_or(name);
@@ -363,7 +364,8 @@ impl Engine {
         } else {
             vec![]
         };
-        let review = FileReview { source: repo.clone(), name: name.into(), binding: binding.clone(), desired: desired.cloned(), local: stamp };
+        let review =
+            FileReview { dest: s.dest.clone(), source: repo.clone(), name: name.into(), binding: binding.clone(), desired: desired.cloned(), local: stamp };
         Ok((DiffReport { on_github: desired.is_some(), here, files: diff::compare(theirs, ours) }, Some(review)))
     }
 }
@@ -398,6 +400,7 @@ impl Session {
             self.authorize().map_err(|e| failed(e.message))?;
             let root = binding.root().to_owned();
             let target = LeafTarget { source: &source, binding: &binding, root: &root, other_claim: None };
+            let who = if self.dest == crate::destination::COPILOT { String::new() } else { format!("{}: ", self.dest_name) };
             for name in names {
                 let text = match self.applier.recover_leaf(&mut self.state, target, &name) {
                     Ok(Applied::Done) => "finished the interrupted file change".into(),
@@ -408,7 +411,7 @@ impl Session {
                         format!("could not finish the interrupted file change: {e}")
                     }
                 };
-                self.notes.push(Note { repo: id.clone(), skill: name, text });
+                self.notes.push(Note { repo: id.clone(), skill: name, text: format!("{who}{text}") });
             }
         }
         Ok(())

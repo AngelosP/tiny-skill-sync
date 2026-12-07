@@ -1471,9 +1471,6 @@ fn check(
             // lane. A source with no skills lane confirms nothing, never another type's lane.
             let named = KINDS.into_iter().filter_map(|k| source.lanes.id(k)).find(|id| id.eq_ignore_ascii_case(query.trim()));
             let lane = named.or(source.lanes.id(SourceKind::Skills)).filter(|_| delete_all);
-            if confirm_destination.is_some() && lane.is_some_and(|id| cfg.find(id).is_some_and(|r| r.kind != SourceKind::Skills)) {
-                return Err(Fail::Usage("Only a Skills source has a copy in a destination other than Copilot.".into()));
-            }
             confirm = lane.is_some();
             Which::One(lane.unwrap_or(&source.id).to_owned())
         }
@@ -1568,20 +1565,21 @@ fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyR
         let Some(local) = report.of_destination(dest) else { continue };
         let mut board = Board::new();
         board.note_verify(&local, now);
-        for repo in cfg.repos().iter().filter(|r| r.kind == SourceKind::Skills) {
+        for repo in cfg.repos().iter().filter(|r| r.kind != SourceKind::Plugins) {
             if let Some(at) = engine.last_check_at(dest, &repo.id) {
                 board.note_last_check(&repo.id, at);
             }
             board.note_kept(&repo.id, &engine.kept_at(dest, &repo.id));
         }
         for view in board.views(&shown, now) {
-            let Some(source) = cfg.find_source(&view.id).filter(|s| s.lanes.id(SourceKind::Skills) == Some(view.id.as_str())) else { continue };
-            let delivered = cfg.delivers(&source.id, dest, SourceKind::Skills);
+            let Some(lane) = cfg.find(&view.id).filter(|r| r.kind != SourceKind::Plugins) else { continue };
+            let Some(source) = cfg.find_source(&lane.source) else { continue };
+            let delivered = cfg.delivers(&source.id, dest, lane.kind);
             if !delivered && view.skills.is_empty() {
                 continue;
             }
             gap(out);
-            copy_header(out, &view, dest, name);
+            copy_header(out, &view, lane.kind, dest, name);
             say!(out, "  Last check: {}.", view.last_check_text(now));
             if !delivered {
                 say!(out, "  This destination is off for this source; what is there is left as it is.");
@@ -1615,8 +1613,9 @@ fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report
         board.note_source_sync(&part, now, cfg);
         let views = board.views(&shown, now);
         for (copy, view) in part.repos.iter().filter_map(|c| views.iter().find(|v| v.id == c.repo_id).map(|v| (c, v))) {
+            let kind = cfg.find(&view.id).map_or(SourceKind::Skills, |r| r.kind);
             gap(out);
-            copy_header(out, view, &dest, &name);
+            copy_header(out, view, kind, &dest, &name);
             if matches!(copy.outcome, Outcome::Failed(_)) {
                 say!(out, "  Nothing is deleted there because a check failed.");
             }
@@ -1632,9 +1631,13 @@ fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report
     level
 }
 
-/// "alpha [fx] in Codex [codex]: Up to date": the heading of a source's copy in another destination.
-fn copy_header(out: &mut String, view: &RepoView, dest: &str, name: &str) {
+/// "alpha [fx] in Codex [codex]: Up to date": the heading of a source's copy in another destination. A type other
+/// than skills is named on a line of its own, as in Copilot's section.
+fn copy_header(out: &mut String, view: &RepoView, kind: SourceKind, dest: &str, name: &str) {
     say!(out, "{} [{}] in {} [{}]: {}", printable(&view.label), printable(&view.id), printable(name), printable(dest), view.status);
+    if kind != SourceKind::Skills {
+        say!(out, "  Type: {}.", kind.heading());
+    }
     if let Some(detail) = &view.detail {
         say!(out, "  {detail}");
     }
@@ -1648,9 +1651,6 @@ fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Res
     if !cfg.destinations.ids().iter().any(|id| id == dest) {
         let known = cfg.destinations.ids().join(", ");
         return Err(Fail::Usage(format!("there is no destination '{}'; the destinations are: {known}", printable(dest))));
-    }
-    if dest != crate::destination::COPILOT && repo.kind != SourceKind::Skills {
-        return Err(Fail::Usage("Only a Skills source has a copy in this destination.".into()));
     }
     // The engine checks `replace` against upstream itself. The other two only change a list, so a typo would be
     // recorded as it is: the name is checked here.

@@ -152,33 +152,55 @@ fn remote_failure(outcome: &Outcome) -> Option<&Failure> {
     }
 }
 
-/// Whether every other destination that receives `lane`'s skills records exactly the listing `tag`, so none of them has
-/// anything new to install. A destination that cannot be used in this call is skipped: a listing would not help it.
-fn copies_stand(s: &Session, lane: &RepoConfig, tag: &str) -> bool {
-    s.config
-        .extra_destinations(&lane.id, SourceKind::Skills)
-        .iter()
-        .all(|dest| s.blocked_reason(dest).is_some() || slot_tag(s, dest, lane).as_deref() == Some(tag))
+/// Whether the last complete listing held nothing of `lane`'s type, as this record knows it.
+fn listed_nothing_in(state: &State, lane: &RepoConfig) -> bool {
+    let unrecorded = || state.lane_poll(lane).is_some_and(|p| p.lists_nothing);
+    match lane.kind {
+        SourceKind::Skills => state.repo(&lane.id).is_some_and(|r| r.lists_nothing),
+        SourceKind::Plugins => state.plugin_sources().get(&lane.id).map_or_else(unrecorded, |r| r.poll.lists_nothing),
+        _ => state.loose_sources().get(&lane.id).map_or_else(unrecorded, |r| r.poll.lists_nothing),
+    }
 }
 
-/// The ETag a destination keeps for a skills lane, when that destination's copy could skip an unchanged listing: its
-/// record is for this source and holds no earlier-version search to carry on.
+/// The destinations other than Copilot that receive `lane`: Plugins are never copied anywhere else.
+fn copy_destinations(s: &Session, lane: &RepoConfig) -> Vec<String> {
+    if lane.kind == SourceKind::Plugins { Vec::new() } else { s.config.extra_destinations(&lane.source, lane.kind) }
+}
+
+/// Whether every other destination that receives `lane` records exactly the listing `tag`, so none of them has
+/// anything new to install. A destination that cannot be used in this call is skipped: a listing would not help it.
+fn copies_stand(s: &Session, lane: &RepoConfig, tag: &str) -> bool {
+    copy_destinations(s, lane).iter().all(|dest| s.blocked_reason(dest).is_some() || slot_tag(s, dest, lane).as_deref() == Some(tag))
+}
+
+/// The ETag a destination keeps for a lane, when that destination's copy could skip an unchanged listing: its record
+/// is for this source, its folder is as recorded and it holds no earlier-version search to carry on.
 fn slot_tag(s: &Session, dest: &str, lane: &RepoConfig) -> Option<String> {
-    let r = s.state_of(dest)?.repo(&lane.id)?;
+    let state = s.state_of(dest)?;
+    if !lane.kind.is_skills() {
+        return loose_tag(state, lane);
+    }
+    let r = state.repo(&lane.id)?;
     if !(r.source.is_empty() || r.source == source_key(lane)) || !r.searches.is_empty() {
         return None;
     }
     r.etag.clone()
 }
 
-/// What stopped a check of `lane`, as one entry per other destination that receives its skills: the same `outcome`
-/// for each, and a destination that cannot be used in this call says why.
-fn mirrored_copies(s: &Session, lane: &RepoConfig, outcome: &Outcome) -> Vec<CopyReport> {
-    if !lane.kind.is_skills() {
-        return Vec::new();
+/// The ETag a record keeps for an agents or instructions lane, unless the lane was recorded for another source or its
+/// destination no longer looks as it was.
+fn loose_tag(state: &State, lane: &RepoConfig) -> Option<String> {
+    match state.loose_sources().get(&lane.id) {
+        Some(r) if r.poll.source != source_key(lane) || r.binding().check_layout().is_err() => None,
+        Some(r) => r.poll.etag.clone(),
+        None => state.lane_poll(lane)?.etag.clone(),
     }
-    s.config
-        .extra_destinations(&lane.id, SourceKind::Skills)
+}
+
+/// What stopped a check of `lane`, as one entry per other destination that receives it: the same `outcome` for each,
+/// and a destination that cannot be used in this call says why.
+fn mirrored_copies(s: &Session, lane: &RepoConfig, outcome: &Outcome) -> Vec<CopyReport> {
+    copy_destinations(s, lane)
         .into_iter()
         .map(|dest| {
             let name = s.config.destinations.name_of(&dest).unwrap_or_else(|| dest.clone());
@@ -205,13 +227,7 @@ impl Engine {
                     if !(r.source.is_empty() || r.source == source_key(lane)) {
                         return None;
                     }
-                    let tag = r.etag.clone()?;
-                    // Every other destination that receives this lane must stand on the same listing. A destination
-                    // that was just turned on has no record, so it forces a full listing and gets its copies.
-                    if !copies_stand(s, lane, &tag) {
-                        return None;
-                    }
-                    tag
+                    r.etag.clone()?
                 }
                 SourceKind::Plugins => {
                     // A retry, or saved attention whose rows this process no longer holds, needs a listing. An explicit
@@ -232,12 +248,13 @@ impl Engine {
                         }
                     }
                 }
-                _ => match s.state.loose_sources().get(&lane.id) {
-                    Some(r) if r.poll.source != source_key(lane) || r.binding().check_layout().is_err() => return None,
-                    Some(r) => r.poll.etag.clone()?,
-                    None => s.state.lane_poll(lane)?.etag.clone()?,
-                },
+                _ => loose_tag(&s.state, lane)?,
             };
+            // Every other destination that receives this lane must stand on the same listing. A destination that was
+            // just turned on has no record, so it forces a full listing and gets its copies.
+            if !copies_stand(s, lane, &tag) {
+                return None;
+            }
             if shared.as_ref().is_some_and(|t| *t != tag) {
                 return None;
             }
@@ -261,7 +278,7 @@ impl Engine {
                 }
                 report.copies = mirrored_copies(s, lane, &Outcome::Unchanged);
                 for copy in report.copies.iter_mut().filter(|c| !matches!(c.outcome, Outcome::Failed(_))) {
-                    copy.lists_nothing = s.state_of(&copy.destination).and_then(|st| st.repo(&lane.id)).is_some_and(|r| r.lists_nothing);
+                    copy.lists_nothing = s.state_of(&copy.destination).is_some_and(|st| listed_nothing_in(st, lane));
                     if !opts.dry_run {
                         let now = self.now();
                         s.at(&copy.destination, |s| s.touch_check(&lane.id, now));
@@ -273,12 +290,7 @@ impl Engine {
     }
 
     fn listed_nothing(&self, s: &Session, lane: &RepoConfig) -> bool {
-        let unrecorded = || s.state.lane_poll(lane).is_some_and(|p| p.lists_nothing);
-        match lane.kind {
-            SourceKind::Skills => s.state.repo(&lane.id).is_some_and(|r| r.lists_nothing),
-            SourceKind::Plugins => s.state.plugin_sources().get(&lane.id).map_or_else(unrecorded, |r| r.poll.lists_nothing),
-            _ => s.state.loose_sources().get(&lane.id).map_or_else(unrecorded, |r| r.poll.lists_nothing),
-        }
+        listed_nothing_in(&s.state, lane)
     }
 
     /// Lists the branch root once for `lanes` (the source's skills, agents, instructions and plugins lanes that are on,
@@ -403,7 +415,11 @@ impl Engine {
                     report
                 }
                 SourceKind::Plugins => self.sync_plugin_lane(s, lane, &lane_opts, request, &root, &mut resolved, cancel),
-                _ => self.sync_files(s, lane, &lane_opts, cancel, &root),
+                _ => {
+                    let mut report = self.sync_files(s, lane, &lane_opts, cancel, &root);
+                    report.copies = self.sync_copies(s, lane, opts, for_lane, cancel, &root, head.clone(), &report.outcome);
+                    report
+                }
             };
             let copy_outcomes = report.copies.iter().map(|c| &c.outcome);
             if matches!(report.outcome, Outcome::Cancelled) || copy_outcomes.clone().any(|o| matches!(o, Outcome::Cancelled)) {
@@ -439,7 +455,7 @@ impl Engine {
             other => remote_failure(other).map(|f| Outcome::Failed(f.clone())),
         };
         let mut copies = Vec::new();
-        for dest in s.config.extra_destinations(&lane.id, SourceKind::Skills) {
+        for dest in copy_destinations(s, lane) {
             let name = s.config.destinations.name_of(&dest).unwrap_or_else(|| dest.clone());
             if let Some(why) = s.blocked_reason(&dest) {
                 copies.push(CopyReport::local_failure(&dest, &name, why));
@@ -450,7 +466,10 @@ impl Engine {
                 continue;
             }
             let copy_opts = SyncOptions { confirm_mass_delete: confirmed_here && opts.confirm_destination.as_deref() == Some(dest.as_str()), ..opts.clone() };
-            let Some(report) = s.at(&dest, |s| self.sync_skills_lane(s, lane, &copy_opts, cancel, root, head.clone())) else {
+            let Some(report) = s.at(&dest, |s| match lane.kind {
+                SourceKind::Skills => self.sync_skills_lane(s, lane, &copy_opts, cancel, root, head.clone()),
+                _ => self.sync_files(s, lane, &copy_opts, cancel, root),
+            }) else {
                 copies.push(CopyReport::local_failure(&dest, &name, "its record could not be used"));
                 continue;
             };

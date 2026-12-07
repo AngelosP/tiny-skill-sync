@@ -78,14 +78,30 @@ impl Roots {
         Ok(())
     }
 
-    /// Takes the skills folder and work folder of a destination other than Copilot, together or not at all.
-    pub(super) fn add_destination(&mut self, dest: &str, root: PathBuf, work: PathBuf) -> Result<(), String> {
+    /// Takes every folder of a destination other than Copilot, together or not at all: its skills folder and skills work
+    /// folder when it has a skills folder, and for each agents or instructions folder that folder and the leaf work
+    /// folder beside it.
+    pub(super) fn add_destination(&mut self, dest: &str, skills: Option<(PathBuf, PathBuf)>, files: &[(SourceKind, PathBuf, PathBuf)]) -> Result<(), String> {
         let before = self.locations.len();
-        let result = self.add_for(dest, root, Role::Destination(SourceKind::Skills)).and_then(|()| self.add_for(dest, work, Role::SkillWork));
+        let mut result = Ok(());
+        if let Some((root, work)) = skills {
+            result = self.add_for(dest, root, Role::Destination(SourceKind::Skills)).and_then(|()| self.add_for(dest, work, Role::SkillWork));
+        }
+        for (kind, root, work) in files {
+            if result.is_err() {
+                break;
+            }
+            result = self.add_for(dest, root.clone(), Role::Destination(*kind)).and_then(|()| self.add_for(dest, work.clone(), Role::LeafWork));
+        }
         if result.is_err() {
             self.locations.truncate(before);
         }
         result
+    }
+
+    /// Gives up the folders of a destination that turned out to be unusable. What its record still names stays held.
+    pub(super) fn release(&mut self, dest: &str) {
+        self.locations.retain(|l| l.owner != dest || l.role == Role::Recorded);
     }
 
     /// Holds a folder a destination's record still names, so no other destination can be pointed at it. Fails when a
@@ -103,10 +119,18 @@ impl Roots {
             .ok_or_else(|| format!("no destination for {kind:?}"))
     }
 
-    pub(super) fn validate_state(&self, state: &State, cfg: &Config) -> Result<(), String> {
+    /// Checks the records of `dest` against where its folders are now. Copilot's are checked for every lane; another
+    /// destination's only for the lanes it receives (a lane that is off there keeps its records as they are).
+    pub(super) fn validate_state(&self, dest: &str, state: &State, cfg: &Config) -> Result<(), String> {
+        let copilot = dest == crate::destination::COPILOT;
         for s in cfg.repos() {
             if s.kind == SourceKind::Plugins {
-                state.check_plugin_id(&s.id)?;
+                if copilot {
+                    state.check_plugin_id(&s.id)?;
+                }
+                continue;
+            }
+            if !copilot && !(s.kind != SourceKind::Skills && cfg.delivers(&s.source, dest, s.kind)) {
                 continue;
             }
             // Let pending work settle at its persisted destination before today's settings can
@@ -115,7 +139,7 @@ impl Roots {
                 continue;
             }
             if let Some(binding) = state.binding_for(s)? {
-                let root = self.path(s.kind)?;
+                let root = self.path_of(dest, s.kind)?;
                 if !same_win_name(&root.to_string_lossy(), &binding.root().to_string_lossy()) {
                     return Err(format!("source '{}' is bound to another destination root", s.id));
                 }
@@ -123,9 +147,8 @@ impl Roots {
         }
         for r in state.loose_sources().values() {
             for loc in &self.locations {
-                if loc.role != Role::Destination(r.binding().kind())
-                    && (overlap(r.binding().root(), &loc.path) || loc.addresses.iter().any(|(id, _)| Some(*id) == r.directory_id))
-                {
+                let own = loc.owner == dest && (loc.role == Role::Destination(r.binding().kind()) || loc.role == Role::Recorded);
+                if !own && (overlap(r.binding().root(), &loc.path) || loc.addresses.iter().any(|(id, _)| Some(*id) == r.directory_id)) {
                     return Err(format!("{} overlaps a recorded file destination", loc.path.display()));
                 }
             }
