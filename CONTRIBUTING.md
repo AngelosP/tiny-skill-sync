@@ -371,6 +371,11 @@ passes on its first run is not yet proof that it tests anything. Check it with d
    saved copy back, give the file the current time afterwards (`(Get-Item FILE).LastWriteTime = Get-Date`): a copy
    keeps the saved copy's older time, so cargo does not rebuild, and the next test run still runs the bug.
 
+To leave a shared checkout untouched, try the mutants in a temporary worktree
+(`git worktree add --detach $env:TEMP\tss-mutants HEAD`) and copy the build into it first
+(`robocopy target\debug $env:TEMP\tss-mutants\target\debug /E /XD incremental`, about 1 GB in a few seconds), so only
+this crate rebuilds. Remove it afterwards with `git worktree remove --force $env:TEMP\tss-mutants`.
+
 This has been done for `apply`, the engine, the downtime tests, the board, the HTTP layer and the command line, the
 start at sign-in (`app`), the preview of a skill's files (the engine and the window's page), and for the `places`
 scenario (a wrong default skills folder stops it before the app writes anything).
