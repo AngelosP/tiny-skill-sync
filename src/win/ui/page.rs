@@ -5,13 +5,12 @@
 //! hide what is around it. Which repository, skill or file a control is for is said by its id (see [`hit`]), never by
 //! its text.
 
-#[allow(dead_code, reason = "the destination settings and action entry points are wired separately")]
 pub mod destinations;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use destinations::{DestinationView, MAX_DESTINATIONS, SourceDestinations};
+use destinations::{MAX_DESTINATIONS, SourceDestinations};
 
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
@@ -23,6 +22,7 @@ use crate::app::{DraftStage, SourceDraft, duplicate_source_message, preview_sync
 use crate::autostart::{Startup, Via};
 use crate::board::{self, Action, Board, CopyRow, KindView, Level, Row, SourceView, ago, repo_name};
 use crate::config::{Config, RepoConfig, UpdateInterval, UpdatePrefs, UpdateTiming};
+use crate::destination::DestinationInfo;
 use crate::diff::{Body, FileChange, Presence, Row as Line, TextDiff};
 use crate::engine::DiffReport;
 use crate::interval::{Interval, UnixSecs};
@@ -136,7 +136,7 @@ pub mod id {
     pub const DEST_BACK: i32 = 435;
     pub const DEST_HEADING: i32 = 436;
     pub const DEST_TEXT: i32 = 437;
-    pub const DEST_DEFAULT: i32 = 438;
+    // 438 reserved: removed the destination-wide default switch.
     /// Plus the type index, in destination Settings.
     pub const DEST_KIND: i32 = 439;
     pub const DEST_FOLDERS_HEADING: i32 = 443;
@@ -147,10 +147,11 @@ pub mod id {
     pub const SOURCE_DEST_HEADING: i32 = 448;
     pub const SOURCE_DEST_RESET: i32 = 449;
     pub const SOURCE_DEST_TEXT: i32 = 450;
-    pub const SOURCE_DEST_SYNC: i32 = 451;
+    // 451 reserved: removed the destination-wide source choice.
     /// Plus the type index, in a source's destination detail card.
     pub const SOURCE_DEST_KIND: i32 = 452;
     pub const DESTINATIONS_COUNT: i32 = 456;
+    pub const REMOVE_DESTINATION: i32 = 457;
     pub const SECTION_WHAT: i32 = 470;
     pub const SECTION_KIND: i32 = 471;
     pub const SECTION_NEVER: i32 = 475;
@@ -244,7 +245,6 @@ pub enum Page {
     Add,
     Activity,
     Settings,
-    #[allow(dead_code, reason = "the window selects this page in the wiring leg")]
     Destination(String),
 }
 
@@ -272,7 +272,9 @@ pub fn settle(shown: Option<Page>, sources: &[SourceView], cfg: &Config) -> Opti
     let source_of = |id: &str| cfg.find_source(id).map(|s| s.id.as_str()).filter(|sid| sources.iter().any(|v| v.id == *sid));
     match shown {
         Some(Page::Repo(id)) if source_of(&id).is_some() => source_of(&id).map(|sid| Page::Repo(sid.to_string())),
-        Some(page @ (Page::Activity | Page::Settings | Page::Destination(_) | Page::Add)) => Some(page),
+        Some(Page::Destination(id)) if cfg.destinations.name_of(&id).is_some() => Some(Page::Destination(id)),
+        Some(Page::Destination(_)) => Some(Page::Settings),
+        Some(page @ (Page::Activity | Page::Settings | Page::Add)) => Some(page),
         _ => sources.iter().find(|v| v.enabled && v.level >= Level::Attention).or(sources.first()).map(|v| Page::Repo(v.id.clone())),
     }
 }
@@ -840,6 +842,7 @@ pub struct PreviewPage<'a> {
 }
 
 /// Render an unsaved location. The draft's settings are authoritative; its preview contributes only remote facts and GitHub paths.
+#[cfg(test)]
 pub fn source_preview(p: &PreviewPage, w: i32, fit: Fit) -> Surface {
     source_preview_with_destinations(p, &SourceDestinations::default(), w, fit)
 }
@@ -1178,6 +1181,7 @@ pub(super) fn can_check(source: &SourceConfig, global: &GlobalSettings) -> bool 
     source.enabled && KINDS.iter().any(|&kind| source.lanes.id(kind).is_some() && types.enabled(kind))
 }
 
+#[cfg(test)]
 pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
     source_page_with_destinations(p, &SourceDestinations::default(), w, fit)
 }
@@ -1926,16 +1930,12 @@ pub fn token_text(saved: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn settings_page(p: &SettingsPage, w: i32, fit: Fit) -> Surface {
-    settings_with_catalogue(p, None, w, fit)
+    settings_page_with_destinations(p, &[], w, fit)
 }
 
-#[allow(dead_code, reason = "the window supplies the destination catalogue in the wiring leg")]
-pub fn settings_page_with_destinations(p: &SettingsPage, catalogue: &[DestinationView], w: i32, fit: Fit) -> Surface {
-    settings_with_catalogue(p, Some(catalogue), w, fit)
-}
-
-fn settings_with_catalogue(p: &SettingsPage, catalogue: Option<&[DestinationView]>, w: i32, fit: Fit) -> Surface {
+pub fn settings_page_with_destinations(p: &SettingsPage, catalogue: &[DestinationInfo], w: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
     let (x, cw) = (PAD_X, w - 2 * PAD_X);
     let mut y = o.head(w, "Settings", "Changes are saved as soon as you make them.");
@@ -1987,7 +1987,7 @@ pub fn ignored_text(names: &[String]) -> String {
 }
 
 /// What every source syncs unless it says otherwise: the four types, repository-specific items and ignored folders.
-fn sources_settings(o: &mut Out, g: &GlobalSettings, catalogue: Option<&[DestinationView]>, x: i32, mut y: i32, cw: i32) -> i32 {
+fn sources_settings(o: &mut Out, g: &GlobalSettings, catalogue: &[DestinationInfo], x: i32, mut y: i32, cw: i32) -> i32 {
     o.label(id::SOURCES_HEADING, [x, y, cw, 28], "Sources", Font::Title, Role::Text);
     y += 28 + 8;
     for (i, kind) in KINDS.into_iter().enumerate() {
@@ -1996,7 +1996,7 @@ fn sources_settings(o: &mut Out, g: &GlobalSettings, catalogue: Option<&[Destina
         let desc = Desc::Text(0, format!("{} A source can turn this on or off for itself.", kind_text(kind)));
         y = setting(o, x, y, cw, kind_glyph(kind), &text, desc, vec![switch]) + GAP;
     }
-    if let Some(catalogue) = catalogue.filter(|c| !c.is_empty()) {
+    if !catalogue.is_empty() {
         y = destinations::settings_list(o, catalogue, [x, y, cw]) + GAP;
     }
     let title = "Include repo-specific skills and agents";
@@ -3159,50 +3159,17 @@ pub(super) mod tests {
         assert!(over.is_empty(), "controls overlap:\n{}", over.join("\n"));
     }
 
-    fn destination_fixture() -> [DestinationView; 5] {
-        let available = |folder: &str, default_on| KindCap::Available { folder: folder.into(), default_on };
-        let unavailable = |reason: &str| KindCap::Unavailable { reason: reason.into() };
-        let copilot = DestinationView {
-            id: "app-1".into(),
-            name: "Copilot".into(),
-            custom: false,
-            default_on: true,
-            kinds: [
-                available(r"C:\isolated\skills", true),
-                available(r"C:\isolated\agents", true),
-                available(r"C:\isolated\instructions", true),
-                available("", true),
-            ],
-            folders_editable: false,
-        };
-        let skills_only = |id: &str, name: &str| DestinationView {
-            id: id.into(),
-            name: name.into(),
-            custom: false,
-            default_on: false,
-            kinds: [available(r"C:\isolated\other-skills", false), unavailable("Not supported"), unavailable("Not supported"), unavailable("Not supported")],
-            folders_editable: false,
-        };
-        let custom = DestinationView {
-            id: "team-9".into(),
-            name: "Team library".into(),
-            custom: true,
-            default_on: false,
-            kinds: [
-                available(r"D:\team\skills", false),
-                unavailable("No folder chosen"),
-                available(r"D:\team\instructions", true),
-                unavailable("Requires an app installer"),
-            ],
-            folders_editable: true,
-        };
-        let empty =
-            DestinationView { id: "team-8".into(), name: "Lab".into(), kinds: std::array::from_fn(|_| unavailable("No folder chosen")), ..custom.clone() };
-        [copilot, skills_only("app-2", "Claude Code"), skills_only("app-3", "Codex"), custom, empty]
+    fn destination_fixture() -> Config {
+        let mut cfg = Config::from_lanes(vec![RepoConfig { id: "a".into(), repo: "o/a".into(), ..RepoConfig::default() }]);
+        let id = cfg.add_custom_destination("Team library").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(r"D:\team\skills")).unwrap();
+        cfg.add_custom_destination("Lab").unwrap();
+        cfg
     }
 
-    fn source_destination_fixture() -> [SourceDestinationView; 5] {
-        destination_fixture().map(|dest| SourceDestinationView { dest, use_override: None, kind_override: [None; 4] })
+    fn source_destination_fixture<'a>(cfg: &Config, catalogue: &'a [DestinationInfo]) -> Vec<SourceDestinationView<'a>> {
+        let source = cfg.find_source("a").unwrap();
+        catalogue.iter().map(|dest| SourceDestinationView::saved(dest, cfg, source)).collect()
     }
 
     fn assert_unique_ids(s: &Surface) {
@@ -3213,84 +3180,114 @@ pub(super) mod tests {
                 Hit::Destination(n) => assert_eq!(destination_row_id(n), Some(i.id)),
                 Hit::SourceDestination(n) => assert_eq!(source_destination_row_id(n), Some(i.id)),
                 Hit::Skill(n, Part::Copy) => assert_eq!(skill_id(n, id::COPY_PART), i.id),
-                Hit::Other(n) if (id::DESTINATIONS_HEADING..=id::DESTINATIONS_COUNT).contains(&i.id) => assert_eq!(n, i.id),
-                other => assert!(!(id::DESTINATIONS_HEADING..=id::DESTINATIONS_COUNT).contains(&i.id), "misdecoded as {other:?}"),
+                Hit::Other(n) if (id::DESTINATIONS_HEADING..=id::REMOVE_DESTINATION).contains(&i.id) => assert_eq!(n, i.id),
+                other => assert!(!(id::DESTINATIONS_HEADING..=id::REMOVE_DESTINATION).contains(&i.id), "misdecoded as {other:?}"),
             }
         }
     }
 
     #[test]
-    fn settings_destination_rows_are_readable_and_resolve_to_the_rendered_catalogue() {
-        let [copilot, claude, codex, team, lab] = destination_fixture();
-        let catalogue = [team, copilot, claude, lab, codex];
+    fn settings_destination_rows_use_the_real_catalogue_order() {
+        let catalogue = destination_fixture().destination_list();
         let input = settings(Ok(&Startup::Off));
         for w in [344, 900] {
             let s = settings_page_with_destinations(&input, &catalogue, w, &fit);
             fits_in(&s, w);
             assert_unique_ids(&s);
             let expected = [
-                "Copilot\nSkills, agents, instructions, plugins\nOn by default",
+                "Copilot\nSkills, agents, instructions and plugins\nFollows type switches",
                 "Claude Code\nSkills\nOff by default",
                 "Codex\nSkills\nOff by default",
-                "Team library (Custom)\nSkills and instructions\nOff by default",
+                "Team library (Custom)\nSkills\nOff by default",
                 "Lab (Custom)\nNo folders chosen\nOff by default",
             ];
             for (n, text) in expected.into_iter().enumerate() {
                 let row = item(&s, destination_row_id(n).unwrap());
                 assert_eq!(row.text, text);
                 assert!(row.focusable());
-                let Hit::Destination(index) = hit(row.id) else { panic!("not a destination") };
-                assert!(matches!(&row.look, Look::DestinationRow { destination_id, .. } if destination_id == &destination_at(&catalogue, index).unwrap().id));
+                assert!(matches!(&row.look, Look::DestinationRow { destination_id, .. } if destination_id == &catalogue[n].id));
             }
-            let heading = item(&s, id::DESTINATIONS_HEADING);
-            assert_eq!(heading.at[1], item(&s, id::ADD_DESTINATION).at[1]);
-            assert!(heading.at[1] > item(&s, id::GLOBAL_TYPE + 3).at[1]);
-            let legacy = settings_page(&input, w, &fit);
-            assert_eq!(settings_page_with_destinations(&input, &[], w, &fit), legacy);
-            assert_eq!(item(&legacy, id::GLOBAL_TYPE + 3), item(&s, id::GLOBAL_TYPE + 3));
+            let add = item(&s, id::ADD_DESTINATION);
+            assert_eq!(add.text, "Add custom destination…");
+            assert!(item(&s, id::DESTINATIONS_HEADING).at[1] > item(&s, id::GLOBAL_TYPE + 3).at[1]);
+            assert_eq!(item(&settings_page(&input, w, &fit), id::GLOBAL_TYPE + 3), item(&s, id::GLOBAL_TYPE + 3));
         }
-        let mut reordered = catalogue;
-        reordered.swap(0, 3);
-        let panel = settings_page_with_destinations(&input, &reordered, 900, &fit);
-        let row_id = destination_row_id(3).unwrap();
-        assert!(item(&panel, row_id).text.starts_with("Lab (Custom)\n"));
-        let Hit::Destination(index) = hit(row_id) else { panic!("not a destination") };
-        let shown = destination_at(&reordered, index).unwrap();
-        assert_eq!(destination_default_edit(id::DEST_DEFAULT, true, shown), Some(DestinationDefaultEdit::Use("team-8".into(), true)));
     }
 
     #[test]
     fn destination_settings_only_offers_controls_for_supported_types() {
-        let [_, _, codex, mut custom, _] = destination_fixture();
-        custom.kinds[3] = KindCap::Available { default_on: true, folder: r"D:\team\plugins".into() };
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let (copilot, codex, custom) = (&catalogue[0], &catalogue[2], &catalogue[3]);
         for w in [344, 900] {
-            let s = destination_page(&codex, w, &fit);
+            let s = destination_page(copilot, w, &fit);
+            assert!(item(&s, id::DEST_TEXT).text.contains("receives every type turned on under What to sync"));
+            assert!(s.items.iter().all(|i| !i.focusable() || i.id == id::DEST_BACK));
+            assert_eq!(destination_default_edit(id::DEST_KIND, true, copilot), None);
+            let s = destination_page(codex, w, &fit);
             fits_in(&s, w);
             assert_unique_ids(&s);
-            assert_eq!(item(&s, id::DEST_DEFAULT).text, "Use Codex by default: Off");
+            assert!(s.items.iter().all(|i| ![438, id::DEST_FOLDERS, id::REMOVE_DESTINATION].contains(&i.id)));
             assert!(matches!(item(&s, id::DEST_KIND).look, Look::Toggle { on: false }));
             for (i, name) in ["Agents", "Instructions", "Plugins"].into_iter().enumerate() {
                 let plain = item(&s, id::DEST_KIND + 1 + i as i32);
-                assert!(matches!(plain.look, Look::Text { .. }) && !plain.focusable());
-                assert_eq!(plain.text, format!("{name} — Not supported"));
-                assert_eq!(destination_default_edit(plain.id, true, &codex), None);
+                assert_eq!(plain.text, format!("{name} — Not available"));
+                assert!(!plain.focusable());
+                assert_eq!(destination_default_edit(plain.id, true, codex), None);
             }
-            assert_eq!(destination_default_edit(id::DEST_KIND, true, &codex), Some(DestinationDefaultEdit::Kind("app-3".into(), SourceKind::Skills, true)));
-            assert_eq!(item(&s, id::DEST_FOLDERS_TEXT).text, r"Skills: C:\isolated\other-skills");
-            assert!(s.items.iter().all(|i| i.id != id::DEST_FOLDERS));
-            let s = destination_page(&custom, w, &fit);
+            let s = destination_page(custom, w, &fit);
             fits_in(&s, w);
             assert_unique_ids(&s);
+            assert!(item(&s, id::DEST_KIND).focusable());
+            assert!(!item(&s, id::DEST_KIND + 1).focusable());
+            assert!(!item(&s, id::DEST_KIND + 2).focusable());
             assert_eq!(item(&s, id::DEST_FOLDERS).text, "Folders…");
+            assert_eq!(item(&s, id::REMOVE_DESTINATION).text, "Remove destination");
             let plugin = item(&s, id::DEST_KIND + 3);
             assert_eq!(plugin.text, "Plugins — Requires an app installer");
             assert!(!plugin.focusable());
-            assert_eq!(destination_default_edit(plugin.id, true, &custom), None);
+            assert_eq!(destination_default_edit(plugin.id, true, custom), None);
         }
-        let page = Page::Destination(codex.id);
-        assert_eq!(settle(Some(page.clone()), &[], &Config::from_lanes(vec![])), Some(page.clone()));
+        let page = Page::Destination(codex.id.clone());
+        assert_eq!(settle(Some(page.clone()), &[], &cfg), Some(page.clone()));
         let s = nav(&[], &page, 250, 500, &fit);
         assert!(matches!(item(&s, id::NAV_SETTINGS).look, Look::Nav { selected: true, .. }));
+    }
+
+    #[test]
+    fn changing_codex_skills_queues_only_that_settings_default() {
+        use crate::app::App;
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let codex = &catalogue[2];
+        let mut expected = cfg.clone();
+        expected.set_destination_default("codex", SourceKind::Skills, Some(true)).unwrap();
+        let mut app = App::new(cfg.clone(), "unused".into());
+        let edit = destination_default_edit(id::DEST_KIND, true, codex).unwrap();
+        assert_eq!(app.edit_destinations(|cfg| edit.apply(cfg)), Ok(true));
+        let order = app.next_order().unwrap();
+        let [saved] = order.config_saves.as_slice() else { panic!("one settings edit") };
+        assert_eq!(saved.before, cfg);
+        assert_eq!(saved.after, expected);
+    }
+
+    #[test]
+    fn destination_back_restores_the_same_row_after_reordering() {
+        let mut cfg = destination_fixture();
+        let page = Page::Destination("custom-2".into());
+        let settings_back = DestinationBack::from_page(Some(&page), None).unwrap();
+        let preview_back = DestinationBack::from_page(Some(&Page::Add), Some("custom-2")).unwrap();
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), destination_row_id(4));
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), source_destination_row_id(4));
+        cfg.remove_custom_destination("custom-1").unwrap();
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), destination_row_id(3));
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), source_destination_row_id(3));
+        assert!(matches!(preview_back, DestinationBack::ToSource(_)));
+        assert_eq!(DestinationBack::from_page(Some(&Page::Add), None), None);
+        cfg.remove_custom_destination("custom-2").unwrap();
+        assert_eq!(settle(Some(page), &[], &cfg), Some(Page::Settings));
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), None);
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), None);
     }
 
     fn source_with_destination_fixture(destinations: &SourceDestinations, open: bool, rows: Vec<Row>, w: i32) -> Surface {
@@ -3314,94 +3311,80 @@ pub(super) mod tests {
 
     #[test]
     fn source_destination_card_explains_inheritance_and_counts_overrides() {
-        let mut catalogue = source_destination_fixture();
-        catalogue[3].dest.default_on = true;
-        catalogue[3].kind_override[0] = Some(true);
-        let data = SourceDestinations { catalogue: &catalogue, ..SourceDestinations::default() };
+        let mut cfg = destination_fixture();
+        cfg.set_source_route("a", "custom-1", SourceKind::Skills, Some(true)).unwrap();
+        let catalogue = cfg.destination_list();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let data = SourceDestinations { catalogue: &views, ..SourceDestinations::default() };
         for w in [344, 900] {
             let closed = source_with_destination_fixture(&data, false, vec![], w);
             let header = item(&closed, id::SECTION_WHAT);
             assert!(header.text.ends_with("2 destinations · 1 override"));
-            assert!(matches!(&header.look, Look::Section { summary: Some(s), .. } if s == "2 destinations · 1 override"));
             let open = source_with_destination_fixture(&data, true, vec![], w);
             fits_in(&open, w);
             assert_unique_ids(&open);
             assert_eq!(item(&open, id::DESTINATIONS_COUNT).text, "2 destinations in use");
-            let codex = item(&open, source_destination_row_id(2).unwrap());
-            assert_eq!(codex.text, "Codex\nNot used for this source\nDefault (Off)");
-            assert!(matches!(codex.look, Look::DestinationRow { overridden: false, .. }));
-            let row = item(&open, source_destination_row_id(3).unwrap());
-            assert_eq!(row.text, "Team library (Custom)\nSkills are off in Settings, on for this source. Instructions follow Settings.\nSkills on here");
+            let copilot = item(&open, id::SOURCE_DEST_ROW);
+            assert!(copilot.text.contains("Follows the type switches"));
+            assert!(!copilot.focusable());
+            let codex = item(&open, id::SOURCE_DEST_ROW + 2);
+            assert_eq!(codex.text, "Codex\nNot used for this source\nFollows Settings");
+            let row = item(&open, id::SOURCE_DEST_ROW + 3);
+            assert_eq!(row.text, "Team library (Custom)\nSkills are off in Settings, on for this source.\nSkills on here");
             assert!(matches!(row.look, Look::DestinationRow { overridden: true, .. }));
             let old = source_with_destination_fixture(&SourceDestinations::default(), true, vec![], w);
             for n in [id::SOURCE_TYPE, id::REPO_ITEMS, id::FOLDER_RULES, id::KIND_SWITCH] {
                 assert_eq!(item(&open, n).text, item(&old, n).text, "existing control {n}");
             }
         }
-        let mut catalogue = source_destination_fixture();
-        let collapsed = |catalogue: &[SourceDestinationView]| {
-            let view = SourceDestinations { catalogue, ..SourceDestinations::default() };
-            item(&source_with_destination_fixture(&view, false, vec![], 550), id::SECTION_WHAT).text.clone()
-        };
-        catalogue[2].use_override = Some(false);
-        assert!(collapsed(&catalogue).ends_with("1 destination · 1 override"));
-        catalogue[2].use_override = None;
-        catalogue[2].dest.default_on = true;
-        assert!(collapsed(&catalogue).ends_with("2 destinations · 0 overrides"));
+        cfg.edit(|sources, _| sources[0].set_type(SourceKind::Skills, Some(false)));
+        let gated = source_destination_fixture(&cfg, &catalogue);
+        assert!(!gated[0].uses_kind(SourceKind::Skills) && !gated[3].uses_kind(SourceKind::Skills), "type switches gate every destination");
     }
 
     #[test]
     fn source_destination_detail_limits_edits_to_the_open_destination() {
-        let mut catalogue = source_destination_fixture();
-        let render = |catalogue: &[SourceDestinationView]| {
-            let view = SourceDestinations { catalogue, open_destination: Some("app-3"), ..SourceDestinations::default() };
+        use crate::app::SourceRouteEdit;
+        let mut cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let render = |views: &[SourceDestinationView]| {
+            let view = SourceDestinations { catalogue: views, open_destination: Some("codex"), ..SourceDestinations::default() };
             source_with_destination_fixture(&view, true, vec![], 344)
         };
-        let off = render(&catalogue);
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let off = render(&views);
         fits_in(&off, 344);
         assert_unique_ids(&off);
         assert_eq!(item(&off, id::SOURCE_DEST_HEADING).text, "Codex");
-        assert_eq!(item(&off, id::SOURCE_DEST_SYNC).text, "Sync to this destination\nDefault (Off)");
-        assert!(!item(&off, id::SOURCE_DEST_KIND).enabled);
+        assert!(off.items.iter().all(|i| i.id != 451));
+        assert!(item(&off, id::SOURCE_DEST_KIND).enabled, "no master switch gates the choice");
         let n = id::SOURCE_DEST_RESET;
         assert!(!item(&off, n).enabled);
-        assert_eq!(source_destination_edit(n, None, &catalogue[2]), None);
-        assert_eq!(source_destination_edit(id::SOURCE_DEST_KIND, Some("On"), &catalogue[2]), None);
-        assert_eq!(source_destination_edit(id::SOURCE_DEST_SYNC, Some("On"), &catalogue[2]), Some(SourceDestinationEdit::Use("app-3".into(), Some(true))));
-        assert_eq!(source_destination_edit(id::SOURCE_DEST_SYNC, Some("Default (On)"), &catalogue[2]), None);
+        assert_eq!(source_destination_edit(n, None, &views[2]), None);
+        assert_eq!(source_destination_edit(id::SOURCE_DEST_KIND, Some("On"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, Some(true))));
+        assert_eq!(source_destination_edit(id::SOURCE_DEST_KIND, Some("On"), &views[0]), None);
 
-        catalogue[2].use_override = Some(true);
-        catalogue.swap(0, 2);
-        let on = render(&catalogue);
+        cfg.set_source_route("a", "codex", SourceKind::Skills, Some(true)).unwrap();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let on = render(&views);
         assert!(item(&on, n).enabled);
-        assert_eq!(source_destination_edit(n, None, &catalogue[0]), Some(SourceDestinationEdit::Reset("app-3".into())));
+        assert_eq!(source_destination_edit(n, None, &views[2]), Some(SourceRouteEdit::Reset));
         let skills = item(&on, id::SOURCE_DEST_KIND);
-        assert!(skills.enabled);
-        assert_eq!(skills.text, "Skills. Settings default: Off\nDefault (Off)");
+        assert_eq!(skills.text, "Skills. Off in Settings, on for this source\nOn");
         assert!(matches!(&skills.look, Look::Combo { items } if items == &["Default (Off)", "On", "Off"]));
-        assert_eq!(
-            source_destination_edit(skills.id, Some("Default (Off)"), &catalogue[0]),
-            Some(SourceDestinationEdit::Kind("app-3".into(), SourceKind::Skills, None))
-        );
-        assert_eq!(
-            source_destination_edit(skills.id, Some("Off"), &catalogue[0]),
-            Some(SourceDestinationEdit::Kind("app-3".into(), SourceKind::Skills, Some(false)))
-        );
+        assert_eq!(source_destination_edit(skills.id, Some("Default (Off)"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, None)));
+        assert_eq!(source_destination_edit(skills.id, Some("Off"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, Some(false))));
         let agents = item(&on, id::SOURCE_DEST_KIND + 1);
         assert!(!agents.focusable());
-        assert_eq!(source_destination_edit(agents.id, Some("On"), &catalogue[0]), None);
-        let list = source_with_destination_fixture(&SourceDestinations { catalogue: &catalogue, ..SourceDestinations::default() }, true, vec![], 900);
-        let first = item(&list, source_destination_row_id(0).unwrap());
-        let Hit::SourceDestination(index) = hit(first.id) else { panic!("not a source destination") };
-        assert!(first.text.starts_with("Codex\n"));
-        assert_eq!(source_destination_at(&catalogue, index).unwrap().dest.id, "app-3");
+        assert_eq!(source_destination_edit(agents.id, Some("On"), &views[2]), None);
     }
 
     #[test]
     fn overfull_destination_catalogues_do_not_allocate_ids_in_another_range() {
-        let sample = destination_fixture().into_iter().last().unwrap();
-        let catalogue: Vec<_> = (0..101).map(|n| DestinationView { name: format!("Custom {n}"), id: format!("id-{n}"), ..sample.clone() }).collect();
-        let source: Vec<_> = catalogue.iter().cloned().map(|dest| SourceDestinationView { dest, use_override: None, kind_override: [None; 4] }).collect();
+        let cfg = destination_fixture();
+        let sample = cfg.destination_list().pop().unwrap();
+        let catalogue: Vec<_> = (0..101).map(|n| DestinationInfo { name: format!("Custom {n}"), id: format!("id-{n}"), ..sample.clone() }).collect();
+        let source = source_destination_fixture(&cfg, &catalogue);
         let settings = settings_page_with_destinations(&settings(Ok(&Startup::Off)), &catalogue, 550, &fit);
         let data = SourceDestinations { catalogue: &source, open_destination: Some("id-100"), selected_copies: None };
         let saved = source_with_destination_fixture(&data, true, vec![], 550);
@@ -3412,13 +3395,12 @@ pub(super) mod tests {
             assert_eq!(row(100), None);
             assert_eq!(row(usize::MAX), None);
         }
-        assert_eq!(destination_at(&catalogue, 100), None);
-        assert_eq!(source_destination_at(&source, 100), None);
+        assert!(!item(&settings, id::ADD_DESTINATION).enabled);
         assert_eq!(hit(800), Hit::Other(800));
         assert_eq!(hit(300_000), Hit::Gap(0));
         assert_eq!(hit(1_000_000), Hit::Skill(0, Part::Row));
         assert_eq!(hit(399), Hit::DiffAction(66));
-        assert_eq!(hit(400), Hit::Other(id::TITLE));
+        assert_eq!(hit(400), Hit::Other(400));
     }
 
     fn copy_fixture(id: &str, name: &str, held: bool) -> CopyRow {
@@ -3497,13 +3479,15 @@ pub(super) mod tests {
         let input = std::sync::Arc::new(crate::app::DraftInput { ticket: 1, request: 1, text: "team/tools".into(), settings: settings.clone() });
         let mut draft = SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Reviewed(preview_snapshot(preview)) };
         let sections = [(SectionKey::Kind(SourceKind::Skills), true)].into();
-        let catalogue = source_destination_fixture();
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
         let make = |draft: &SourceDraft, open_destination| {
+            let views = catalogue.iter().map(|d| SourceDestinationView::draft(d, &cfg, &draft.settings)).collect::<Vec<_>>();
             let p =
                 PreviewPage { draft, global: &GlobalSettings::default(), default: DEFAULT_INTERVAL, now: NOW, toggled: &HashSet::new(), sections: &sections };
-            source_preview_with_destinations(&p, &SourceDestinations { catalogue: &catalogue, open_destination, selected_copies: None }, 344, &fit)
+            source_preview_with_destinations(&p, &SourceDestinations { catalogue: &views, open_destination, selected_copies: None }, 344, &fit)
         };
-        for which in [None, Some("app-3")] {
+        for which in [None, Some("codex")] {
             let s = make(&draft, which);
             fits_in(&s, 344);
             assert_unique_ids(&s);
@@ -3511,9 +3495,9 @@ pub(super) mod tests {
             assert!(s.items.iter().all(|i| !matches!(hit(i.id), Hit::Skill(_, Part::Action(_) | Part::Compare | Part::Copy))));
             assert!(matches!(&item(&s, id::SKILL).look, Look::Row { commands, disclosure: None, .. } if commands == &[RowCmd::CopyLink, RowCmd::OnGitHub]));
         }
-        assert!(item(&make(&draft, Some("app-3")), id::SOURCE_DEST_SYNC).enabled);
+        assert!(item(&make(&draft, Some("codex")), id::SOURCE_DEST_KIND).enabled);
         draft.stage = DraftStage::Loading;
-        assert!(!item(&make(&draft, Some("app-3")), id::SOURCE_DEST_SYNC).enabled);
+        assert!(!item(&make(&draft, Some("codex")), id::SOURCE_DEST_KIND).enabled);
     }
 
     #[test]
@@ -3547,8 +3531,10 @@ pub(super) mod tests {
     fn copilot_only_source_keeps_its_original_section_and_row_text() {
         let view = skills_view("o/a", vec![edited("alpha"), ok("beta")]);
         let legacy = page_with(&view, &source_cfg("o/a"), &HashSet::new(), &HashMap::new(), 550);
-        let catalogue = source_destination_fixture();
-        let destinations = SourceDestinations { catalogue: &catalogue, ..SourceDestinations::default() };
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let destinations = SourceDestinations { catalogue: &views, ..SourceDestinations::default() };
         let s = source_with_destination_fixture(&destinations, false, view.kinds[0].rows.clone(), 550);
         assert_eq!(s, legacy);
         let text = |id| item(&s, id).text.as_str();

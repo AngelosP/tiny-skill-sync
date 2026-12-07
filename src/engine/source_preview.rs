@@ -203,7 +203,7 @@ pub(super) fn locate_files(
 /// What a GitHub location holds and what adding it as a source would do. Reading it changed nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocationPreview {
-    /// The source that adding it saves: fresh IDs for it and its lanes, the global defaults, no overrides. Save it
+    /// The source that adding it saves: fresh IDs for it and its lanes, with the draft's choices. Save it
     /// with `Config::add_source_config`; plugins still need the user's approval before anything is installed.
     pub source: SourceConfig,
     /// The branch it reads. When the source follows the default branch, this is that branch's current name.
@@ -283,6 +283,7 @@ impl Engine {
             include_repo_items: settings.include_repo_items,
             ignore_add: settings.ignore_add.clone(),
             ignore_allow: settings.ignore_allow.clone(),
+            destinations: settings.destinations.clone(),
             ..Default::default()
         };
         let global = cfg.global();

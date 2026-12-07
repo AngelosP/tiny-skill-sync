@@ -722,6 +722,10 @@ pub fn edit_draft(ticket: u64, change: impl FnOnce(&mut SourceConfig)) -> Result
     with_source_edit(|app| app.edit_draft(ticket, change))
 }
 
+pub fn edit_draft_destination(ticket: u64, dest: &str, edit: crate::app::SourceRouteEdit) -> Result<bool, String> {
+    with_source_edit(|app| app.edit_draft_destination(ticket, dest, edit))
+}
+
 pub fn edit_draft_location(ticket: u64, text: &str, every: Option<Interval>) -> Result<(), String> {
     with_source_edit(|app| app.edit_draft_location(ticket, text, every))
 }
@@ -738,6 +742,14 @@ pub fn edit_source(id: &str, change: impl FnOnce(&mut SourceConfig)) -> Result<b
 /// Changes the settings every source inherits. Returns whether anything changed.
 pub fn edit_global(change: impl FnOnce(&mut GlobalSettings)) -> Result<bool, String> {
     settings_edit(|s| s.app.edit_global(change))
+}
+
+pub fn edit_destinations(change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<bool, String> {
+    settings_edit(|s| s.app.edit_destinations(change))
+}
+
+pub fn edit_source_destination(source: &str, dest: &str, edit: crate::app::SourceRouteEdit) -> Result<bool, String> {
+    settings_edit(|s| s.app.edit_source_destination(source, dest, edit))
 }
 
 fn settings_edit(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Result<bool, String> {

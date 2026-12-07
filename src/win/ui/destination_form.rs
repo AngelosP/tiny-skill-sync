@@ -9,15 +9,59 @@ use super::control::{Deco, Item, Kind, Look, Surface};
 use super::page::ASK_W;
 use super::paint::{Font, Rect, glyph};
 use super::theme::{self, Role};
+use crate::config::Config;
+use crate::destination::{DestKind, DestinationInfo, ROUTED};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Form {
     pub name: String,
     /// Skills, agents, instructions, in that order.
     pub folders: [Option<PathBuf>; 3],
-    /// Whether each of those types syncs by default when this destination is selected.
+    /// Whether sources that follow Settings sync to these folders.
     pub kind_on: [bool; 3],
-    pub use_by_default: bool,
+}
+
+impl Form {
+    pub(super) fn from_destination(dest: &DestinationInfo) -> Self {
+        let mut form = Self { name: dest.name.clone(), ..Self::default() };
+        for ty in &dest.types {
+            if let Some(i) = ROUTED.iter().position(|&kind| kind == ty.kind) {
+                form.folders[i] = ty.folder.as_ref().map(PathBuf::from);
+                form.kind_on[i] = ty.supported && ty.default.on;
+            }
+        }
+        form
+    }
+
+    pub(super) fn apply(&self, cfg: &mut Config, dest: Option<&DestinationInfo>) -> Result<(), String> {
+        let id = match dest {
+            Some(dest) => {
+                check_original(cfg, dest)?;
+                cfg.rename_custom_destination(&dest.id, &self.name)?;
+                dest.id.clone()
+            }
+            None => cfg.add_custom_destination(&self.name)?,
+        };
+        for (i, kind) in ROUTED.into_iter().enumerate() {
+            let folder = self.folders[i].as_ref().map(|path| path.to_str().ok_or("This folder name cannot be saved.")).transpose()?;
+            cfg.set_custom_folder(&id, kind, folder)?;
+            if folder.is_some() {
+                let was_on = dest.and_then(|d| d.types.iter().find(|ty| ty.kind == kind)).is_some_and(|ty| ty.default.on);
+                if self.kind_on[i] != was_on {
+                    cfg.set_destination_default(&id, kind, Some(self.kind_on[i]))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_original(cfg: &Config, dest: &DestinationInfo) -> Result<(), String> {
+    if cfg.destination_list().iter().any(|current| current == dest && current.kind == DestKind::Custom) {
+        Ok(())
+    } else {
+        Err("This destination changed. Close this window and open it again.".into())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,14 +70,23 @@ pub enum Mode {
     Edit,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Request {
     pub mode: Mode,
     pub initial: Form,
-    /// In edit mode this may include the current name. The other names are reserved.
+    /// Names of the other destinations, not the one being edited.
     pub existing_names: Vec<String>,
     /// A refusal from a previous save, shown until a field changes.
     pub error: Option<String>,
+}
+
+impl Request {
+    pub(super) fn retry(mut self, outcome: Outcome, save: impl FnOnce(&Form) -> Result<(), String>) -> Option<Self> {
+        let Outcome::Saved(form) = outcome else { return None };
+        self.error = Some(save(&form).err().map(|why| super::sentence(&why))?);
+        self.initial = form;
+        Some(self)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -56,10 +109,8 @@ pub(super) mod id {
     pub const TYPE_HEADER: i32 = 604;
     pub const FOLDER_HEADER: i32 = 605;
     pub const SYNC_HEADER: i32 = 606;
-    pub const DEFAULT_LABEL: i32 = 630;
-    pub const USE_DEFAULT: i32 = 631;
-    pub const DEFAULT_CAPTION: i32 = 632;
-    pub const STATUS: i32 = 633;
+    pub const STATUS: i32 = 607;
+    // 630–633 retired with the destination-wide default switch.
     pub const OK: i32 = IDOK;
     pub const CANCEL: i32 = IDCANCEL;
 
@@ -97,13 +148,7 @@ pub(super) struct Editor {
 
 impl Editor {
     pub(super) fn new(Request { mode, mut initial, existing_names, error }: Request) -> Self {
-        let mut reserved: Vec<_> = existing_names.iter().map(|name| name_key(name)).collect();
-        if mode == Mode::Edit {
-            let own_name = name_key(&initial.name);
-            if let Some(index) = reserved.iter().position(|name| *name == own_name) {
-                reserved.swap_remove(index);
-            }
-        }
+        let reserved = existing_names.iter().map(|name| name_key(name)).collect();
         for (folder, on) in initial.folders.iter().zip(&mut initial.kind_on) {
             *on &= folder.is_some();
         }
@@ -150,15 +195,6 @@ impl Editor {
         true
     }
 
-    pub(super) fn toggle_default(&mut self) -> bool {
-        if !self.editable() {
-            return false;
-        }
-        self.form.use_by_default = !self.form.use_by_default;
-        self.changed();
-        true
-    }
-
     pub(super) fn editable(&self) -> bool {
         !self.cancelled && self.pick.is_none()
     }
@@ -189,9 +225,8 @@ impl Editor {
         match outcome {
             Ok(None) => false,
             Ok(Some(path)) => {
-                if self.form.folders[pick.row].as_ref() != Some(&path) || !self.form.kind_on[pick.row] {
+                if self.form.folders[pick.row].as_ref() != Some(&path) {
                     self.form.folders[pick.row] = Some(path);
-                    self.form.kind_on[pick.row] = true;
                     self.changed();
                     true
                 } else {
@@ -280,7 +315,7 @@ fn surface(editor: &Editor, name_focused: bool) -> Surface {
         Role::Text2,
         LINE,
     );
-    text(&mut s, id::NAME_LABEL, [PAD, 80, WIDTH, 20], "Name", Font::Body, Role::Text, LINE);
+    item(&mut s, id::NAME_LABEL, [PAD, 80, WIDTH, 20], "Name", Look::EditLabel, true);
     let edit_y = 104;
     fill(&mut s, [PAD, edit_y, WIDTH, 32], 4, theme::edit_fill(name_focused), Role::CtlBorder);
     if name_focused {
@@ -327,17 +362,10 @@ fn surface(editor: &Editor, name_focused: bool) -> Surface {
     }
 
     let y = card_y + card_h + 16;
-    let default = form.use_by_default;
-    let (state, caption) =
-        if default { ("On", "On: used for sources that follow Settings.") } else { ("Off", "Off: available in Preview, but not selected automatically.") };
-    let label = "Use this destination by default";
-    text(&mut s, id::DEFAULT_LABEL, [PAD, y, WIDTH - SYNC_W - 8, 32], label, Font::Strong, Role::Text, LINE);
-    item(&mut s, id::USE_DEFAULT, [RIGHT - SYNC_W, y, SYNC_W, 32], format!("{label}: {state}"), Look::Toggle { on: default }, true);
-    text(&mut s, id::DEFAULT_CAPTION, [PAD, y + 32, WIDTH, 20], caption, Font::Caption, Role::Text2, LINE);
     if let Some(error) = editor.notice() {
-        text(&mut s, id::STATUS, [PAD, y + 56, WIDTH, 20], error, Font::Caption, Role::Err, LINE);
+        text(&mut s, id::STATUS, [PAD, y, WIDTH, 20], error, Font::Caption, Role::Err, LINE);
     }
-    let foot = y + 84;
+    let foot = y + 28;
     s.height = foot + 56;
     s.decos.insert(0, Deco::Fill { at: [0, 0, ASK_W, foot], radius: 0, fill: Role::Bg, border: Role::None });
     fill(&mut s, [0, foot, ASK_W, 56], 0, Role::DialogFoot, Role::None);
@@ -428,6 +456,7 @@ mod tests {
         let label = item_of(&surface, id::NAME_LABEL);
         let edit = item_of(&surface, id::NAME);
         assert_eq!(label.text, "Name");
+        assert_eq!(label.look, Look::EditLabel);
         assert!(label.at[1] + label.at[3] < edit.at[1] && label.at[0] <= edit.at[0]);
         assert_eq!(edit.look, Look::Edit { secret: false });
     }
@@ -502,7 +531,7 @@ mod tests {
     #[test]
     fn edit_can_keep_its_initial_name_but_not_another_destinations_name() {
         let initial = Form { name: "Research tools".into(), folders: [Some(r"C:\chosen\skills".into()), None, None], ..Form::default() };
-        let mut editor = Editor::new(Request { mode: Mode::Edit, initial, existing_names: vec!["Research tools".into(), "Copilot".into()], error: None });
+        let mut editor = Editor::new(Request { mode: Mode::Edit, initial, existing_names: vec!["Copilot".into()], error: None });
         editor.set_name("Research Tools".into());
         let s = editor.surface(false);
         assert_eq!(item_of(&s, id::HEADING).text, "Edit custom destination");
@@ -515,26 +544,19 @@ mod tests {
     }
 
     #[test]
-    fn picking_enables_default_sync_for_that_type_only() {
+    fn a_folder_starts_off_and_only_the_type_switch_opts_it_in() {
         let mut editor = add();
         editor.set_name("Tools".into());
         assert!(!editor.toggle_kind(1));
-        let s = editor.surface(false);
-        assert_eq!(item_of(&s, id::USE_DEFAULT).look, Look::Toggle { on: false });
-        assert_eq!(item_of(&s, id::DEFAULT_CAPTION).text, "Off: available in Preview, but not selected automatically.");
         choose(&mut editor, 1, r"C:\chosen\agents");
-        let saved = editor.saved().unwrap();
-        assert_eq!(saved.kind_on, [false, true, false]);
-        assert!(!saved.use_by_default);
+        let s = editor.surface(false);
+        assert!(s.items.iter().all(|item| !(630..=633).contains(&item.id)));
+        assert_eq!(item_of(&s, id::row(1)[4]).look, Look::Toggle { on: false });
+        assert_eq!(editor.saved().unwrap().kind_on, [false; 3], "choosing a folder must not opt in");
         assert!(editor.toggle_kind(1));
-        assert_eq!(editor.saved().unwrap().kind_on, [false; 3]);
-        choose(&mut editor, 1, r"C:\chosen\agents");
-        assert!(editor.toggle_default());
-        let s = editor.surface(false);
-        assert_eq!(item_of(&s, id::USE_DEFAULT).look, Look::Toggle { on: true });
-        assert_eq!(item_of(&s, id::DEFAULT_CAPTION).text, "On: used for sources that follow Settings.");
-        let saved = editor.saved().unwrap();
-        assert!(saved.use_by_default && saved.kind_on[1]);
+        assert_eq!(editor.saved().unwrap().kind_on, [false, true, false]);
+        choose(&mut editor, 1, r"C:\another\agents");
+        assert_eq!(editor.saved().unwrap().kind_on, [false, true, false], "changing a folder preserves the user's choice");
     }
 
     #[test]
@@ -584,6 +606,64 @@ mod tests {
     }
 
     #[test]
+    fn modal_add_saves_once_cancel_saves_nothing_and_refusals_reopen_the_form() {
+        use crate::app::App;
+        use crate::source::SourceKind::{Agents, Skills};
+
+        let cfg = Config::default();
+        let mut app = App::new(cfg.clone(), "unused".into());
+        let request = Request { mode: Mode::Add, initial: Form::default(), existing_names: vec!["Copilot".into()], error: None };
+        assert!(request.clone().retry(Outcome::Cancelled, |_| panic!("cancel must not write")).is_none());
+        let form =
+            Form { name: "Tool share".into(), folders: [Some(r"D:\chosen\skills".into()), Some("not-absolute".into()), None], kind_on: [true, false, false] };
+        let saved = |app: &mut App, request: Request, form: Form| {
+            request.retry(Outcome::Saved(form), |form| app.edit_destinations(|cfg| form.apply(cfg, None)).map(drop))
+        };
+        let retry = saved(&mut app, request, form.clone()).expect("reopen after a refused folder");
+        assert_eq!(retry.mode, Mode::Add);
+        assert_eq!(retry.initial, form);
+        assert!(retry.error.as_deref().unwrap().contains("full drive or network share path"));
+        assert_eq!(app.cfg(), &cfg, "the add and first folder must also roll back");
+
+        let mut fixed = form;
+        fixed.folders[1] = Some(r"D:\chosen\agents".into());
+        assert!(saved(&mut app, retry, fixed.clone()).is_none());
+        let order = app.next_order().unwrap();
+        let [save] = order.config_saves.as_slice() else { panic!("one edit for the whole form") };
+        assert_eq!(save.before, cfg);
+        let custom = save.after.destinations.custom("custom-1").unwrap();
+        assert_eq!(custom.name, fixed.name);
+        assert_eq!(custom.folder(Skills), Some(r"D:\chosen\skills"));
+        assert_eq!(custom.folder(Agents), Some(r"D:\chosen\agents"));
+        assert_eq!(save.after.destinations.defaults[&custom.id].skills, Some(true));
+        assert_eq!(save.after.destinations.defaults[&custom.id].agents, None, "an off switch never opts in");
+    }
+
+    #[test]
+    fn modal_edit_keeps_the_destination_id_and_switches_only_what_changed() {
+        use crate::source::SourceKind::{Agents, Skills};
+        let mut cfg = Config::default();
+        let id = cfg.add_custom_destination("Old name").unwrap();
+        cfg.set_custom_folder(&id, Skills, Some(r"D:\old\skills")).unwrap();
+        cfg.set_destination_default(&id, Skills, Some(true)).unwrap();
+        let original = cfg.destination_list().pop().unwrap();
+        let mut form = Form::from_destination(&original);
+        assert_eq!((form.name.as_str(), form.kind_on), ("Old name", [true, false, false]));
+        form.name = "New name".into();
+        form.folders[0] = Some(r"D:\new\skills".into());
+        form.folders[1] = Some(r"D:\new\agents".into());
+        form.kind_on[0] = false;
+        form.apply(&mut cfg, Some(&original)).unwrap();
+        let changed = cfg.destinations.custom(&id).unwrap();
+        assert_eq!(changed.name, "New name");
+        assert_eq!(changed.folder(Skills), Some(r"D:\new\skills"));
+        assert_eq!(changed.folder(Agents), Some(r"D:\new\agents"));
+        assert_eq!(cfg.destinations.defaults[&id].skills, Some(false));
+        assert_eq!(cfg.destinations.defaults[&id].agents, None);
+        assert!(form.apply(&mut cfg, Some(&original)).is_err(), "an older modal must not overwrite a newer edit");
+    }
+
+    #[test]
     fn a_picker_failure_is_visible_without_losing_an_existing_folder() {
         let mut editor = add();
         editor.set_name("Tools".into());
@@ -614,7 +694,7 @@ mod tests {
             if chosen {
                 expected.push(skill_switch);
             }
-            expected.extend([id::row(1)[2], id::row(2)[2], id::USE_DEFAULT]);
+            expected.extend([id::row(1)[2], id::row(2)[2]]);
             if chosen {
                 expected.push(id::OK);
             }

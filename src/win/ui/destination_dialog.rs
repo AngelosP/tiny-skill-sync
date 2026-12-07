@@ -8,8 +8,8 @@ use windows_sys::Win32::Graphics::Gdi::{HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_INV
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, DestroyWindow, GetDlgItem, HC_ACTION, IsChild, IsWindow, MSG, PM_REMOVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    CallNextHookEx, DefWindowProcW, DestroyWindow, GetDlgCtrlID, GetDlgItem, HC_ACTION, IsChild, IsWindow, MSG, PM_REMOVE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 
@@ -201,14 +201,7 @@ fn command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     } else if code == BN_CLICKED {
         if let Some(row) = id::pick(id) {
             pick(hwnd, row);
-        } else if state(
-            hwnd,
-            |s| {
-                if id == id::USE_DEFAULT { s.editor.toggle_default() } else { id::kind_switch(id).is_some_and(|row| s.editor.toggle_kind(row)) }
-            },
-        )
-        .unwrap_or(false)
-        {
+        } else if state(hwnd, |s| id::kind_switch(id).is_some_and(|row| s.editor.toggle_kind(row))).unwrap_or(false) {
             draw(hwnd);
         }
     }
@@ -220,6 +213,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_CLOSE | WM_DESTROY => cancel(hwnd),
         WM_ERASEBKGND => return 1,
         WM_SIZE => dialogs::fit_panel(hwnd),
+        WM_CTLCOLORSTATIC if unsafe { GetDlgCtrlID(lp as HWND) } == id::NAME_LABEL => return control::edit_label_color(wp as HDC),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return dialogs::edit_color(lp as HWND, wp as HDC),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             if let Some(panel) = state(hwnd, |s| s.panel) {

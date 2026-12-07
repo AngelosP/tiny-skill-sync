@@ -29,8 +29,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::control::{self, BN_CLICKED, CBN_SELENDOK, RowCmd, Surface};
+use super::destination_dialog::{self, Form, Mode, Request};
+use super::destination_form::check_original;
 use super::dialogs::{self, Ask, Check, Field};
 use super::github_auth_wizard;
+use super::page::destinations::{self, DestinationBack, SourceDestinationView, SourceDestinations};
 use super::page::{
     self, CUSTOM, DiffView, Fit, HERO_H, Hit, MIN_LIST_W, NAV_W, Page, Part, Report, SYNC_SOURCE_TIP, SYNC_TIP, SettingsPage, SourcePage, SplitKey, id,
 };
@@ -42,6 +45,7 @@ use crate::app::{DraftStage, Job, SourceDraft};
 use crate::autostart::{Keys, Startup};
 use crate::board::{APP_NAME, Action, Row, SourceView, source_label};
 use crate::config::{Config, Paths, RepoConfig, UpdatePrefs};
+use crate::destination::{COPILOT, DestKind, DestinationInfo};
 use crate::github::web_url;
 use crate::interval::{Interval, MIN_POLL_MINUTES};
 use crate::logo;
@@ -101,6 +105,9 @@ struct Win {
     snap: Option<Snapshot>,
     /// The page on the right; `None` is the welcome page.
     page: Option<Page>,
+    /// Detect navigation even if a modal returns to the same page.
+    page_revision: u64,
+    source_destination: Option<String>,
     add_form: Option<(u64, AddForm)>,
     /// The lane to show once the source being saved is in the settings.
     adding: Option<String>,
@@ -121,6 +128,24 @@ struct Win {
     tipped: HWND,
     /// The Sync now button of the source page that has its tooltip; null while no source page shows one.
     tipped_source: HWND,
+}
+
+impl Win {
+    fn set_page(&mut self, page: Option<Page>) -> bool {
+        if self.page == page {
+            return false;
+        }
+        self.page = page;
+        self.page_revision = self.page_revision.wrapping_add(1);
+        self.source_destination = None;
+        self.toggled.clear();
+        true
+    }
+
+    fn destination(&self) -> Option<DestinationInfo> {
+        let Some(Page::Destination(id)) = &self.page else { return None };
+        self.snap.as_ref()?.cfg.destination_list().into_iter().find(|d| d.id == *id)
+    }
 }
 
 thread_local! {
@@ -190,12 +215,16 @@ fn toggle_section(hwnd: HWND, section: page::SectionKey) {
     })
     .flatten();
     let Some((source, preview)) = source else { return };
-    SECTION_STATE.with(|state| {
+    let closed = SECTION_STATE.with(|state| {
         let mut state = state.borrow_mut();
         let choices = state.entry(source).or_default();
-        let current = section.is_open(choices, preview);
-        choices.insert(section, !current);
+        let open = section.is_open(choices, preview);
+        choices.insert(section, !open);
+        open
     });
+    if closed && section == page::SectionKey::WhatToSync {
+        with_state(|st| st.source_destination = None);
+    }
     render(hwnd);
 }
 
@@ -348,6 +377,8 @@ pub fn open() {
         icons,
         snap: None,
         page: None,
+        page_revision: 0,
+        source_destination: None,
         add_form: None,
         adding: None,
         retry_add_form: None,
@@ -451,17 +482,21 @@ fn update(hwnd: HWND) {
             st.page.clone()
         };
         let page = page::settle(wanted, &snap.sources, &snap.cfg);
-        let moved = page != st.page;
-        if moved {
-            st.page = page;
-            st.toggled.clear();
-        } else if let Some(Page::Repo(id)) = &page {
-            if !st.toggled.is_empty() {
-                let mut previous = std::mem::take(&mut st.toggled);
-                if let Some(view) = snap.sources.iter().find(|view| view.id == *id) {
-                    let rows = view.kinds.iter().flat_map(|k| k.rows.iter().map(move |r| (k, r)));
-                    st.toggled.extend(rows.filter(|(_, r)| page::expandable(r)).filter_map(|(k, r)| previous.take(&page::toggle_key(&k.lane, &r.name))));
-                }
+        let moved = st.set_page(page);
+        let old_ticket = st.snap.as_ref().and_then(|old| old.draft.as_ref()).map(|draft| draft.input.ticket);
+        let ticket = snap.draft.as_ref().map(|draft| draft.input.ticket);
+        if (st.page == Some(Page::Add) && old_ticket != ticket) || st.source_destination.as_ref().is_some_and(|id| snap.cfg.destinations.name_of(id).is_none())
+        {
+            st.source_destination = None;
+        }
+        if !moved
+            && !st.toggled.is_empty()
+            && let Some(Page::Repo(id)) = &st.page
+        {
+            let mut previous = std::mem::take(&mut st.toggled);
+            if let Some(view) = snap.sources.iter().find(|view| view.id == *id) {
+                let rows = view.kinds.iter().flat_map(|k| k.rows.iter().map(move |r| (k, r)));
+                st.toggled.extend(rows.filter(|(_, r)| page::expandable(r)).filter_map(|(k, r)| previous.take(&page::toggle_key(&k.lane, &r.name))));
             }
         }
         st.snap = Some(snap);
@@ -530,7 +565,10 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
             (Some(view), Some(source)) => {
                 let sections = section_choices(shown);
                 let p = SourcePage { view, source, global: snap.cfg.global(), default, now: snap.now, toggled: &st.toggled, draft: None, sections: &sections };
-                page::source_page(&p, w, fit)
+                let catalogue = snap.cfg.destination_list();
+                let views = source_destination_views(&catalogue, |d| SourceDestinationView::saved(d, &snap.cfg, source));
+                let destinations = SourceDestinations { catalogue: &views, open_destination: st.source_destination.as_deref(), selected_copies: None };
+                page::source_page_with_destinations(&p, &destinations, w, fit)
             }
             _ => page::welcome(w, fit),
         },
@@ -539,14 +577,19 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
             || page::welcome(w, fit),
             |draft| {
                 let sections = section_choices(&draft_section_key(draft.input.ticket));
-                page::source_preview(
+                let catalogue = snap.cfg.destination_list();
+                let views = source_destination_views(&catalogue, |d| SourceDestinationView::draft(d, &snap.cfg, &draft.settings));
+                let destinations = SourceDestinations { catalogue: &views, open_destination: st.source_destination.as_deref(), selected_copies: None };
+                page::source_preview_with_destinations(
                     &page::PreviewPage { draft, global: snap.cfg.global(), default, now: snap.now, toggled: &st.toggled, sections: &sections },
+                    &destinations,
                     w,
                     fit,
                 )
             },
         ),
-        Some(Page::Settings | Page::Destination(_)) => {
+        Some(Page::Destination(_)) => st.destination().map_or_else(|| page::welcome(w, fit), |d| destinations::destination_page(&d, w, fit)),
+        Some(Page::Settings) => {
             let skills_dir = snap.skills_dir.display().to_string();
             let startup = match &st.startup {
                 Some(Ok(state)) => Ok(state),
@@ -563,10 +606,17 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
                 app_update_status: &snap.app_update_status,
                 global: snap.cfg.global(),
             };
-            page::settings_page(&settings, w, fit)
+            page::settings_page_with_destinations(&settings, &snap.cfg.destination_list(), w, fit)
         }
         None => page::welcome(w, fit),
     }
+}
+
+fn source_destination_views<'a>(
+    catalogue: &'a [DestinationInfo],
+    view: impl FnMut(&'a DestinationInfo) -> SourceDestinationView<'a>,
+) -> Vec<SourceDestinationView<'a>> {
+    catalogue.iter().take(destinations::MAX_DESTINATIONS).map(view).collect()
 }
 
 /// Lays everything out again for the window as it is now.
@@ -672,14 +722,10 @@ fn go(hwnd: HWND, page: Option<Page>) {
         shell::dismiss_source();
     }
     // Read before the state is borrowed, and again each time: it may have been changed in Task Manager meanwhile.
-    let startup = matches!(page, Some(Page::Settings | Page::Destination(_))).then(startup_now);
+    let startup = (page == Some(Page::Settings)).then(startup_now);
     let read = startup.is_some();
     let Some((changed, panel)) = with_state(|st| {
-        let changed = st.page != page;
-        if changed {
-            st.page = page;
-            st.toggled.clear();
-        }
+        let changed = st.set_page(page);
         if read {
             st.startup = startup;
         }
@@ -1070,6 +1116,143 @@ fn global_switch(hwnd: HWND, n: i32, toggle: HWND) {
         let _ = shell::edit_global(|g| edit.apply(g));
     }
     update(hwnd);
+}
+
+fn focus_page_control(n: i32) {
+    let Some(panel) = with_state(|st| st.p.page) else { return };
+    let child = control::child(panel, n);
+    if !child.is_null() {
+        unsafe { SetFocus(child) };
+        control::reveal(panel, child);
+    }
+}
+
+fn open_destination(hwnd: HWND, row: HWND, for_source: bool) {
+    let Some(id) = control::destination_id(row) else { return };
+    let ready = with_state(|st| {
+        st.diff.is_none()
+            && st.snap.as_ref().is_some_and(|snap| snap.cfg.destinations.name_of(&id).is_some())
+            && if for_source { matches!(st.page, Some(Page::Repo(_) | Page::Add)) && id != COPILOT } else { st.page == Some(Page::Settings) }
+    });
+    if ready != Some(true) {
+        return;
+    }
+    if for_source {
+        with_state(|st| st.source_destination = Some(id));
+        render(hwnd);
+        focus_page_control(id::SOURCE_DEST_BACK);
+    } else {
+        go(hwnd, Some(Page::Destination(id)));
+        focus_page_control(id::DEST_BACK);
+    }
+}
+
+/// Back and Escape use the same return target, even if rows were reordered meanwhile.
+fn back_destination(hwnd: HWND) -> bool {
+    let Some(back) = with_state(|st| DestinationBack::from_page(st.page.as_ref(), st.source_destination.as_deref())).flatten() else { return false };
+    match back {
+        DestinationBack::ToSettings(_) => go(hwnd, Some(Page::Settings)),
+        DestinationBack::ToSource(_) => {
+            with_state(|st| st.source_destination = None);
+            render(hwnd);
+        }
+    }
+    if let Some(n) = with_state(|st| back.row_id(&st.snap.as_ref()?.cfg.destination_list())).flatten() {
+        focus_page_control(n);
+    }
+    true
+}
+
+fn destination_default(hwnd: HWND, n: i32, toggle: HWND) {
+    let on = unsafe { SendMessageW(toggle, BM_GETCHECK, 0, 0) } != 0;
+    let edit = with_state(|st| destinations::destination_default_edit(n, on, &st.destination()?)).flatten();
+    if let Some(edit) = edit {
+        let _ = shell::edit_destinations(|cfg| edit.apply(cfg));
+    }
+    update(hwnd);
+}
+
+fn source_destination_choice(hwnd: HWND, n: i32, choice: Option<&str>) {
+    let edit = with_state(|st| {
+        let snap = st.snap.as_ref()?;
+        let dest = st.source_destination.as_ref()?;
+        let dest = snap.cfg.destination_list().into_iter().find(|d| d.id == *dest)?;
+        let (source, ticket) = match st.page.as_ref()? {
+            Page::Repo(id) => (snap.cfg.find_source(id)?, None),
+            Page::Add => {
+                let draft = snap.draft.as_ref()?;
+                (&draft.settings, Some(draft.input.ticket))
+            }
+            _ => return None,
+        };
+        let view =
+            if ticket.is_some() { SourceDestinationView::draft(&dest, &snap.cfg, source) } else { SourceDestinationView::saved(&dest, &snap.cfg, source) };
+        let edit = destinations::source_destination_edit(n, choice, &view)?;
+        Some((source.id.clone(), ticket, dest.id, edit))
+    })
+    .flatten();
+    if let Some((source, ticket, dest, edit)) = edit {
+        if let Some(ticket) = ticket {
+            let _ = shell::edit_draft_destination(ticket, &dest, edit);
+        } else {
+            let _ = shell::edit_source_destination(&source, &dest, edit);
+        }
+    }
+    update(hwnd);
+}
+
+fn same_modal_page(hwnd: HWND, revision: u64) -> bool {
+    window() == hwnd && with_state(|st| st.page_revision == revision && st.diff.is_none()) == Some(true)
+}
+
+fn edit_custom_destination(hwnd: HWND, mode: Mode) {
+    let Some((revision, original, mut request)) = with_state(|st| {
+        let original = match mode {
+            Mode::Add if st.page == Some(Page::Settings) => None,
+            Mode::Edit => Some(st.destination().filter(|d| d.kind == DestKind::Custom)?),
+            Mode::Add => return None,
+        };
+        let catalogue = st.snap.as_ref()?.cfg.destination_list();
+        if mode == Mode::Add && catalogue.len() >= destinations::MAX_DESTINATIONS {
+            return None;
+        }
+        let existing_names = catalogue.into_iter().filter(|d| original.as_ref().is_none_or(|own| own.id != d.id)).map(|d| d.name).collect();
+        let initial = original.as_ref().map_or_else(Form::default, Form::from_destination);
+        Some((st.page_revision, original, Request { mode, initial, existing_names, error: None }))
+    })
+    .flatten() else {
+        return;
+    };
+    loop {
+        let outcome = destination_dialog::run(hwnd, request.clone());
+        if !same_modal_page(hwnd, revision) {
+            return;
+        }
+        let Some(retry) = request.retry(outcome, |form| shell::edit_destinations(|cfg| form.apply(cfg, original.as_ref())).map(drop)) else { break };
+        request = retry;
+    }
+    update(hwnd);
+}
+
+fn remove_destination(hwnd: HWND) {
+    let Some((revision, dest)) = with_state(|st| Some((st.page_revision, st.destination().filter(|d| d.kind == DestKind::Custom)?))).flatten() else { return };
+    let question = Ask {
+        heading: format!("Remove {}?", printable(&dest.name)),
+        text: "Files already copied there stay where they are.".into(),
+        ok: "Remove".into(),
+        ..Ask::default()
+    };
+    if dialogs::ask(hwnd, question).is_none() || !same_modal_page(hwnd, revision) {
+        return;
+    }
+    let removed = shell::edit_destinations(|cfg| {
+        check_original(cfg, &dest)?;
+        cfg.remove_custom_destination(&dest.id)
+    });
+    update(hwnd);
+    if removed == Ok(true) {
+        focus_page_control(id::ADD_DESTINATION);
+    }
 }
 
 /// Ignored folders, in Settings.
@@ -1552,7 +1735,12 @@ fn escape_cancels_source(saving: bool) -> bool {
 fn escape(hwnd: HWND) {
     if DIFF_MODE.with(Cell::get) {
         leave_diff(hwnd);
-    } else if with_state(|st| st.page == Some(Page::Add)) == Some(true) {
+        return;
+    }
+    if back_destination(hwnd) {
+        return;
+    }
+    if with_state(|st| st.page == Some(Page::Add)) == Some(true) {
         go(hwnd, None);
         update(hwnd);
     } else {
@@ -1591,6 +1779,9 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             }
         }
         (Hit::Other(n), CBN_SELENDOK) if n == id::REPO_ITEMS || (id::SOURCE_TYPE..id::SOURCE_TYPE + 4).contains(&n) => source_choice(hwnd, n, ctl),
+        (Hit::Other(n), CBN_SELENDOK) if (id::SOURCE_DEST_KIND..id::SOURCE_DEST_KIND + 4).contains(&n) => {
+            source_destination_choice(hwnd, n, Some(control::combo_value(&text_of(ctl))));
+        }
         (Hit::Skill(j, Part::Row), code) if code == control::ROW_MENU || RowCmd::from_code(code).is_some() => row_command(hwnd, ctl, j, code),
         (_, code) if code != BN_CLICKED => {}
         (Hit::Repo(i), _) => {
@@ -1598,7 +1789,8 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
                 go(hwnd, Some(page));
             }
         }
-        (Hit::Destination(_) | Hit::SourceDestination(_), _) => {}
+        (Hit::Destination(_), _) => open_destination(hwnd, ctl, false),
+        (Hit::SourceDestination(_), _) => open_destination(hwnd, ctl, true),
         (Hit::Skill(j, part), _) => skill(hwnd, j, part),
         (Hit::File(i), _) => show_file(hwnd, i),
         (Hit::Gap(r), _) => open_gap(hwnd, r),
@@ -1645,6 +1837,14 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             }
             id::NAV_ACTIVITY => go(hwnd, Some(Page::Activity)),
             id::NAV_SETTINGS | id::OPEN_SETTINGS => go(hwnd, Some(Page::Settings)),
+            id::ADD_DESTINATION => edit_custom_destination(hwnd, Mode::Add),
+            id::DEST_BACK | id::SOURCE_DEST_BACK => {
+                back_destination(hwnd);
+            }
+            id::DEST_FOLDERS => edit_custom_destination(hwnd, Mode::Edit),
+            id::REMOVE_DESTINATION => remove_destination(hwnd),
+            id::SOURCE_DEST_RESET => source_destination_choice(hwnd, n, None),
+            n if (id::DEST_KIND..id::DEST_KIND + 4).contains(&n) => destination_default(hwnd, n, ctl),
             id::MORE => more(hwnd, ctl),
             id::SYNC_SOURCE => {
                 if let Some(id) = shown_check_id() {
@@ -1698,7 +1898,7 @@ fn on_activate(hwnd: HWND, active: bool) -> bool {
     }
     // A token may have been saved or deleted with `tss` meanwhile, and Start with Windows changed in Task Manager.
     let saved = cred::has_token();
-    let settings = with_state(|st| matches!(&st.page, Some(Page::Settings | Page::Destination(_)))).unwrap_or(false);
+    let settings = with_state(|st| st.page == Some(Page::Settings)).unwrap_or(false);
     let startup = settings.then(startup_now);
     let focus = with_state(|st| {
         st.token_saved = saved;

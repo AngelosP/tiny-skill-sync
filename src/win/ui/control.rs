@@ -17,8 +17,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, MapWindowPoints, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
+    BeginPaint, DC_BRUSH, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetStockObject, HDC,
+    MapWindowPoints, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetDCBrushColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -237,6 +237,8 @@ pub enum Look {
     },
     /// A read-only box for a one-time sign-in code, not a credential edit.
     Code,
+    /// Native Static immediately before an Edit so Windows associates its accessible name.
+    EditLabel,
     /// A native edit. Its id stays with this field. Text is used only to initialize a plain edit;
     /// it is never read back into a surface and a secret edit always starts blank.
     Edit {
@@ -263,7 +265,7 @@ pub enum Look {
 
 impl Look {
     fn interactive(&self) -> bool {
-        !matches!(self, Look::Text { .. } | Look::Pill { .. } | Look::Code)
+        !matches!(self, Look::Text { .. } | Look::Pill { .. } | Look::Code | Look::EditLabel)
     }
 }
 
@@ -352,6 +354,12 @@ fn ctl_of(hwnd: HWND) -> Option<&'static RefCell<Ctl>> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Ctl>;
     // Only ours: the pointer was put there in WM_NCCREATE and lives until WM_NCDESTROY.
     (!ptr.is_null() && class_is(hwnd, CTL_CLASS)).then(|| unsafe { &*ptr })
+}
+
+pub(super) fn destination_id(hwnd: HWND) -> Option<String> {
+    let control = ctl_of(hwnd)?.try_borrow().ok()?;
+    let Look::DestinationRow { destination_id, .. } = &control.look else { return None };
+    Some(destination_id.clone())
 }
 
 fn panel_of(hwnd: HWND) -> Option<&'static RefCell<Panel>> {
@@ -488,7 +496,7 @@ fn activate(hwnd: HWND) {
         Err(_) => return,
     };
     match &look {
-        Look::Splitter | Look::Code | Look::Edit { .. } => {}
+        Look::Splitter | Look::Code | Look::EditLabel | Look::Edit { .. } => {}
         Look::Row { disclosure: None, commands, .. } => {
             if !commands.is_empty() {
                 notify(hwnd, ROW_MENU);
@@ -842,7 +850,7 @@ pub(super) fn destination_caption_width(w: i32, status_w: i32) -> i32 {
     (w - DEST_TEXT_INSET - DEST_STATUS_INSET - destination_status_width(w, status_w) - 8).max(0)
 }
 
-fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bool, dpi: u32) {
+fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bool, interactive: bool, dpi: u32) {
     let mut fields = text.splitn(3, '\n');
     let title = fields.next().unwrap_or_default();
     let caption = fields.next().unwrap_or_default();
@@ -870,7 +878,9 @@ fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bo
     let right = x + w - DEST_STATUS_INSET;
     let ink = if overridden { Role::AccentText } else { Role::Text2 };
     paint::text([right - sw, y, sw, h], status, Font::Caption, ink, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    paint::glyph([right + 6, y, 18, h], glyph::CHEVRON_RIGHT, 12, Role::Text2);
+    if interactive {
+        paint::glyph([right + 6, y, 18, h], glyph::CHEVRON_RIGHT, 12, Role::Text2);
+    }
     if overridden {
         paint::fill([x, y + 5, 3, h - 10], 2, Role::Accent, Role::None);
     }
@@ -970,7 +980,7 @@ fn draw_ctl(hwnd: HWND) {
                 let lit = panel_of(unsafe { GetParent(hwnd) }).and_then(|p| p.try_borrow().ok()?.hot_band);
                 draw_row_tint(c.at, lit.map_or((0, 0), |(_, band)| band.corners_of(c.at)), tint);
             }
-            draw_destination(c.at, &text, *custom, *overridden, dpi);
+            draw_destination(c.at, &text, *custom, *overridden, enabled, dpi);
         }
         Look::Section { title, icon, open, marks, warn, summary } => {
             // The panel lights the whole header under the pointer; only a press is drawn here.
@@ -1090,7 +1100,7 @@ fn draw_ctl(hwnd: HWND) {
             }
             paint::text([x + 11, y, w - 22, h], &text, Font::Mono, Role::Text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        Look::Edit { .. } => {} // Native edits paint their own text.
+        Look::EditLabel | Look::Edit { .. } => {} // Native controls paint their own text.
         Look::Combo { .. } | Look::CopyCombo { .. } => {
             paint::fill(c.at, 4, Role::Ctl, Role::CtlBorder);
             if !theme::contrast() {
@@ -1470,6 +1480,9 @@ pub fn set(panel: HWND, surface: Surface) {
                     place_child(hwnd, item.at, p.scroll, dpi, SWP_NOREDRAW);
                     changed = true;
                 }
+                if item.look == Look::EditLabel && moved_dpi {
+                    unsafe { SendMessageW(hwnd, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1) };
+                }
                 if matches!(item.look, Look::Edit { .. }) {
                     if moved_dpi {
                         edit_font(hwnd, dpi);
@@ -1571,11 +1584,45 @@ pub(super) fn edit_font(edit: HWND, dpi: u32) {
     }
 }
 
+pub(super) fn edit_label_color(dc: HDC) -> LRESULT {
+    let bg = theme::colorref(theme::color(Role::Bg));
+    unsafe {
+        SetTextColor(dc, theme::colorref(theme::color(Role::Text)));
+        SetBkColor(dc, bg);
+        SetDCBrushColor(dc, bg);
+        GetStockObject(DC_BRUSH) as LRESULT
+    }
+}
+
 /// Makes the control for `item`, in the tab order just after `after` (first, given `HWND_TOP`).
 fn make_ctl(panel: HWND, item: &Item, scroll: i32, dpi: u32, after: HWND) -> HWND {
-    if let Look::Edit { secret } = item.look {
+    if matches!(item.look, Look::EditLabel | Look::Edit { .. }) {
         let (x, y, w, h) = pixels(item.at, scroll, dpi);
-        let hwnd = make_edit(panel, item.id, [x, y, w, h], &item.text, secret, dpi);
+        let hwnd = match item.look {
+            Look::Edit { secret } => make_edit(panel, item.id, [x, y, w, h], &item.text, secret, dpi),
+            _ => unsafe {
+                const SS_CENTERIMAGE: u32 = 0x200;
+                const SS_NOPREFIX: u32 = 0x80;
+                let label = CreateWindowExW(
+                    WS_EX_NOPARENTNOTIFY,
+                    wide("STATIC").as_ptr(),
+                    wide(&item.text).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_NOPREFIX,
+                    x,
+                    y,
+                    w,
+                    h,
+                    panel,
+                    item.id as usize as HMENU,
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if !label.is_null() {
+                    SendMessageW(label, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1);
+                }
+                label
+            },
+        };
         if !hwnd.is_null() {
             unsafe {
                 EnableWindow(hwnd, item.enabled.into());
