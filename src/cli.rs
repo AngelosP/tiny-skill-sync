@@ -2108,6 +2108,7 @@ mod tests {
             remote_path: None,
             folder_missing: false,
             plugin: None,
+            copies: Vec::new(),
         };
 
         let mut out = String::new();

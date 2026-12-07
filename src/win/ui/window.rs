@@ -546,7 +546,7 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
                 )
             },
         ),
-        Some(Page::Settings) => {
+        Some(Page::Settings | Page::Destination(_)) => {
             let skills_dir = snap.skills_dir.display().to_string();
             let startup = match &st.startup {
                 Some(Ok(state)) => Ok(state),
@@ -672,7 +672,7 @@ fn go(hwnd: HWND, page: Option<Page>) {
         shell::dismiss_source();
     }
     // Read before the state is borrowed, and again each time: it may have been changed in Task Manager meanwhile.
-    let startup = (page == Some(Page::Settings)).then(startup_now);
+    let startup = matches!(page, Some(Page::Settings | Page::Destination(_))).then(startup_now);
     let read = startup.is_some();
     let Some((changed, panel)) = with_state(|st| {
         let changed = st.page != page;
@@ -1376,7 +1376,7 @@ fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     let from_card = !preview && page::expandable(&row);
     let actions = if preview { Vec::new() } else { row.actions };
     let repo = source.id.clone();
-    let view = DiffView { source, skill: row.name.clone(), preview, actions, report: Report::Loading, file: 0, gaps: Vec::new() };
+    let view = DiffView { source, skill: row.name.clone(), destination_name: None, preview, actions, report: Report::Loading, file: 0, gaps: Vec::new() };
     let Some(p) = with_state(|st| {
         st.diff = Some(view);
         st.from_card = from_card;
@@ -1598,6 +1598,7 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
                 go(hwnd, Some(page));
             }
         }
+        (Hit::Destination(_) | Hit::SourceDestination(_), _) => {}
         (Hit::Skill(j, part), _) => skill(hwnd, j, part),
         (Hit::File(i), _) => show_file(hwnd, i),
         (Hit::Gap(r), _) => open_gap(hwnd, r),
@@ -1697,7 +1698,7 @@ fn on_activate(hwnd: HWND, active: bool) -> bool {
     }
     // A token may have been saved or deleted with `tss` meanwhile, and Start with Windows changed in Task Manager.
     let saved = cred::has_token();
-    let settings = with_state(|st| st.page == Some(Page::Settings)).unwrap_or(false);
+    let settings = with_state(|st| matches!(&st.page, Some(Page::Settings | Page::Destination(_)))).unwrap_or(false);
     let startup = settings.then(startup_now);
     let focus = with_state(|st| {
         st.token_saved = saved;
