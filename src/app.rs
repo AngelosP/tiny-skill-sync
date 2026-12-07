@@ -2991,6 +2991,11 @@ mod tests {
         assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
         assert_eq!(finish_save(&mut app), [Job::check_lane("s".into())], "only the source turned on for Codex is checked");
         assert_eq!(app.cfg().find_source("s").unwrap().destinations[CODEX].skills, Some(true));
+
+        let mut app = App::new(app.cfg().clone(), "unused".into());
+        app.queue.clear();
+        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(false))), Ok(true));
+        assert!(finish_save(&mut app).is_empty(), "turning a source off for Codex checks nothing");
     }
 
     /// Hands the one waiting settings save to a worker that saved it, and returns the jobs queued after it.
