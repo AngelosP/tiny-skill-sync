@@ -1266,23 +1266,28 @@ fn kind_groups(out: &mut String, cfg: &Config, view: &SourceView) {
     }
 }
 
-/// Rows that need the user are marked with '!' and followed by the commands that settle them.
-fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool, dest: Option<&str>) {
+/// Rows that need the user are marked with '!' and followed by the commands that settle them. `dest` is the ID and
+/// name of the destination whose copy the rows are, or `None` for Copilot's: only another destination's rows name it.
+fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool, dest: Option<(&str, &str)>) {
     for row in rows {
         if !all && row.level == Level::Ok {
             continue;
         }
         let mark = if row.level == Level::Ok { ' ' } else { '!' };
         let detail = printable(&row.text);
+        let name = match dest {
+            Some((_, label)) => format!("{} ({})", printable(&row.name), printable(label)),
+            None => printable(&row.name).into_owned(),
+        };
         if row.plugin.is_some() && !detail.starts_with(row.tag) {
-            say!(out, "  {mark} {}: {}. {detail}", printable(&row.name), row.tag);
+            say!(out, "  {mark} {name}: {}. {detail}", row.tag);
         } else {
-            say!(out, "  {mark} {}: {detail}", printable(&row.name));
+            say!(out, "  {mark} {name}: {detail}");
         }
         if let Some(plugin) = &row.plugin {
             say!(out, "      {}", printable(&plugin.facts()));
         }
-        let (typed, untyped) = hints(repo_id, row, dest);
+        let (typed, untyped) = hints(repo_id, row, dest.map(|(id, _)| id));
         let width = typed.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0);
         for (cmd, label) in typed {
             say!(out, "      {cmd:<width$}   ({label})");
@@ -1584,7 +1589,7 @@ fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyR
             if !delivered {
                 say!(out, "  This destination is off for this source; what is there is left as it is.");
             }
-            rows(out, &view.id, &view.skills, true, Some(dest));
+            rows(out, &view.id, &view.skills, true, Some((dest, name)));
             if delivered && source.enabled {
                 level = level.max(view.level);
             }
@@ -1624,7 +1629,7 @@ fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report
                     say!(out, "  {line}");
                 }
             }
-            rows(out, &view.id, &view.skills, false, Some(&dest));
+            rows(out, &view.id, &view.skills, false, Some((&dest, &name)));
             level = level.max(view.level);
         }
     }
@@ -1651,6 +1656,14 @@ fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Res
     if !cfg.destinations.ids().iter().any(|id| id == dest) {
         let known = cfg.destinations.ids().join(", ");
         return Err(Fail::Usage(format!("there is no destination '{}'; the destinations are: {known}", printable(dest))));
+    }
+    // A destination that is off for this source holds no live copy to settle; Copilot's answer is the type switch,
+    // and its command keeps meaning what it always has.
+    if dest != crate::destination::COPILOT && !cfg.delivers(&repo.source, dest, repo.kind) {
+        let on: Vec<String> = cfg.destinations.ids().into_iter().filter(|d| cfg.delivers(&repo.source, d, repo.kind)).collect();
+        let on = if on.is_empty() { "none".to_string() } else { on.join(", ") };
+        let nouns = repo.kind.nouns().1;
+        return Err(Fail::Usage(format!("'{}' does not receive the {nouns} of '{}'; the destinations that do are: {on}", printable(dest), repo.source)));
     }
     // The engine checks `replace` against upstream itself. The other two only change a list, so a typo would be
     // recorded as it is: the name is checked here.
@@ -2568,7 +2581,8 @@ mod tests {
 
         // A copy in another destination is settled with the destination named, and a deletion is confirmed for it alone.
         let mut out = String::new();
-        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine, Action::RemoveThem])], true, Some("codex"));
+        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine, Action::RemoveThem])], true, Some(("codex", "Codex")));
+        assert!(out.contains("! alpha (Codex): Edited locally"), "another destination's row names it after the skill:\n{out}");
         assert!(out.contains("tss resolve fx alpha replace --destination codex"), "{out}");
         assert!(out.contains("tss resolve fx alpha keep --destination codex"), "{out}");
         assert!(out.contains("tss check fx --delete-all --destination codex"), "{out}");

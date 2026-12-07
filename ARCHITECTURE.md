@@ -383,7 +383,10 @@ A copy of an Agents or Instructions file that fails midway reports only a copy-l
 `add NAME [--skills DIR] [--agents DIR] [--instructions DIR]`, `ID folder KIND DIR|none`, `ID rename NAME` and
 `remove ID` change them. `tss source REPO destination DEST KIND=on|off|default` is the per-source override.
 `tss check` and `tss status` show a section per destination copy, `tss check REPO --delete-all --destination DEST`
-confirms one copy's empty listing, and `tss resolve REPO ITEM ACTION --destination DEST` settles one copy.
+confirms one copy's empty listing, and `tss resolve REPO ITEM ACTION --destination DEST` settles one copy. A row of
+another destination's copy carries that destination's name after the item (`! alpha (Codex): Update held: edited
+locally`); Copilot's rows keep today's wording. A destination that is unknown, or that does not receive the source's
+type (its route is off), is a bad command line (exit 3) and names the destinations that do; nothing is written.
 
 ## Deciding: the reconcile table
 
