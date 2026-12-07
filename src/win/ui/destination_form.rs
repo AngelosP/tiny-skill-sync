@@ -654,9 +654,10 @@ mod tests {
         let mut saved_id = None;
         let mut save_form = |app: &mut App, request: Request, form: Form| {
             request.retry(Outcome::Saved(form), |form| {
-                app.edit_destinations(|cfg| {
-                    saved_id = Some(form.apply(cfg, None)?);
-                    Ok(())
+                app.edit_destination(|cfg| {
+                    let id = form.apply(cfg, None)?;
+                    saved_id = Some(id.clone());
+                    Ok(id)
                 })
                 .map(drop)
             })

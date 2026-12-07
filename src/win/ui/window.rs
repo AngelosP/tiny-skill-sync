@@ -147,7 +147,7 @@ impl Win {
 
     fn destination(&self) -> Option<DestinationInfo> {
         let Some(Page::Destination(id)) = &self.page else { return None };
-        self.snap.as_ref()?.cfg.destination_list().into_iter().find(|d| d.id == *id)
+        self.snap.as_ref()?.destinations.iter().find(|d| d.id == *id).cloned()
     }
 }
 
@@ -647,7 +647,7 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
                 app_update_status: &snap.app_update_status,
                 global: snap.cfg.global(),
             };
-            page::settings_page_with_destinations(&settings, &snap.cfg.destination_list(), w, fit)
+            page::settings_page_with_destinations(&settings, &snap.destinations, w, fit)
         }
         None => page::welcome(w, fit),
     }
@@ -761,6 +761,9 @@ fn go(hwnd: HWND, page: Option<Page>) {
             return;
         }
         shell::dismiss_source();
+    }
+    if matches!(page, Some(Page::Settings | Page::Destination(_))) {
+        shell::list_destinations();
     }
     // Read before the state is borrowed, and again each time: it may have been changed in Task Manager meanwhile.
     let startup = (page == Some(Page::Settings)).then(startup_now);
@@ -1222,7 +1225,7 @@ fn destination_default(hwnd: HWND, n: i32, toggle: HWND) {
     let on = unsafe { SendMessageW(toggle, BM_GETCHECK, 0, 0) } != 0;
     let edit = with_state(|st| destinations::destination_default_edit(n, on, &st.destination()?)).flatten();
     if let Some(edit) = edit {
-        let _ = shell::edit_destinations(|cfg| edit.apply(cfg));
+        let _ = shell::edit_destination(|cfg| edit.apply(cfg));
     }
     update(hwnd);
 }
@@ -1285,9 +1288,10 @@ fn edit_custom_destination(hwnd: HWND, mode: Mode) {
             return;
         }
         let Some(retry) = request.retry(outcome, |form| {
-            shell::edit_destinations_quiet(|cfg| {
-                saved_id = Some(form.apply(cfg, original.as_ref())?);
-                Ok(())
+            shell::edit_destination_quiet(|cfg| {
+                let id = form.apply(cfg, original.as_ref())?;
+                saved_id = Some(id.clone());
+                Ok(id)
             })
             .map(drop)
         }) else {

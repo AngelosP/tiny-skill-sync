@@ -223,6 +223,8 @@ pub enum Look {
         destination_id: String,
         custom: bool,
         overridden: bool,
+        /// The caption is why the destination cannot be used, on one line in the warning ink.
+        problem: bool,
     },
     /// A skill header. `disclosure` is its expanded state, or None for a flat row. `copy` names the copy a grouped row's
     /// folder commands read.
@@ -863,7 +865,7 @@ pub(super) fn destination_caption_width(w: i32, status_w: i32) -> i32 {
     (w - DEST_TEXT_INSET - DEST_STATUS_INSET - destination_status_width(w, status_w) - 8).max(0)
 }
 
-fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bool, interactive: bool, dpi: u32) {
+fn draw_destination([x, y, w, h]: Rect, text: &str, [custom, overridden, problem, interactive]: [bool; 4], dpi: u32) {
     let mut fields = text.splitn(3, '\n');
     let title = fields.next().unwrap_or_default();
     let caption = fields.next().unwrap_or_default();
@@ -886,7 +888,11 @@ fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bo
     } else {
         paint::line([left, top, tw, 20], title, Font::Body, Role::Text);
     }
-    paint::text([left, top + 20, tw, h - 36], caption, Font::Caption, Role::Text2, DT_WORDBREAK | DT_EDITCONTROL);
+    if problem {
+        paint::text([left, top + 20, tw, 16], caption, Font::Caption, Role::Warn, DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        paint::text([left, top + 20, tw, h - 36], caption, Font::Caption, Role::Text2, DT_WORDBREAK | DT_EDITCONTROL);
+    }
     let sw = destination_status_width(w, status_w);
     let right = x + w - DEST_STATUS_INSET;
     let ink = if overridden { Role::AccentText } else { Role::Text2 };
@@ -988,12 +994,12 @@ fn draw_ctl(hwnd: HWND) {
         }
         Look::Source { mark, selected, parts } => draw_source(c.at, mark, *selected, tint, parts),
         Look::Nav { mark, ink, selected } => draw_nav(c.at, mark, *ink, *selected, tint, &text),
-        Look::DestinationRow { custom, overridden, .. } => {
+        Look::DestinationRow { custom, overridden, problem, .. } => {
             if tint == Role::Sel {
                 let lit = panel_of(unsafe { GetParent(hwnd) }).and_then(|p| p.try_borrow().ok()?.hot_band);
                 draw_row_tint(c.at, lit.map_or((0, 0), |(_, band)| band.corners_of(c.at)), tint);
             }
-            draw_destination(c.at, &text, *custom, *overridden, enabled, dpi);
+            draw_destination(c.at, &text, [*custom, *overridden, *problem, enabled], dpi);
         }
         Look::Section { title, icon, open, marks, warn, summary } => {
             // The panel lights the whole header under the pointer; only a press is drawn here.
@@ -2450,7 +2456,7 @@ mod tests {
                 id: n,
                 at,
                 text: text.into(),
-                look: Look::DestinationRow { destination_id: id.into(), custom: true, overridden: true },
+                look: Look::DestinationRow { destination_id: id.into(), custom: true, overridden: true, problem: false },
                 enabled: true,
             }],
             row_bands: vec![RowBand { at, round: (5, 5) }],

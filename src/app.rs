@@ -494,6 +494,8 @@ pub struct ConfigSave {
     pub portable: bool,
     pub revert_on_failure: bool,
     intent: SaveIntent,
+    /// The destination a destination edit changes: the worker refuses the save when it gives it a new problem.
+    dest: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -531,6 +533,8 @@ pub struct Order {
     pub settings_initialized: bool,
     pub reload_settings: bool,
     pub config_saves: Vec<ConfigSave>,
+    /// List the destinations with their folders and problems. It reads the disk, so a poll never does.
+    pub list_destinations: bool,
     plugin_rows: Vec<String>,
     update_generation: u64,
     /// Run it as background work: lower CPU, I/O and memory priority, so it never gets in the way.
@@ -621,7 +625,15 @@ pub struct Done {
     /// The display cache, read when the app starts.
     pub seen: Option<std::collections::BTreeMap<String, crate::seen::Seen>>,
     pub update: Option<UpdateState>,
+    /// The destinations as Settings shows them, when the order asked for them.
+    pub destinations: Option<Listed>,
 }
+
+/// The destinations as the worker listed them, and the settings it listed them from.
+pub type Listed = (Config, Vec<crate::destination::DestinationInfo>);
+
+pub const STILL_SAVING: &str = "Settings are still being saved. Try again in a moment.";
+pub const CHECK_RUNNING: &str = "A check is running. Try again when it finishes.";
 
 /// Runs one order. Called on the worker thread, which owns the engine.
 /// Where the worker gave a lane a fresh ID while saving (`asked` became `saved`), give the same lane in `target` that
@@ -667,10 +679,11 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
             carry_lane_ids(asked, saved, &mut save.after);
         }
         let carried = save.after.clone();
-        let lanes = match save.intent {
+        let checked = save.dest.as_deref().map_or(Ok(()), |dest| crate::engine::check_destination_change(engine.paths(), &save.before, &save.after, dest));
+        let lanes = checked.and_then(|()| match save.intent {
             SaveIntent::CheckNewLanes => engine.fresh_lane_ids(&save.before, &mut save.after),
             SaveIntent::SaveOnly => Ok(()),
-        };
+        });
         let result = lanes.and_then(|()| {
             order
                 .settings_source
@@ -908,6 +921,7 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
         config_saves,
         settings_checked: loads_settings && probe_portable,
         seen: (order.job == Job::Startup).then(|| crate::seen::load(&engine.paths().seen_file())),
+        destinations: order.list_destinations.then(|| (cfg.clone(), crate::engine::destination_list(engine.paths(), &cfg))),
         result,
         update: updates.map(|u| UpdateState { generation: order.update_generation, clock: u.clock, staged: u.staged(), status: update_status, disk, restart }),
     }
@@ -1177,6 +1191,12 @@ pub struct App {
     /// Said on the status line when the first look is done: this tray restarted into the update the one before it
     /// installed.
     restart_note: Option<String>,
+    /// The next order that may read the disk lists the destinations again.
+    destinations_wanted: bool,
+    /// The destinations as the worker last listed them, with their folders and problems, and the settings it listed.
+    destinations: Option<Listed>,
+    /// The order the worker is running carries settings saves.
+    saves_sent: bool,
 }
 
 impl App {
@@ -1221,11 +1241,29 @@ impl App {
             quitting: false,
             state_stamp: None,
             restart_note: None,
+            destinations_wanted: true,
+            destinations: None,
+            saves_sent: false,
         }
     }
 
     pub fn cfg(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The destinations Settings shows: as the worker last listed them, with their folders and problems, while the
+    /// settings are the ones it listed; otherwise only what the settings say.
+    pub fn destination_list(&self) -> Vec<crate::destination::DestinationInfo> {
+        match &self.destinations {
+            Some((cfg, list)) if *cfg == self.cfg => list.clone(),
+            _ => self.cfg.destination_list(),
+        }
+    }
+
+    /// Settings is shown: list the destinations again on the worker.
+    pub fn list_destinations(&mut self) {
+        self.destinations_wanted = true;
+        self.want(Job::Plan);
     }
 
     pub fn draft(&self) -> Option<&SourceDraft> {
@@ -1420,21 +1458,39 @@ impl App {
 
     /// Apply a destination-only edit to a snapshot so a refusal never leaves half an edit queued.
     pub(crate) fn edit_destinations(&mut self, change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<bool, String> {
+        self.edit_destinations_of(|cfg| change(cfg).map(|()| None))
+    }
+
+    /// Like [`App::edit_destinations`], for an edit of the one destination `change` returns: the worker refuses to save
+    /// it when it gives that destination a problem it did not have, such as a folder that clashes with another.
+    pub fn edit_destination(&mut self, change: impl FnOnce(&mut Config) -> Result<String, String>) -> Result<bool, String> {
+        self.edit_destinations_of(|cfg| change(cfg).map(Some))
+    }
+
+    fn edit_destinations_of(&mut self, change: impl FnOnce(&mut Config) -> Result<Option<String>, String>) -> Result<bool, String> {
         self.check_destination_edit()?;
+        let mut after = self.cfg.clone();
+        let dest = change(&mut after)?;
+        Ok(self.save_destination_edit(after, dest))
+    }
+
+    fn save_destination_edit(&mut self, after: Config, dest: Option<String>) -> bool {
         let before = self.cfg.clone();
-        let mut after = before.clone();
-        change(&mut after)?;
         if before == after {
-            return Ok(false);
+            return false;
         }
-        self.save_edit(before, after, SaveIntent::SaveOnly);
-        Ok(true)
+        self.set_cfg(after.clone(), self.skills_dir.clone());
+        self.enqueue_config_save(ConfigSave { before, after, portable: self.portable_mode, revert_on_failure: true, intent: SaveIntent::SaveOnly, dest });
+        true
     }
 
     pub fn edit_source_destination(&mut self, source: &str, dest: &str, edit: SourceRouteEdit) -> Result<bool, String> {
-        self.edit_destinations(|cfg| match edit {
-            SourceRouteEdit::Set(kind, value) => cfg.set_source_route(source, dest, kind, value),
-            SourceRouteEdit::Reset => ROUTED.into_iter().try_for_each(|kind| cfg.set_source_route(source, dest, kind, None)),
+        self.edit_destination(|cfg| {
+            match edit {
+                SourceRouteEdit::Set(kind, value) => cfg.set_source_route(source, dest, kind, value),
+                SourceRouteEdit::Reset => ROUTED.into_iter().try_for_each(|kind| cfg.set_source_route(source, dest, kind, None)),
+            }
+            .map(|()| dest.to_owned())
         })
     }
 
@@ -1466,7 +1522,10 @@ impl App {
 
     fn check_destination_edit(&self) -> Result<(), String> {
         if self.portable_probe_pending() {
-            Err("Settings are being checked. Try again in a moment.".into())
+            Err(CHECK_RUNNING.into())
+        } else if self.saves_sent || !self.config_saves.is_empty() {
+            // One destination edit at a time, so the worker checks each against the settings that stand.
+            Err(STILL_SAVING.into())
         } else if self.quitting || self.saving_source() {
             Err("Destination choices cannot be changed now.".into())
         } else {
@@ -1476,7 +1535,7 @@ impl App {
 
     fn save_edit(&mut self, before: Config, after: Config, intent: SaveIntent) {
         self.set_cfg(after.clone(), self.skills_dir.clone());
-        self.enqueue_config_save(ConfigSave { before, after, portable: self.portable_mode, revert_on_failure: true, intent });
+        self.enqueue_config_save(ConfigSave { before, after, portable: self.portable_mode, revert_on_failure: true, intent, dest: None });
     }
 
     pub fn skills_dir(&self) -> &PathBuf {
@@ -1526,11 +1585,12 @@ impl App {
     }
 
     pub fn queue_config_save(&mut self, before: Config, after: Config, portable: bool, revert_on_failure: bool) {
-        self.enqueue_config_save(ConfigSave { before, after, portable, revert_on_failure, intent: SaveIntent::CheckNewLanes });
+        self.enqueue_config_save(ConfigSave { before, after, portable, revert_on_failure, intent: SaveIntent::CheckNewLanes, dest: None });
     }
 
     fn enqueue_config_save(&mut self, save: ConfigSave) {
         self.config_saves.push(save);
+        self.destinations_wanted = true;
         self.want(Job::Plan);
     }
 
@@ -1542,6 +1602,7 @@ impl App {
             self.invalidate_draft();
         }
         self.retain_current_work(&loaded.config, moved);
+        self.destinations_wanted |= moved || self.cfg != loaded.config;
         self.cfg = loaded.config;
         self.skills_dir = loaded.skills_dir;
         self.portable_mode = loaded.portable;
@@ -1787,6 +1848,9 @@ impl App {
         let background = matches!(job, Job::Poll | Job::ScheduledUpdate) || (matches!(job, Job::LoadSettings | Job::Startup) && self.at_sign_in);
         let reload_settings = std::mem::take(&mut self.reload_settings_pending);
         let config_saves = std::mem::take(&mut self.config_saves);
+        self.saves_sent = !config_saves.is_empty();
+        let list_destinations = self.destinations_wanted && !matches!(job, Job::Poll | Job::ScheduledUpdate | Job::InstallOnQuit { .. } | Job::Flush);
+        self.destinations_wanted &= !list_destinations;
         let plugin_rows = if job == Job::Poll {
             self.cfg.repos().iter().filter(|r| r.kind == SourceKind::Plugins && self.board.has_plugin_rows(&r.id)).map(|r| r.id.clone()).collect()
         } else {
@@ -1803,6 +1867,7 @@ impl App {
             reload_settings,
             update_generation: self.update_generation,
             config_saves,
+            list_destinations,
             background,
         })
     }
@@ -1832,6 +1897,7 @@ impl App {
             self.board.set_seen(seen);
         }
         let config_saves = done.config_saves;
+        self.saves_sent = false;
         if done.settings_checked && !self.reload_settings_pending && !self.queue.iter().any(|job| matches!(job, Job::Check(_))) {
             self.portable_probe_pending = false;
         }
@@ -2041,6 +2107,8 @@ impl App {
                 let text = format!("Settings could not be saved: {}", capitalized(&error));
                 self.board.say(now, Level::Error, text.clone());
                 settled.feedback = Some(text);
+                // The list was made from the settings that were refused; the next job lists the ones that stand.
+                self.destinations_wanted = true;
             } else {
                 if self.cfg == save.before {
                     self.set_cfg(save.after.clone(), self.skills_dir.clone());
@@ -2059,6 +2127,15 @@ impl App {
                     // A lane that syncs again, because its source or its type was turned back on, is checked now.
                     for r in save.after.repos() {
                         if r.enabled && save.before.find(&r.id).is_none_or(|old| !old.enabled) {
+                            self.want(Job::check_lane(r.id.clone()));
+                        }
+                    }
+                }
+                if self.cfg == save.after {
+                    // A lane that now reaches a destination it did not reach before is checked now, so it gets there.
+                    let others = save.after.destinations.ids().into_iter().filter(|d| d != COPILOT).collect::<Vec<_>>();
+                    for r in save.after.repos().iter().filter(|r| r.enabled && r.kind != SourceKind::Plugins) {
+                        if others.iter().any(|d| save.after.delivers(&r.id, d, r.kind) && !save.before.delivers(&r.id, d, r.kind)) {
                             self.want(Job::check_lane(r.id.clone()));
                         }
                     }
@@ -2083,6 +2160,13 @@ impl App {
         }
         for c in &done.copy_records {
             self.board.note_copy_records(&c.dest, &c.lane, c.last_check, &c.kept, &c.facts);
+        }
+        if let Some(list) = done.destinations {
+            self.destinations = Some(list);
+        }
+        if self.destinations_wanted && matches!(job, Job::Poll | Job::ScheduledUpdate) {
+            // A poll never reads the destinations; a save or reload that rode on it lists them in a job of its own.
+            self.want(Job::Plan);
         }
         if job == Job::Poll {
             self.hold(now + MIN_POLL_GAP);
@@ -2766,6 +2850,7 @@ mod tests {
             result: Ok(Answer::AppUpdate("staged before Off".into())),
             update: Some(UpdateState { generation, clock: app.update_clock, staged: Some("1.2.3".parse().unwrap()), status: None, disk: None, restart: None }),
             seen: None,
+            destinations: None,
             next_wake: None,
             last_checks: vec![],
             kept: vec![],
@@ -2878,27 +2963,155 @@ mod tests {
     }
 
     #[test]
-    fn destination_route_on_and_custom_add_save_without_a_check() {
+    fn destination_route_on_checks_only_its_lane_and_custom_add_saves_without_a_check() {
         use crate::destination::CODEX;
-        let cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        let cfg = Config::from_lanes(vec![
+            RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() },
+            RepoConfig { id: "t".into(), repo: "o/t".into(), ..RepoConfig::default() },
+        ]);
         let mut app = App::new(cfg, "unused".into());
         app.queue.clear();
-        let finish_save = |app: &mut App| {
-            let order = app.next_order().unwrap();
-            let [save] = order.config_saves.as_slice() else { panic!("one settings save") };
-            let mut done = app_update_done(order.job, app.update_generation, Ok(Answer::Planned));
-            done.config_saves.push(save.clone().outcome(Ok(())));
-            app.finish(done, 10);
-            assert!(app.queued().is_empty(), "saving a destination edit must not start a check");
-        };
-
-        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
-        finish_save(&mut app);
-        assert_eq!(app.cfg().find_source("s").unwrap().destinations[CODEX].skills, Some(true));
 
         assert_eq!(app.edit_destinations(|cfg| cfg.add_custom_destination("Team").map(drop)), Ok(true));
-        finish_save(&mut app);
+        assert!(finish_save(&mut app).is_empty(), "adding a destination must not start a check");
         assert!(app.cfg().destination_list().iter().any(|dest| dest.name == "Team"));
+
+        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("s".into())], "only the source turned on for Codex is checked");
+        assert_eq!(app.cfg().find_source("s").unwrap().destinations[CODEX].skills, Some(true));
+    }
+
+    /// Hands the one waiting settings save to a worker that saved it, and returns the jobs queued after it.
+    fn finish_save(app: &mut App) -> Vec<Job> {
+        let order = app.next_order().unwrap();
+        let [save] = order.config_saves.as_slice() else { panic!("one settings save") };
+        let mut done = app_update_done(order.job, app.update_generation, Ok(Answer::Planned));
+        done.config_saves.push(save.clone().outcome(Ok(())));
+        app.finish(done, 10);
+        app.queue.iter().cloned().collect()
+    }
+
+    #[test]
+    fn turning_codex_on_by_default_checks_only_the_skills_lanes_that_follow_the_default() {
+        use crate::destination::CODEX;
+        let lane = |id: &str, kind| RepoConfig { id: id.into(), repo: format!("o/{id}"), kind, ..RepoConfig::default() };
+        let mut cfg = Config::from_lanes(vec![
+            lane("follows", SourceKind::Skills),
+            lane("opted-out", SourceKind::Skills),
+            lane("agents", SourceKind::Agents),
+            RepoConfig { enabled: false, ..lane("paused", SourceKind::Skills) },
+        ]);
+        cfg.set_source_route("opted-out", CODEX, SourceKind::Skills, Some(false)).unwrap();
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        let on = |cfg: &mut Config| cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).map(|()| CODEX.to_owned());
+        assert_eq!(app.edit_destination(on), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("follows".into())]);
+    }
+
+    #[test]
+    fn turning_off_renaming_moving_or_removing_a_destination_checks_nothing() {
+        let mut cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        let id = cfg.add_custom_destination("Team").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(r"D:\team\skills")).unwrap();
+        cfg.set_destination_default(&id, SourceKind::Skills, Some(true)).unwrap();
+        assert!(cfg.delivers("s", &id, SourceKind::Skills));
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        let dest = id.clone();
+        assert_eq!(app.edit_destination(|cfg| cfg.rename_custom_destination(&dest, "Shared").map(|()| dest.clone())), Ok(true));
+        assert!(finish_save(&mut app).is_empty(), "rename");
+        assert_eq!(app.edit_destination(|cfg| cfg.set_custom_folder(&dest, SourceKind::Skills, Some(r"E:\moved\skills")).map(|()| dest.clone())), Ok(true));
+        assert!(finish_save(&mut app).is_empty(), "a folder moved from one place to another");
+        assert_eq!(app.edit_destination(|cfg| cfg.set_destination_default(&dest, SourceKind::Skills, Some(false)).map(|()| dest.clone())), Ok(true));
+        assert!(finish_save(&mut app).is_empty(), "off");
+        assert_eq!(app.edit_destinations(|cfg| cfg.remove_custom_destination(&dest)), Ok(true));
+        assert!(finish_save(&mut app).is_empty(), "remove");
+    }
+
+    #[test]
+    fn a_poll_never_lists_the_destinations_but_a_save_it_carried_gets_a_plan_that_does() {
+        let mut app = App::new(Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]), "unused".into());
+        assert!(app.next_order().unwrap().list_destinations, "the first job lists them");
+        app.busy = None;
+        app.queue.clear();
+        app.want(Job::Poll);
+        assert!(app.edit_destinations(|cfg| cfg.add_custom_destination("Team").map(drop)).is_ok());
+        let order = app.next_order().unwrap();
+        assert_eq!((order.job.clone(), order.config_saves.len()), (Job::Poll, 1), "the save rides on the poll");
+        assert!(!order.list_destinations);
+        let mut done = app_update_done(Job::Poll, app.update_generation, Ok(Answer::Planned));
+        done.config_saves.push(order.config_saves[0].clone().outcome(Ok(())));
+        app.finish(done, 10);
+        assert_eq!(app.queued(), &[Job::Plan]);
+        assert!(app.next_order().unwrap().list_destinations);
+    }
+
+    #[test]
+    fn the_listed_problems_are_shown_only_while_the_settings_are_the_ones_listed() {
+        use crate::destination::CODEX;
+        let mut cfg = Config::default();
+        let mut app = App::new(cfg.clone(), "unused".into());
+        let mut found = cfg.destination_list();
+        found[2].problem = Some("The Skills folder overlaps the Copilot skills folder.".into());
+        found[2].types[0].folder = Some(r"D:\codex".into());
+        let mut done = app_update_done(Job::Plan, app.update_generation, Ok(Answer::Planned));
+        done.destinations = Some((cfg.clone(), found.clone()));
+        app.finish(done, 10);
+        assert_eq!(app.destination_list(), found);
+        cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).unwrap();
+        app.cfg = cfg.clone();
+        assert_eq!(app.destination_list(), cfg.destination_list(), "a list made from other settings is never shown");
+    }
+
+    #[test]
+    fn an_unchanged_settings_reload_does_not_list_the_destinations() {
+        let mut app = App::new(Config::default(), "unused".into());
+        assert!(app.next_order().unwrap().list_destinations);
+        app.busy = None;
+        app.queue.clear();
+        app.request_settings_reload();
+        assert!(!app.next_order().unwrap().list_destinations);
+    }
+
+    #[test]
+    fn a_second_destination_edit_waits_for_the_first_to_be_saved() {
+        use crate::destination::{CLAUDE, CODEX};
+        let mut app = App::new(Config::default(), "unused".into());
+        app.queue.clear();
+        let on = |dest: &'static str| move |cfg: &mut Config| cfg.set_destination_default(dest, SourceKind::Skills, Some(true)).map(|()| dest.to_owned());
+        assert_eq!(app.edit_destination(on(CODEX)), Ok(true));
+        assert_eq!(app.edit_destination(on(CLAUDE)), Err(STILL_SAVING.into()), "queued");
+        let order = app.next_order().unwrap();
+        assert_eq!(app.edit_destination(on(CLAUDE)), Err(STILL_SAVING.into()), "sent, not yet answered");
+        let mut done = app_update_done(order.job, app.update_generation, Ok(Answer::Planned));
+        done.config_saves.push(order.config_saves[0].clone().outcome(Ok(())));
+        app.finish(done, 10);
+        assert_eq!(app.edit_destination(on(CLAUDE)), Ok(true));
+    }
+
+    #[test]
+    fn a_per_source_reset_to_a_default_that_is_on_checks_that_lane() {
+        use crate::destination::CODEX;
+        let mut cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).unwrap();
+        cfg.set_source_route("s", CODEX, SourceKind::Skills, Some(false)).unwrap();
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Reset), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("s".into())]);
+    }
+
+    #[test]
+    fn turning_a_custom_default_on_checks_the_agents_lane_it_now_reaches() {
+        let lane = |id: &str, kind| RepoConfig { id: id.into(), repo: format!("o/{id}"), kind, ..RepoConfig::default() };
+        let mut cfg = Config::from_lanes(vec![lane("skills", SourceKind::Skills), lane("agents", SourceKind::Agents)]);
+        let id = cfg.add_custom_destination("Team").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Agents, Some(r"D:\team\agents")).unwrap();
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        assert_eq!(app.edit_destination(|cfg| cfg.set_destination_default(&id, SourceKind::Agents, Some(true)).map(|()| id.clone())), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("agents".into())]);
     }
 
     #[test]
@@ -2942,8 +3155,10 @@ mod tests {
         let mut app = App::new(before.clone(), PathBuf::from("unused"));
         app.queue.clear();
         let mut done = app_update_done(Job::Plan, app.update_generation, Ok(Answer::Planned));
-        done.config_saves =
-            vec![ConfigSave { before, after: after.clone(), portable: false, revert_on_failure: false, intent: SaveIntent::CheckNewLanes }.outcome(Ok(()))];
+        done.config_saves = vec![
+            ConfigSave { before, after: after.clone(), portable: false, revert_on_failure: false, intent: SaveIntent::CheckNewLanes, dest: None }
+                .outcome(Ok(())),
+        ];
         app.finish(done, 10);
         assert_eq!(app.cfg, after);
         assert!(app.queue.contains(&Job::check_lane(agents)), "the lane turned on is checked: {:?}", app.queue);
@@ -2956,6 +3171,7 @@ mod tests {
             result,
             update: Some(UpdateState { generation, clock: None, staged: None, status: None, disk: None, restart: None }),
             seen: None,
+            destinations: None,
             next_wake: None,
             last_checks: vec![],
             kept: vec![],

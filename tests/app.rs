@@ -104,6 +104,7 @@ fn answer(app: &mut App, result: Result<Answer, EngineError>, next_wake: Option<
             settings_checked: false,
             update: None,
             seen: None,
+            destinations: None,
         },
         now,
     )
@@ -750,7 +751,62 @@ fn destination_edit_saves_settings_file_without_renaming_lanes() {
     assert_eq!(source.destinations[CODEX].skills, Some(true));
     assert_eq!(source.lanes, initial.find_source("fx").unwrap().lanes);
     assert_eq!(&saved, app.cfg());
-    assert!(app.queued().is_empty());
+    let lanes: Vec<Job> = initial.repos().iter().filter(|r| r.source == "fx" && r.kind == SourceKind::Skills).map(|r| Job::check_lane(r.id.clone())).collect();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(app.queued().iter().cloned().collect::<Vec<_>>(), lanes, "the Skills lane that now reaches Codex is checked, and nothing else");
+}
+
+#[test]
+fn a_custom_folder_inside_the_copilot_skills_folder_is_refused_and_nothing_is_saved() {
+    let mut s = Setup::fresh("app-destination-clash");
+    let initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    let bytes = std::fs::read(&file).unwrap();
+
+    let nested = s.w.skills.join("team").to_string_lossy().into_owned();
+    let add = |cfg: &mut Config| {
+        let id = cfg.add_custom_destination("Team")?;
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(&nested))?;
+        cfg.set_destination_default(&id, SourceKind::Skills, Some(true))?;
+        Ok(id)
+    };
+    assert_eq!(app.edit_destination(add), Ok(true));
+    let told = last(run(&mut app, &mut s.engine, T0));
+    let text = told.feedback.unwrap_or_default();
+    assert!(text.starts_with("Settings could not be saved: The Skills folder") && text.contains("overlaps"), "{text}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "a refused change leaves the settings file as it was");
+    assert_eq!(app.cfg(), &initial);
+    assert!(!app.queued().iter().any(|job| matches!(job, Job::Check(_))), "{:?}", app.queued());
+}
+
+#[test]
+fn a_refused_folder_change_leaves_no_problem_shown_for_the_settings_that_stand() {
+    let mut s = Setup::fresh("app-destination-refused-list");
+    let mut initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let team = initial.add_custom_destination("Team").unwrap();
+    initial.set_custom_folder(&team, SourceKind::Skills, Some(&s.w.root.join("team").to_string_lossy())).unwrap();
+    initial.set_destination_default(&team, SourceKind::Skills, Some(true)).unwrap();
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    let bytes = std::fs::read(&file).unwrap();
+
+    let inside = s.w.skills.join("team").to_string_lossy().into_owned();
+    assert_eq!(app.edit_destination(|cfg| cfg.set_custom_folder(&team, SourceKind::Skills, Some(&inside)).map(|()| team.clone())), Ok(true));
+    let told = run(&mut app, &mut s.engine, T0);
+    assert!(told.iter().any(|(_, t)| t.feedback.as_deref().is_some_and(|f| f.starts_with("Settings could not be saved: The Skills folder"))), "{told:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(app.cfg(), &initial);
+    let shown = app.destination_list();
+    let shown = shown.iter().find(|d| d.id == team).unwrap();
+    assert_eq!(shown.problem, None, "the refused folder's problem is not shown against the settings that stand");
+    assert_eq!(shown.types[0].folder, initial.destination_list().iter().find(|d| d.id == team).unwrap().types[0].folder);
 }
 
 #[test]
@@ -1205,6 +1261,7 @@ fn quitting_drops_what_is_waiting_and_saves_last() {
         settings_checked: false,
         update: None,
         seen: None,
+        destinations: None,
     };
     app.finish(done, T0);
     assert!(app.is_idle());
@@ -1239,6 +1296,7 @@ fn checking_settings_blocks_local_edits_until_the_worker_finishes() {
             settings_checked: true,
             update: None,
             seen: None,
+            destinations: None,
         },
         T0,
     );
@@ -2371,6 +2429,7 @@ fn signin_diff_is_bound_to_the_current_view_and_offline_preview_never_opens() {
             config_saves: vec![],
             settings_checked: false,
             seen: None,
+            destinations: None,
             update: None,
         },
         T0,
