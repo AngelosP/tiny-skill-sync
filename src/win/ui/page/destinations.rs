@@ -307,12 +307,11 @@ pub fn destination_page(dest: &DestinationInfo, w: i32, fit: Fit) -> Surface {
         };
     }
     if dest.kind != DestKind::Custom {
-        let folders = dest.types.iter().filter(|ty| ty.supported).filter_map(|ty| Some(format!("{}: {}", ty.kind.heading(), printable(ty.folder.as_deref()?))));
-        let folders = folders.collect::<Vec<_>>().join("\n");
-        if !folders.is_empty() {
+        // Claude Code and Codex take skills only: show the one folder they resolve to.
+        if let Some(ty) = dest.types.iter().find(|ty| ty.supported && ty.folder.is_some()) {
             o.fill([tx, y, tw, 1], 0, Role::Divider, Role::None);
-            let folders = wrap_report(folders, tw, Font::Caption, o.fit);
-            y += 12 + o.para(id::DEST_FOLDERS_TEXT, [tx, y + 12, tw], folders, Font::Caption, Role::Text2) + 4;
+            let folder = wrap_report(format!("{}: {}", ty.kind.heading(), printable(ty.folder.as_deref().unwrap_or_default())), tw, Font::Caption, o.fit);
+            y += 12 + o.para(id::DEST_FOLDERS_TEXT, [tx, y + 12, tw], folder, Font::Caption, Role::Text2) + 4;
         }
         o.card(mark, [x, top, cw, y + 8 - top]);
         return o.done(y + 24);

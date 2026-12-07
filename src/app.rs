@@ -625,8 +625,14 @@ pub struct Done {
     pub seen: Option<std::collections::BTreeMap<String, crate::seen::Seen>>,
     pub update: Option<UpdateState>,
     /// The destinations as Settings shows them, when the order asked for them.
-    pub destinations: Option<Vec<crate::destination::DestinationInfo>>,
+    pub destinations: Option<Listed>,
 }
+
+/// The destinations as the worker listed them, and the settings it listed them from.
+pub type Listed = (Config, Vec<crate::destination::DestinationInfo>);
+
+pub const STILL_SAVING: &str = "Settings are still being saved. Try again in a moment.";
+pub const CHECK_RUNNING: &str = "A check is running. Try again when it finishes.";
 
 /// Runs one order. Called on the worker thread, which owns the engine.
 /// Where the worker gave a lane a fresh ID while saving (`asked` became `saved`), give the same lane in `target` that
@@ -914,7 +920,7 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
         config_saves,
         settings_checked: loads_settings && probe_portable,
         seen: (order.job == Job::Startup).then(|| crate::seen::load(&engine.paths().seen_file())),
-        destinations: order.list_destinations.then(|| crate::engine::destination_list(engine.paths(), &cfg)),
+        destinations: order.list_destinations.then(|| (cfg.clone(), crate::engine::destination_list(engine.paths(), &cfg))),
         result,
         update: updates.map(|u| UpdateState { generation: order.update_generation, clock: u.clock, staged: u.staged(), status: update_status, disk, restart }),
     }
@@ -1186,8 +1192,10 @@ pub struct App {
     restart_note: Option<String>,
     /// The next order that may read the disk lists the destinations again.
     destinations_wanted: bool,
-    /// The destinations as the worker last listed them, with their folders and problems.
-    destinations: Vec<crate::destination::DestinationInfo>,
+    /// The destinations as the worker last listed them, with their folders and problems, and the settings it listed.
+    destinations: Option<Listed>,
+    /// The order the worker is running carries settings saves.
+    saves_sent: bool,
 }
 
 impl App {
@@ -1233,7 +1241,8 @@ impl App {
             state_stamp: None,
             restart_note: None,
             destinations_wanted: true,
-            destinations: Vec::new(),
+            destinations: None,
+            saves_sent: false,
         }
     }
 
@@ -1241,21 +1250,13 @@ impl App {
         &self.cfg
     }
 
-    /// The destinations Settings shows. The folders and problems the worker found last are kept while the list of
-    /// destinations is the same; until then, and after one is added or removed, only what the settings say.
+    /// The destinations Settings shows: as the worker last listed them, with their folders and problems, while the
+    /// settings are the ones it listed; otherwise only what the settings say.
     pub fn destination_list(&self) -> Vec<crate::destination::DestinationInfo> {
-        let mut list = self.cfg.destination_list();
-        if list.iter().map(|d| &d.id).eq(self.destinations.iter().map(|d| &d.id)) {
-            for (d, found) in list.iter_mut().zip(&self.destinations) {
-                d.problem.clone_from(&found.problem);
-                for (t, seen) in d.types.iter_mut().zip(&found.types) {
-                    if t.folder.is_none() && t.kind == seen.kind {
-                        t.folder.clone_from(&seen.folder);
-                    }
-                }
-            }
+        match &self.destinations {
+            Some((cfg, list)) if *cfg == self.cfg => list.clone(),
+            _ => self.cfg.destination_list(),
         }
-        list
     }
 
     /// Settings is shown: list the destinations again on the worker.
@@ -1467,15 +1468,19 @@ impl App {
 
     fn edit_destinations_of(&mut self, change: impl FnOnce(&mut Config) -> Result<Option<String>, String>) -> Result<bool, String> {
         self.check_destination_edit()?;
-        let before = self.cfg.clone();
-        let mut after = before.clone();
+        let mut after = self.cfg.clone();
         let dest = change(&mut after)?;
+        Ok(self.save_destination_edit(after, dest))
+    }
+
+    fn save_destination_edit(&mut self, after: Config, dest: Option<String>) -> bool {
+        let before = self.cfg.clone();
         if before == after {
-            return Ok(false);
+            return false;
         }
         self.set_cfg(after.clone(), self.skills_dir.clone());
         self.enqueue_config_save(ConfigSave { before, after, portable: self.portable_mode, revert_on_failure: true, intent: SaveIntent::SaveOnly, dest });
-        Ok(true)
+        true
     }
 
     pub fn edit_source_destination(&mut self, source: &str, dest: &str, edit: SourceRouteEdit) -> Result<bool, String> {
@@ -1516,7 +1521,10 @@ impl App {
 
     fn check_destination_edit(&self) -> Result<(), String> {
         if self.portable_probe_pending() {
-            Err("Settings are being checked. Try again in a moment.".into())
+            Err(CHECK_RUNNING.into())
+        } else if self.saves_sent || !self.config_saves.is_empty() {
+            // One destination edit at a time, so the worker checks each against the settings that stand.
+            Err(STILL_SAVING.into())
         } else if self.quitting || self.saving_source() {
             Err("Destination choices cannot be changed now.".into())
         } else {
@@ -1556,7 +1564,6 @@ impl App {
     pub fn request_settings_reload(&mut self) {
         self.reload_settings_pending = true;
         self.portable_probe_pending = true;
-        self.destinations_wanted = true;
         self.want(Job::Plan);
     }
 
@@ -1594,7 +1601,7 @@ impl App {
             self.invalidate_draft();
         }
         self.retain_current_work(&loaded.config, moved);
-        self.destinations_wanted |= moved || !self.settings_initialized || self.cfg != loaded.config;
+        self.destinations_wanted |= moved || self.cfg != loaded.config;
         self.cfg = loaded.config;
         self.skills_dir = loaded.skills_dir;
         self.portable_mode = loaded.portable;
@@ -1840,6 +1847,7 @@ impl App {
         let background = matches!(job, Job::Poll | Job::ScheduledUpdate) || (matches!(job, Job::LoadSettings | Job::Startup) && self.at_sign_in);
         let reload_settings = std::mem::take(&mut self.reload_settings_pending);
         let config_saves = std::mem::take(&mut self.config_saves);
+        self.saves_sent = !config_saves.is_empty();
         let list_destinations = self.destinations_wanted && !matches!(job, Job::Poll | Job::ScheduledUpdate | Job::InstallOnQuit { .. } | Job::Flush);
         self.destinations_wanted &= !list_destinations;
         let plugin_rows = if job == Job::Poll {
@@ -1888,6 +1896,7 @@ impl App {
             self.board.set_seen(seen);
         }
         let config_saves = done.config_saves;
+        self.saves_sent = false;
         if done.settings_checked && !self.reload_settings_pending && !self.queue.iter().any(|job| matches!(job, Job::Check(_))) {
             self.portable_probe_pending = false;
         }
@@ -2097,6 +2106,8 @@ impl App {
                 let text = format!("Settings could not be saved: {}", capitalized(&error));
                 self.board.say(now, Level::Error, text.clone());
                 settled.feedback = Some(text);
+                // The list was made from the settings that were refused; the next job lists the ones that stand.
+                self.destinations_wanted = true;
             } else {
                 if self.cfg == save.before {
                     self.set_cfg(save.after.clone(), self.skills_dir.clone());
@@ -2150,7 +2161,7 @@ impl App {
             self.board.note_copy_records(&c.dest, &c.lane, c.last_check, &c.kept, &c.facts);
         }
         if let Some(list) = done.destinations {
-            self.destinations = list;
+            self.destinations = Some(list);
         }
         if self.destinations_wanted && matches!(job, Job::Poll | Job::ScheduledUpdate) {
             // A poll never reads the destinations; a save or reload that rode on it lists them in a job of its own.
@@ -3036,19 +3047,70 @@ mod tests {
     }
 
     #[test]
-    fn the_listed_problems_are_shown_only_while_the_destinations_are_the_same() {
+    fn the_listed_problems_are_shown_only_while_the_settings_are_the_ones_listed() {
+        use crate::destination::CODEX;
         let mut cfg = Config::default();
         let mut app = App::new(cfg.clone(), "unused".into());
         let mut found = cfg.destination_list();
         found[2].problem = Some("The Skills folder overlaps the Copilot skills folder.".into());
         found[2].types[0].folder = Some(r"D:\codex".into());
         let mut done = app_update_done(Job::Plan, app.update_generation, Ok(Answer::Planned));
-        done.destinations = Some(found.clone());
+        done.destinations = Some((cfg.clone(), found.clone()));
         app.finish(done, 10);
         assert_eq!(app.destination_list(), found);
-        cfg.add_custom_destination("Team").unwrap();
+        cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).unwrap();
         app.cfg = cfg.clone();
-        assert_eq!(app.destination_list(), cfg.destination_list(), "a list for other destinations is never shown");
+        assert_eq!(app.destination_list(), cfg.destination_list(), "a list made from other settings is never shown");
+    }
+
+    #[test]
+    fn an_unchanged_settings_reload_does_not_list_the_destinations() {
+        let mut app = App::new(Config::default(), "unused".into());
+        assert!(app.next_order().unwrap().list_destinations);
+        app.busy = None;
+        app.queue.clear();
+        app.request_settings_reload();
+        assert!(!app.next_order().unwrap().list_destinations);
+    }
+
+    #[test]
+    fn a_second_destination_edit_waits_for_the_first_to_be_saved() {
+        use crate::destination::{CLAUDE, CODEX};
+        let mut app = App::new(Config::default(), "unused".into());
+        app.queue.clear();
+        let on = |dest: &'static str| move |cfg: &mut Config| cfg.set_destination_default(dest, SourceKind::Skills, Some(true)).map(|()| dest.to_owned());
+        assert_eq!(app.edit_destination(on(CODEX)), Ok(true));
+        assert_eq!(app.edit_destination(on(CLAUDE)), Err(STILL_SAVING.into()), "queued");
+        let order = app.next_order().unwrap();
+        assert_eq!(app.edit_destination(on(CLAUDE)), Err(STILL_SAVING.into()), "sent, not yet answered");
+        let mut done = app_update_done(order.job, app.update_generation, Ok(Answer::Planned));
+        done.config_saves.push(order.config_saves[0].clone().outcome(Ok(())));
+        app.finish(done, 10);
+        assert_eq!(app.edit_destination(on(CLAUDE)), Ok(true));
+    }
+
+    #[test]
+    fn a_per_source_reset_to_a_default_that_is_on_checks_that_lane() {
+        use crate::destination::CODEX;
+        let mut cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        cfg.set_destination_default(CODEX, SourceKind::Skills, Some(true)).unwrap();
+        cfg.set_source_route("s", CODEX, SourceKind::Skills, Some(false)).unwrap();
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Reset), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("s".into())]);
+    }
+
+    #[test]
+    fn turning_a_custom_default_on_checks_the_agents_lane_it_now_reaches() {
+        let lane = |id: &str, kind| RepoConfig { id: id.into(), repo: format!("o/{id}"), kind, ..RepoConfig::default() };
+        let mut cfg = Config::from_lanes(vec![lane("skills", SourceKind::Skills), lane("agents", SourceKind::Agents)]);
+        let id = cfg.add_custom_destination("Team").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Agents, Some(r"D:\team\agents")).unwrap();
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        assert_eq!(app.edit_destination(|cfg| cfg.set_destination_default(&id, SourceKind::Agents, Some(true)).map(|()| id.clone())), Ok(true));
+        assert_eq!(finish_save(&mut app), [Job::check_lane("agents".into())]);
     }
 
     #[test]

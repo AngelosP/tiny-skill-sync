@@ -784,6 +784,32 @@ fn a_custom_folder_inside_the_copilot_skills_folder_is_refused_and_nothing_is_sa
 }
 
 #[test]
+fn a_refused_folder_change_leaves_no_problem_shown_for_the_settings_that_stand() {
+    let mut s = Setup::fresh("app-destination-refused-list");
+    let mut initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let team = initial.add_custom_destination("Team").unwrap();
+    initial.set_custom_folder(&team, SourceKind::Skills, Some(&s.w.root.join("team").to_string_lossy())).unwrap();
+    initial.set_destination_default(&team, SourceKind::Skills, Some(true)).unwrap();
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    let bytes = std::fs::read(&file).unwrap();
+
+    let inside = s.w.skills.join("team").to_string_lossy().into_owned();
+    assert_eq!(app.edit_destination(|cfg| cfg.set_custom_folder(&team, SourceKind::Skills, Some(&inside)).map(|()| team.clone())), Ok(true));
+    let told = run(&mut app, &mut s.engine, T0);
+    assert!(told.iter().any(|(_, t)| t.feedback.as_deref().is_some_and(|f| f.starts_with("Settings could not be saved: The Skills folder"))), "{told:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(app.cfg(), &initial);
+    let shown = app.destination_list();
+    let shown = shown.iter().find(|d| d.id == team).unwrap();
+    assert_eq!(shown.problem, None, "the refused folder's problem is not shown against the settings that stand");
+    assert_eq!(shown.types[0].folder, initial.destination_list().iter().find(|d| d.id == team).unwrap().types[0].folder);
+}
+
+#[test]
 fn draft_destination_choice_is_kept_through_repreview_and_saved_only_on_add() {
     use tiny_skill_sync::app::SourceRouteEdit;
     use tiny_skill_sync::destination::CODEX;

@@ -707,9 +707,7 @@ pub fn destination_root(dest: &str) -> Result<PathBuf, String> {
 
 fn with_source_edit<T>(edit: impl FnOnce(&mut App) -> Result<T, String>) -> Result<T, String> {
     let result = with_shell(|s| {
-        if s.cfg_error || !s.app.settings_initialized() || s.saving_settings || s.app.portable_probe_pending() {
-            return Err("Settings are unavailable or still being checked. Try again after they load.".into());
-        }
+        settings_ready(s, s.saving_settings)?;
         edit(&mut s.app)
     })
     .unwrap_or_else(|| Err("The app is busy. Try again.".into()));
@@ -772,17 +770,26 @@ pub fn edit_source_destination(source: &str, dest: &str, edit: crate::app::Sourc
     settings_edit(|s| s.app.edit_source_destination(source, dest, edit))
 }
 
+/// Settings can be edited: they are loaded and readable (and not `busy`), and no check is waiting to run.
+fn settings_ready(s: &Shell, busy: bool) -> Result<(), String> {
+    if s.cfg_error || !s.app.settings_initialized() || busy {
+        Err("Settings are unavailable or still being checked. Try again after they load.".into())
+    } else if s.app.portable_probe_pending() {
+        Err(crate::app::CHECK_RUNNING.into())
+    } else {
+        Ok(())
+    }
+}
+
 fn settings_edit(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Result<bool, String> {
     settings_edit_quiet(edit).inspect_err(|why| tell(sentence(why)))
 }
 
 fn settings_edit_quiet(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Result<bool, String> {
     let result = with_shell(|s| {
-        if s.cfg_error || !s.app.settings_initialized() || s.app.portable_probe_pending() {
-            return Err("Settings are unavailable or still being checked. Try again after they load.".to_string());
-        }
+        settings_ready(s, false)?;
         if s.saving_settings || s.app.saving_source() {
-            return Err("Settings are still being saved. Try again in a moment.".to_string());
+            return Err(crate::app::STILL_SAVING.into());
         }
         let changed = edit(s)?;
         if changed {

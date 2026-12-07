@@ -384,11 +384,15 @@ capitalise the first letter, and names its type (`The Agents folder overlaps the
 folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the one that holds the files already
 delivered from source 'x' (they are in ...): choose that folder again`).
 
-In the app, the worker makes this list when the settings load, after it performs a settings save, and when the window
-opens Settings or a destination page (`App::list_destinations`), never in a poll or a scheduled update: `next_order`
-sets `Order::list_destinations` only for other jobs, and a request that waits behind a poll gets a `Plan` of its own.
-The list comes back in `Done::destinations`; `App::destination_list` lays its problems and resolved folders over
-`Config::destination_list` only while the destination IDs are the same, and otherwise shows the plain list. A row with a
+In the app, the worker makes this list when the app starts, when the window shows Settings or a destination page
+(`App::list_destinations`), after a settings save is answered (saved, failed or refused), and after a settings reload
+that changed the settings; a reload that changed nothing (opening the window) lists nothing. It never lists in a poll
+or a scheduled update: `next_order` sets `Order::list_destinations` only for other jobs, and a request that waits
+behind a poll gets a `Plan` of its own. The list comes back in `Done::destinations` together with the settings it was
+made from; `App::destination_list` shows it only while those settings equal the current ones, and otherwise shows the
+plain `Config::destination_list`, so a refused folder's problem is never shown against the settings that stand. A
+destination edit is refused while a settings save is queued or unanswered ("Settings are still being saved. Try again
+in a moment.") and while a check is pending ("A check is running. Try again when it finishes."). A row with a
 problem shows the sentence on its second line in the warning ink (the row keeps its height), and the destination's page
 heads it with a notice; the pages of Claude Code and Codex show their resolved Skills folder. A destination edit
 carries the ID it changes (`ConfigSave::dest`), and the worker calls `check_destination_change` before it saves: a
