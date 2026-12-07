@@ -1732,6 +1732,7 @@ mod tests {
             downloaded: 0,
             finished_at: CHECKED,
             lists_nothing: false,
+            copies: Vec::new(),
         }
     }
 
@@ -1783,6 +1784,7 @@ mod tests {
             tracking: Tracking { check: Check::Full, volume_changed: false, journal: true, folder_missing: false },
             notes: Vec::new(),
             warnings: Vec::new(),
+            copies: Vec::new(),
         }
     }
 
