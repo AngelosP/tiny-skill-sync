@@ -4538,7 +4538,7 @@ function Test-Destinations {
         $at = $r.Text.IndexOf(' in Codex [codex]:')
         $copilotPart = if ($at -ge 0) { $r.Text.Substring(0, $at) } else { $r.Text }
         $codexPart = if ($at -ge 0) { $r.Text.Substring($at) } else { '' }
-        $named = $codexPart -match 'alpha: Edited locally' -and $codexPart -match "tss resolve $($c.Id) alpha replace --destination codex"
+        $named = $codexPart -match 'alpha \(Codex\): (Update held: )?edited locally' -and $codexPart -match "tss resolve $($c.Id) alpha replace --destination codex"
         Check 'status names only the Codex copy of alpha and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
 
         $win = Open-Window $c.Tray
@@ -4640,7 +4640,7 @@ function Test-Destinations {
         $teamPart = if ($at -ge 0) { $r.Text.Substring($at) } else { '' }
         $firstCopy = [regex]::Match($r.Text, '(?m)^.* \[[^\]\r\n]+\] in .+ \[(claude|codex|custom-\d+)\]: ')
         $copilotPart = if ($firstCopy.Success) { $r.Text.Substring(0, $firstCopy.Index) } else { $r.Text }
-        $named = $teamPart.StartsWith("$($teamHead)Needs attention", [StringComparison]::Ordinal) -and $teamPart -match 'review\.agent\.md: (Update held: )?edited locally' -and
+        $named = $teamPart.StartsWith("$($teamHead)Needs attention", [StringComparison]::Ordinal) -and $teamPart -match 'review\.agent\.md \(Team library\): (Update held: )?edited locally' -and
             $teamPart.Contains("tss resolve $agentsLane review.agent.md replace --destination $teamId")
         Check 'status names only the Team library copy of the agent and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
 
