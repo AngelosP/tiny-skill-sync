@@ -4449,6 +4449,58 @@ function Test-Destinations {
         $r = Tss $c @('destination')
         Check 'tss destination lists Copilot, Claude Code, Codex and Team library' ($r.Code -eq 0 -and $r.Text -match 'Copilot' -and $r.Text -match 'Claude Code' -and $r.Text -match 'Codex' -and $r.Text -match 'Team library') ''
 
+        # ---- The window before the source exists. Settings lists every destination, and neither the Add custom
+        # destination pop-up nor a source preview saves or copies anything.
+        $settingsFile = Join-Path $c.Home 'config.json'
+        $sourcesFile = Join-Path $c.Root 'bin\tiny-skill-sync.sources.json'
+        $written = {
+            $saved = @($settingsFile, $sourcesFile | ForEach-Object { if (Test-Path -LiteralPath $_) { Get-BlobId $_ } else { '-' } }) -join ','
+            "$saved|$(Get-Entries $c.Skills)|$(Get-Entries $claude)|$(Get-Entries $codex)|$(Get-Entries $team)"
+        }
+        $readRows = { param([IntPtr]$Window, [int]$First) @(for ($i = 0; $i -lt 20; $i++) { $t = Read-Ui $Window $UiPanel.Page ($First + $i); if ($null -eq $t) { break }; $t -replace '\r?\n', ' / ' }) }
+        [void](Start-Tray $c)
+        $win = Open-Window $c.Tray
+        Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+        [void](Wait-Live { (Find-Ui $win $UiPanel.Page $UiId.DestRow) -ne [IntPtr]::Zero } 'the Destinations list in Settings' 10)
+        $destRows = & $readRows $win $UiId.DestRow
+        $listed = $destRows -join ' | '
+        Check 'Settings lists each destination on its own row: Copilot, Claude Code on, Codex off, Team library on' (
+            $destRows.Count -eq 4 -and $destRows[0] -match '^Copilot / ' -and $listed -match 'Claude Code / [^|]* / 1 type on by default' -and
+            $listed -match 'Codex / [^|]* / Off by default' -and $listed -match 'Team library \(Custom\) / Skills / 1 type on by default') $listed
+        $pagePane = [TssLive]::GetDlgItem($win, $UiPanel.Page)
+        $pageBottom = ([int[]]([TssLive]::Bounds($pagePane) -split ','))[3]
+        $lastRow = $UiId.DestRow + $destRows.Count - 1
+        for ($i = 0; $i -lt 80 -and ([int[]]([TssLive]::Bounds((Get-Ui $win $UiPanel.Page $lastRow)) -split ','))[3] -gt $pageBottom; $i++) {
+            [void][TssLive]::SendMessageW($pagePane, 0x115, [IntPtr]1, [IntPtr]::Zero) # WM_VSCROLL, SB_LINEDOWN
+            Start-Sleep -Milliseconds 30
+        }
+        Start-Sleep -Milliseconds 300
+        $pic = Save-Shot $win 'destinations-settings'
+        Test-Painted $pic $win 'the Destinations list in Settings' @(@($UiPanel.Page, $UiId.AddDestination), @($UiPanel.Page, $UiId.DestRow), @($UiPanel.Page, $lastRow))
+        $before = & $written
+        Click-Ui $win $UiPanel.Page $UiId.AddDestination
+        $dlg = Wait-Live { $d = Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible; if ($d -ne [IntPtr]::Zero) { $d } } 'the Add custom destination pop-up' 10
+        Check 'Add custom destination opens as a pop-up with a Name box' ($null -ne (Read-Ui $dlg $AskPanel $DestId.Name)) (Read-Ui $dlg $AskPanel $DestId.Heading)
+        [void](Save-Shot $dlg 'destinations-add-dialog')
+        Click-Ui $dlg $AskPanel $DestId.Cancel
+        [void](Wait-Live { (Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible) -eq [IntPtr]::Zero } 'the pop-up to close' 10)
+        Check 'cancelling the pop-up saves nothing' ((& $written) -eq $before) ''
+
+        Click-Ui $win $UiPanel.Nav $UiId.NavAdd
+        $ask = Wait-Live { $d = Find-Ask $c.Tray; if ($d -ne [IntPtr]::Zero) { $d } } 'the Add source question' 10
+        Set-UiText (Get-Ui $ask $AskPanel $AskId.Edit) (Get-Address $c)
+        Click-Ui $ask $AskPanel $AskId.Ok
+        [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) -eq 'Add and keep in sync' } 'the read-only source preview' 60)
+        $previewRows = & $readRows $win $UiId.SourceDestRow
+        Check 'the preview lists every destination for this source, each following Settings' ($previewRows.Count -eq 4 -and ($previewRows -join ' | ') -match 'Codex / .* / Follows Settings') ($previewRows -join ' | ')
+        [void](Save-Shot $win 'destinations-preview')
+        Click-Ui $win $UiPanel.Page $UiId.CancelSource
+        [void](Wait-Live { $null -eq (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) } 'the preview to close')
+        Check 'the preview and Cancel save nothing and copy nothing into any destination' ((& $written) -eq $before) ''
+        Close-Window $c.Tray
+        Stop-LiveTray $c.Tray
+        $c.Tray = $null
+
         Start-Installed $c
         foreach ($d in @(@{ Name = 'Claude Code'; Dir = $claude }, @{ Name = 'Team library'; Dir = $team })) {
             [void](Wait-Live { Test-Path -LiteralPath (Join-Path $d.Dir 'alpha\scripts\hello.ps1') } "the first install into $($d.Name)" 60)
@@ -4489,6 +4541,22 @@ function Test-Destinations {
         $named = $codexPart -match 'alpha: Edited locally' -and $codexPart -match "tss resolve $($c.Id) alpha replace --destination codex"
         Check 'status names only the Codex copy of alpha and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
 
+        $win = Open-Window $c.Tray
+        Open-Repo $win 0
+        $alphaRow = Wait-Maybe { $rows = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' -and $_.Tag -match 'Codex' }); if ($rows.Count) { $rows[0] } } 10
+        $texts = @($alphaRow.Buttons | ForEach-Object { $_.Text })
+        $alphaCount = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' }).Count
+        Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Keep my version') "$($alphaRow.Tag) / $($texts -join ', ')"
+        [void](Save-Shot $win 'destinations-held')
+        if ($alphaRow) {
+            Click-Ui $win $UiPanel.Page ($alphaRow.Id + 2)
+            $head = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t -match 'Codex') { $t } } 15
+            Check 'Show changes names the Codex copy and says the other copies are up to date' ($head -match 'Codex: alpha was edited locally' -and $head -match 'other destinations are up to date') $head
+            [void](Save-Shot $win 'destinations-compare')
+            Send-Key (Get-Ui $win $UiPanel.Head $UiId.Back) $VK_ESCAPE
+        }
+        Close-Window $c.Tray
+
         $r = Tss $c @('resolve', $c.Id, 'alpha', 'keep', '--destination', 'codex')
         Check 'keep the Codex copy as mine: ok' ($r.Code -eq 0) ''
         [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/alpha/references/guide.md'; Text = "# Guide`n`nupstream again`n" }) 'live: alpha changes again')
@@ -4507,7 +4575,7 @@ function Test-Destinations {
         Check 'the replaced Codex edit was saved in a backup' ($saved.Count -ge 1) (($saved | ForEach-Object { $_.Path.Substring($c.Root.Length) }) -join ', ')
 
         $r = Tss $c @('resolve', $c.Id, 'alpha', 'keep', '--destination', 'nowhere')
-        Check 'an unknown destination is refused and names the real ones' ($r.Code -eq 2 -and $r.Text -match 'codex') "exit $($r.Code)"
+        Check 'an unknown destination is refused as a usage error and names the real ones' ($r.Code -eq 3 -and $r.Text -match 'codex') "exit $($r.Code)"
 
         $codexStamp = Get-DiskStamp $codex
         $r = Tss $c @('source', $c.Id, 'destination', 'codex', 'skills=off')

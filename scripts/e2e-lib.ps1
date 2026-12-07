@@ -586,6 +586,8 @@ $UiId = @{
     AppHeading = 420; AppStatus = 421; AppCheck = 422; AppInstall = 423; AppAuto = 424; AppEvery = 425; AppWhen = 426
     Title = 400; Private = 401; Sub = 402; InfoLead = 403; InfoText = 404; SkillsDir = 410; TokenText = 411; Empty = 412
     SectionWhat = 470; SectionKind = 471; SectionNever = 475
+    # Plus the index of the destination: its two-line row in Settings, and in a source's page or preview.
+    AddDestination = 432; DestRow = 600; SourceDestRow = 700
     Back = 330; DiffAction = 333; Note = 100000; File = 200000; Gap = 300000
     # Plus 16 per skill: 0 row ("name`ntag"), 1 explanation, 8 facts; 2 Show changes, 4 to 7 repair choices.
     # Everyday actions are drawn inside the row, not separate child windows.
@@ -594,6 +596,9 @@ $UiId = @{
 # A question (src\win\ui\page.rs, mod ask_id): its controls are on one panel.
 $AskPanel = 100
 $AskId = @{ Ok = 1; Cancel = 2; Edit = 10; Heading = 11; Text = 12; Label = 13; Hint = 14; ComboLabel = 15; Combo = 16; Note = 17; Choice = 20 }
+# The Add custom destination pop-up uses the same panel as a question.
+$DEST_CLASS = 'TinySkillSyncDestinationDialog'
+$DestId = @{ Ok = 1; Cancel = 2; Heading = 600; Name = 603 }
 
 # The sign-in wizard uses the same panel. Names and ids match page.rs, mod wizard_id.
 $WizardId = @{
