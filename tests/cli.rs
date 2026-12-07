@@ -721,6 +721,24 @@ fn destination_choices_are_checked_with_plain_words_and_save_nothing_when_refuse
 }
 
 #[test]
+fn a_folder_that_overlaps_another_destination_is_refused_by_name_and_saves_nothing() {
+    let host = TestHost::new("cli-destinations-overlap");
+    let original = std::fs::read(host.config_file()).unwrap();
+    let inside_copilot = host.world.root.join("agents").join("team").display().to_string();
+    let inside_codex = host.world.codex_skills().join("team").display().to_string();
+    expect(&tss_words(&host, &["destination", "add", "Team", "--agents", &inside_copilot]), 3, &["The Agents folder overlaps the Copilot agents folder."]);
+    expect(&tss_words(&host, &["destination", "add", "Team", "--skills", &inside_codex]), 3, &["The Skills folder overlaps the Codex skills folder."]);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), original, "refused: nothing saved");
+
+    let apart = host.world.root.join("share").join("agents").display().to_string();
+    let ran = tss_words(&host, &["destination", "add", "Team", "--agents", &apart]);
+    assert!(ran.code == 0 && !ran.out.contains("Problem:"), "{ran:?}");
+    let saved = std::fs::read(host.config_file()).unwrap();
+    expect(&tss_words(&host, &["destination", "custom-1", "folder", "agents", &inside_copilot]), 3, &["The Agents folder overlaps the Copilot agents folder."]);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), saved, "the folder it had stays");
+}
+
+#[test]
 fn a_custom_destination_takes_only_the_types_it_has_a_folder_for() {
     let host = TestHost::new("cli-destinations-custom");
     let share = host.world.root.join("share");
@@ -789,11 +807,12 @@ fn a_check_fills_each_destination_and_one_edited_copy_is_settled_on_its_own() {
         1,
         &[
             "[fx] in Codex [codex]: Needs attention (1)",
-            "! alpha: Update held: edited locally",
+            "! alpha (Codex): Update held: edited locally",
             "tss resolve fx alpha replace --destination codex",
             "tss resolve fx alpha keep --destination codex",
         ],
     );
+    assert!(!ran.out.contains("! alpha: "), "only a copy outside Copilot names its destination:\n{ran:?}");
     assert!(!ran.out.contains("in Claude Code [claude]: Needs"), "the Claude Code copy is healthy:\n{ran:?}");
     assert_eq!(read_in(&host.world.skills, "alpha/SKILL.md"), ALPHA_V2);
     assert_eq!(read_in(&claude, "alpha/SKILL.md"), ALPHA_V2);
@@ -802,7 +821,7 @@ fn a_check_fills_each_destination_and_one_edited_copy_is_settled_on_its_own() {
     // Status reads only the disk, and says the same about the same copy.
     host.remote.reset();
     let ran = tss(&host, "status");
-    expect(&ran, 1, &["[fx] in Codex [codex]: Needs attention (1)", "tss resolve fx alpha replace --destination codex"]);
+    expect(&ran, 1, &["[fx] in Codex [codex]: Needs attention (1)", "! alpha (Codex): ", "tss resolve fx alpha replace --destination codex"]);
     assert!(!ran.out.contains("in Claude Code [claude]: Needs"), "{ran:?}");
     assert!(host.remote.log().is_empty(), "status asked GitHub: {:?}", host.remote.log());
 
@@ -862,6 +881,56 @@ fn an_empty_listing_is_confirmed_for_one_destination_at_a_time() {
     assert!(!codex.join("alpha").exists() && !codex.join("beta").exists(), "{ran:?}");
 }
 
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if entry.file_name() == name {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[test]
+fn an_agent_file_is_delivered_to_a_custom_folder_and_settled_there_on_its_own() {
+    let host = TestHost::new("cli-custom-agents");
+    let team = host.world.root.join("team").join("agents");
+    host.remote.put(REPO, "skills/review.agent.md", "review v1\n");
+    expect(&tss(&host, "source fx types agents=on"), 0, &["Saved."]);
+    expect(&tss_words(&host, &["destination", "add", "Team", "--agents", &team.display().to_string()]), 0, &["Team [custom-1]"]);
+    expect(&tss(&host, "destination custom-1 default agents=on"), 0, &["Agents: on by default"]);
+
+    let ran = tss(&host, "check");
+    expect(&ran, 0, &["[fx-agents] in Team [custom-1]: Up to date"]);
+    let copilot = find_file(&host.world.root.join("agents"), "review.agent.md").expect("Copilot got the agent");
+    let theirs = find_file(&team, "review.agent.md").expect("Team got the agent");
+    assert_eq!(std::fs::read_to_string(&copilot).unwrap(), "review v1\n");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "review v1\n");
+
+    // Only Team's copy is edited, and upstream then changes the file.
+    std::fs::write(&theirs, "mine, in Team\n").unwrap();
+    host.remote.put(REPO, "skills/review.agent.md", "review v2\n");
+    let ran = tss(&host, "check");
+    expect(&ran, 1, &["[fx-agents] in Team [custom-1]: Needs attention", "tss resolve fx-agents review.agent.md replace --destination custom-1"]);
+    assert_eq!(std::fs::read_to_string(&copilot).unwrap(), "review v2\n", "Copilot's copy keeps updating");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "mine, in Team\n");
+
+    host.remote.reset();
+    let ran = tss(&host, "status");
+    expect(&ran, 1, &["[fx-agents] in Team [custom-1]: Needs attention"]);
+    assert!(host.remote.log().is_empty(), "status asked GitHub: {:?}", host.remote.log());
+
+    let before = std::fs::read(&copilot).unwrap();
+    expect(&tss(&host, "resolve fx-agents review.agent.md replace --destination custom-1"), 0, &["Backup: "]);
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "review v2\n");
+    assert_eq!(std::fs::read(&copilot).unwrap(), before, "Copilot's copy is not touched");
+    expect(&tss(&host, "check"), 0, &["[fx-agents] in Team [custom-1]: Up to date"]);
+}
+
 #[test]
 fn destination_options_are_refused_where_they_mean_nothing() {
     let host = TestHost::new("cli-destination-options");
@@ -870,10 +939,14 @@ fn destination_options_are_refused_where_they_mean_nothing() {
     let before = host.world.snapshot();
     for (line, why) in [
         ("check fx --destination codex", "--destination only says where --delete-all confirms"),
-        ("check fx --delete-all --destination nowhere", "there is no destination 'nowhere'"),
+        ("check fx --delete-all --destination nowhere", "there is no destination 'nowhere'; the destinations are: copilot, claude, codex"),
         ("check --delete-all --destination codex", "one repository"),
         ("check fx --delete-all --destination", "needs a destination ID"),
-        ("resolve fx alpha replace --destination nowhere", "there is no destination 'nowhere'"),
+        ("resolve fx alpha replace --destination nowhere", "there is no destination 'nowhere'; the destinations are: copilot, claude, codex"),
+        // Claude Code is a real destination, but it is off for this source: nothing is recorded or changed there.
+        ("resolve fx alpha replace --destination claude", "'claude' does not receive the skills of 'fx'; the destinations that do are: copilot, codex"),
+        ("resolve fx alpha keep --destination claude", "'claude' does not receive the skills of 'fx'; the destinations that do are: copilot, codex"),
+        ("resolve fx alpha manage --destination claude", "'claude' does not receive the skills of 'fx'; the destinations that do are: copilot, codex"),
         ("resolve fx alpha replace --destination", "needs a destination ID"),
         ("resolve fx alpha replace --destination codex --destination claude", "given twice"),
         ("resolve fx plug approve --destination codex", "plugin"),
@@ -884,6 +957,25 @@ fn destination_options_are_refused_where_they_mean_nothing() {
         assert!(format!("{}{}", ran.out, ran.err).contains(why), "{line}: '{why}' is missing from {ran:?}");
     }
     assert_eq!(host.world.snapshot(), before, "a refused command changes nothing");
+}
+
+#[test]
+fn a_copy_cannot_be_settled_in_a_destination_that_is_off_for_its_source() {
+    let host = TestHost::new("cli-off-for-the-source");
+    let record = host.world.paths().state_file_for("claude");
+    expect(&tss(&host, "destination claude default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &["in Claude Code [claude]: Up to date"]);
+    expect(&tss(&host, "source fx destination claude skills=off"), 0, &[]);
+    let (copy, recorded) = (read_in(&host.world.claude_skills(), "alpha/SKILL.md"), std::fs::read(&record).unwrap());
+
+    // Claude Code stays on for other sources, so only this source's route says no.
+    for how in ["replace", "keep", "manage"] {
+        let ran = tss(&host, &format!("resolve fx alpha {how} --destination claude"));
+        assert_eq!(ran.code, 3, "{how}: {ran:?}");
+        assert!(ran.err.contains("'claude' does not receive the skills of 'fx'; the destinations that do are: copilot"), "{how}: {ran:?}");
+    }
+    assert_eq!(read_in(&host.world.claude_skills(), "alpha/SKILL.md"), copy);
+    assert_eq!(std::fs::read(&record).unwrap(), recorded, "a refused command writes no record");
 }
 
 #[test]

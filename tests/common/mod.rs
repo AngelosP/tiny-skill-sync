@@ -172,6 +172,58 @@ impl World {
         names.sort();
         names
     }
+
+    /// The skills folder of a built-in destination (`copilot`, `claude` or `codex`).
+    pub fn destination_skills(&self, dest: &str) -> PathBuf {
+        match dest {
+            "copilot" => self.skills.clone(),
+            "claude" => self.claude_skills(),
+            "codex" => self.codex_skills(),
+            other => panic!("a World has no folder for '{other}'"),
+        }
+    }
+
+    /// What every built-in destination except `acted_on` holds now: its skills folder, its work folder (backups
+    /// included) and its record file, byte for byte. Call `unchanged` after a choice on one copy to prove that it
+    /// changed no other destination's copy.
+    pub fn others_than(&self, acted_on: &str) -> OtherCopies {
+        let before = ["copilot", "claude", "codex"].into_iter().filter(|d| *d != acted_on).map(|d| (d.to_owned(), self.held_by(d))).collect();
+        OtherCopies { before }
+    }
+
+    fn held_by(&self, dest: &str) -> Held {
+        let root = self.destination_skills(dest);
+        Held {
+            work: snapshot_of(&tiny_skill_sync::destination::skill_work_dir(&root, dest)),
+            skills: snapshot_of(&root),
+            record: fs::read(self.paths().state_file_for(dest)).ok(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    skills: BTreeMap<String, Vec<u8>>,
+    work: BTreeMap<String, Vec<u8>>,
+    record: Option<Vec<u8>>,
+}
+
+/// See [`World::others_than`].
+pub struct OtherCopies {
+    before: Vec<(String, Held)>,
+}
+
+impl OtherCopies {
+    /// The destinations it covers, so a test can say which copies it protected.
+    pub fn destinations(&self) -> Vec<&str> {
+        self.before.iter().map(|(d, _)| d.as_str()).collect()
+    }
+
+    pub fn unchanged(&self, w: &World) {
+        for (dest, before) in &self.before {
+            assert_eq!(&w.held_by(dest), before, "the {dest} copy (folder, work folder or record) was changed by a choice on another copy");
+        }
+    }
 }
 
 impl Drop for World {

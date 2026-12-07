@@ -1266,23 +1266,28 @@ fn kind_groups(out: &mut String, cfg: &Config, view: &SourceView) {
     }
 }
 
-/// Rows that need the user are marked with '!' and followed by the commands that settle them.
-fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool, dest: Option<&str>) {
+/// Rows that need the user are marked with '!' and followed by the commands that settle them. `dest` is the ID and
+/// name of the destination whose copy the rows are, or `None` for Copilot's: only another destination's rows name it.
+fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool, dest: Option<(&str, &str)>) {
     for row in rows {
         if !all && row.level == Level::Ok {
             continue;
         }
         let mark = if row.level == Level::Ok { ' ' } else { '!' };
         let detail = printable(&row.text);
+        let name = match dest {
+            Some((_, label)) => format!("{} ({})", printable(&row.name), printable(label)),
+            None => printable(&row.name).into_owned(),
+        };
         if row.plugin.is_some() && !detail.starts_with(row.tag) {
-            say!(out, "  {mark} {}: {}. {detail}", printable(&row.name), row.tag);
+            say!(out, "  {mark} {name}: {}. {detail}", row.tag);
         } else {
-            say!(out, "  {mark} {}: {detail}", printable(&row.name));
+            say!(out, "  {mark} {name}: {detail}");
         }
         if let Some(plugin) = &row.plugin {
             say!(out, "      {}", printable(&plugin.facts()));
         }
-        let (typed, untyped) = hints(repo_id, row, dest);
+        let (typed, untyped) = hints(repo_id, row, dest.map(|(id, _)| id));
         let width = typed.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0);
         for (cmd, label) in typed {
             say!(out, "      {cmd:<width$}   ({label})");
@@ -1471,9 +1476,6 @@ fn check(
             // lane. A source with no skills lane confirms nothing, never another type's lane.
             let named = KINDS.into_iter().filter_map(|k| source.lanes.id(k)).find(|id| id.eq_ignore_ascii_case(query.trim()));
             let lane = named.or(source.lanes.id(SourceKind::Skills)).filter(|_| delete_all);
-            if confirm_destination.is_some() && lane.is_some_and(|id| cfg.find(id).is_some_and(|r| r.kind != SourceKind::Skills)) {
-                return Err(Fail::Usage("Only a Skills source has a copy in a destination other than Copilot.".into()));
-            }
             confirm = lane.is_some();
             Which::One(lane.unwrap_or(&source.id).to_owned())
         }
@@ -1568,25 +1570,26 @@ fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyR
         let Some(local) = report.of_destination(dest) else { continue };
         let mut board = Board::new();
         board.note_verify(&local, now);
-        for repo in cfg.repos().iter().filter(|r| r.kind == SourceKind::Skills) {
+        for repo in cfg.repos().iter().filter(|r| r.kind != SourceKind::Plugins) {
             if let Some(at) = engine.last_check_at(dest, &repo.id) {
                 board.note_last_check(&repo.id, at);
             }
             board.note_kept(&repo.id, &engine.kept_at(dest, &repo.id));
         }
         for view in board.views(&shown, now) {
-            let Some(source) = cfg.find_source(&view.id).filter(|s| s.lanes.id(SourceKind::Skills) == Some(view.id.as_str())) else { continue };
-            let delivered = cfg.delivers(&source.id, dest, SourceKind::Skills);
+            let Some(lane) = cfg.find(&view.id).filter(|r| r.kind != SourceKind::Plugins) else { continue };
+            let Some(source) = cfg.find_source(&lane.source) else { continue };
+            let delivered = cfg.delivers(&source.id, dest, lane.kind);
             if !delivered && view.skills.is_empty() {
                 continue;
             }
             gap(out);
-            copy_header(out, &view, dest, name);
+            copy_header(out, &view, lane.kind, dest, name);
             say!(out, "  Last check: {}.", view.last_check_text(now));
             if !delivered {
                 say!(out, "  This destination is off for this source; what is there is left as it is.");
             }
-            rows(out, &view.id, &view.skills, true, Some(dest));
+            rows(out, &view.id, &view.skills, true, Some((dest, name)));
             if delivered && source.enabled {
                 level = level.max(view.level);
             }
@@ -1615,8 +1618,9 @@ fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report
         board.note_source_sync(&part, now, cfg);
         let views = board.views(&shown, now);
         for (copy, view) in part.repos.iter().filter_map(|c| views.iter().find(|v| v.id == c.repo_id).map(|v| (c, v))) {
+            let kind = cfg.find(&view.id).map_or(SourceKind::Skills, |r| r.kind);
             gap(out);
-            copy_header(out, view, &dest, &name);
+            copy_header(out, view, kind, &dest, &name);
             if matches!(copy.outcome, Outcome::Failed(_)) {
                 say!(out, "  Nothing is deleted there because a check failed.");
             }
@@ -1625,16 +1629,20 @@ fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report
                     say!(out, "  {line}");
                 }
             }
-            rows(out, &view.id, &view.skills, false, Some(&dest));
+            rows(out, &view.id, &view.skills, false, Some((&dest, &name)));
             level = level.max(view.level);
         }
     }
     level
 }
 
-/// "alpha [fx] in Codex [codex]: Up to date": the heading of a source's copy in another destination.
-fn copy_header(out: &mut String, view: &RepoView, dest: &str, name: &str) {
+/// "alpha [fx] in Codex [codex]: Up to date": the heading of a source's copy in another destination. A type other
+/// than skills is named on a line of its own, as in Copilot's section.
+fn copy_header(out: &mut String, view: &RepoView, kind: SourceKind, dest: &str, name: &str) {
     say!(out, "{} [{}] in {} [{}]: {}", printable(&view.label), printable(&view.id), printable(name), printable(dest), view.status);
+    if kind != SourceKind::Skills {
+        say!(out, "  Type: {}.", kind.heading());
+    }
     if let Some(detail) = &view.detail {
         say!(out, "  {detail}");
     }
@@ -1649,8 +1657,13 @@ fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Res
         let known = cfg.destinations.ids().join(", ");
         return Err(Fail::Usage(format!("there is no destination '{}'; the destinations are: {known}", printable(dest))));
     }
-    if dest != crate::destination::COPILOT && repo.kind != SourceKind::Skills {
-        return Err(Fail::Usage("Only a Skills source has a copy in this destination.".into()));
+    // A destination that is off for this source holds no live copy to settle; Copilot's answer is the type switch,
+    // and its command keeps meaning what it always has.
+    if dest != crate::destination::COPILOT && !cfg.delivers(&repo.source, dest, repo.kind) {
+        let on: Vec<String> = cfg.destinations.ids().into_iter().filter(|d| cfg.delivers(&repo.source, d, repo.kind)).collect();
+        let on = if on.is_empty() { "none".to_string() } else { on.join(", ") };
+        let nouns = repo.kind.nouns().1;
+        return Err(Fail::Usage(format!("'{}' does not receive the {nouns} of '{}'; the destinations that do are: {on}", printable(dest), repo.source)));
     }
     // The engine checks `replace` against upstream itself. The other two only change a list, so a typo would be
     // recorded as it is: the name is checked here.
@@ -2142,31 +2155,31 @@ fn delivery_text(info: &DestinationInfo, type_info: &TypeInfo) -> String {
     format!("{} by default", on_off(type_info.default.on))
 }
 
-fn show_destination(out: &mut String, cfg: &Config, paths: Option<&Paths>, info: &DestinationInfo) {
+fn show_destination(out: &mut String, info: &DestinationInfo) {
     say!(out, "{} [{}]", printable(&info.name), info.id);
     for type_info in &info.types {
         let takes = info.kind == DestKind::Copilot || type_info.supported || (info.kind == DestKind::Custom && type_info.kind != SourceKind::Plugins);
         if !takes {
             continue;
         }
-        let folder = match paths.filter(|_| type_info.kind != SourceKind::Plugins).map(|p| p.destination_root(cfg, &info.id, type_info.kind)) {
-            Some(Ok(root)) => format!(" Folder: {}", root.display()),
-            Some(Err(_)) if info.kind == DestKind::Custom => String::new(),
-            Some(Err(why)) => format!(" Folder: not available ({})", printable(&why)),
-            None => String::new(),
-        };
+        let folder = type_info.folder.as_deref().map_or_else(String::new, |f| format!(" Folder: {}", printable(f)));
         say!(out, "  {}: {}.{folder}", type_info.kind.heading(), delivery_text(info, type_info));
+    }
+    if let Some(why) = &info.problem {
+        say!(out, "  Problem: {}", printable(why));
     }
 }
 
 fn show_destinations(host: &dyn Host, out: &mut String, cfg: &Config, portable: bool, only: Option<&str>) {
-    let paths = paths(host, cfg, portable).ok();
-    let list = cfg.destination_list();
+    let list = match paths(host, cfg, portable) {
+        Ok(paths) => crate::engine::destination_list(&paths, cfg),
+        Err(_) => cfg.destination_list(),
+    };
     if only.is_none() {
         say!(out, "Destinations (where a source's items are delivered; Copilot always is):");
     }
     for info in list.iter().filter(|d| only.is_none_or(|id| d.id == id)) {
-        show_destination(out, cfg, paths.as_ref(), info);
+        show_destination(out, info);
     }
 }
 
@@ -2220,6 +2233,9 @@ fn destination_command(host: &dyn Host, out: &mut String, command: DestinationCo
             return Ok(EXIT_OK);
         }
     };
+    if let Ok(p) = paths(host, &cfg, portable) {
+        crate::engine::check_destination_change(&p, &before, &cfg, &id).map_err(usage)?;
+    }
     cfg.check_destinations().map_err(usage)?;
     if cfg == before {
         say!(out, "Nothing changed: that is already the setting.");
@@ -2569,7 +2585,8 @@ mod tests {
 
         // A copy in another destination is settled with the destination named, and a deletion is confirmed for it alone.
         let mut out = String::new();
-        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine, Action::RemoveThem])], true, Some("codex"));
+        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine, Action::RemoveThem])], true, Some(("codex", "Codex")));
+        assert!(out.contains("! alpha (Codex): Edited locally"), "another destination's row names it after the skill:\n{out}");
         assert!(out.contains("tss resolve fx alpha replace --destination codex"), "{out}");
         assert!(out.contains("tss resolve fx alpha keep --destination codex"), "{out}");
         assert!(out.contains("tss check fx --delete-all --destination codex"), "{out}");

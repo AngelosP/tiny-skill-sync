@@ -96,6 +96,12 @@ pub fn leaf_work_dir(root: &Path, dest: &str) -> PathBuf {
     beside(root, &leaf_work_name(dest))
 }
 
+/// Where the record of a destination without a skills folder says its skills folder is. Nothing is ever made there; it
+/// only lets the record say "no skills folder", and it lies in the app's own folder so no real folder is ever named.
+pub fn no_skills_stand_in(home: &Path, dest: &str) -> PathBuf {
+    home.join(format!("{dest}-no-skills"))
+}
+
 fn beside(root: &Path, name: &str) -> PathBuf {
     match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(name),
@@ -238,6 +244,10 @@ pub struct DestinationInfo {
     pub name: String,
     pub kind: DestKind,
     pub types: Vec<TypeInfo>,
+    /// Why this destination cannot be used right now, as a sentence that starts with a word and names the folder it is
+    /// about ("The Agents folder overlaps the Copilot agents folder."). Only [`crate::engine::destination_list`] knows
+    /// (it looks at the disk); [`Config::destination_list`] leaves it empty.
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,7 +255,8 @@ pub struct TypeInfo {
     pub kind: SourceKind,
     /// The destination can receive this type (a custom destination: it has a folder for it).
     pub supported: bool,
-    /// The folder chosen for a custom destination.
+    /// The folder the destination uses for this type. A custom destination's is the text its owner typed. A built-in
+    /// destination's is filled in only by [`crate::engine::destination_list`], which resolves it the way the engine does.
     pub folder: Option<String>,
     /// What a source follows when it says nothing.
     pub default: Route,
@@ -311,7 +322,7 @@ impl DestinationSettings {
                         default: self.default_for(&id, k),
                     })
                     .collect();
-                DestinationInfo { name: self.name_of(&id).unwrap_or_default(), id, kind, types }
+                DestinationInfo { name: self.name_of(&id).unwrap_or_default(), id, kind, types, problem: None }
             })
             .collect()
     }
@@ -428,11 +439,11 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 
 /// When a copy is isolated (tests, scripts), a destination folder must be one it was told about, outside every real
 /// assistant profile folder.
-fn check_isolated(path: &Path, env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Result<(), String> {
+fn check_isolated(path: &Path, env: &dyn Fn(&str) -> Option<OsString>, subject: &str) -> Result<(), String> {
     let profile = env("USERPROFILE").map(PathBuf::from).filter(|p| crate::source::check_root(p).is_ok());
-    let profile = profile.ok_or_else(|| format!("cannot check {key} against the assistant profiles: USERPROFILE is missing or is not a full path"))?;
+    let profile = profile.ok_or_else(|| format!("{subject} cannot be checked against the assistant profiles: USERPROFILE is missing or is not a full path"))?;
     if protected_profile_folders(&profile).iter().any(|p| overlaps(p, path)) {
-        return Err(format!("{key} must name an isolated folder outside the Copilot, Claude and Codex profile folders"));
+        return Err(format!("{subject} must name an isolated folder outside the Copilot, Claude and Codex profile folders"));
     }
     Ok(())
 }
@@ -447,27 +458,29 @@ pub(crate) fn builtin_root(dest: &str, env: &dyn Fn(&str) -> Option<OsString>) -
         _ => return Err(format!("'{dest}' has no built-in folder")),
     };
     let isolated = crate::source::is_isolated(env);
+    let subject = format!("The Skills folder ({key})");
     let path = match (env(key), isolated) {
         (Some(p), _) => PathBuf::from(p),
-        (None, true) => return Err(format!("set {key} to an isolated folder for this copy")),
+        (None, true) => return Err(format!("The Skills folder is not set: set {key} to an isolated folder for this copy")),
         (None, false) => {
             let profile = env("USERPROFILE").map(PathBuf::from).ok_or("USERPROFILE is not set")?;
             profile.join(folder[0]).join(folder[1])
         }
     };
-    crate::source::check_root(&path)?;
+    crate::source::check_root(&path).map_err(|why| format!("{subject} is not usable: {why}"))?;
     if isolated {
-        check_isolated(&path, env, key)?;
+        check_isolated(&path, env, &subject)?;
     }
     Ok(path)
 }
 
-/// The folder a person chose for a custom destination, checked the same way.
-pub(crate) fn custom_root(folder: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
-    check_folder(folder).map_err(|why| format!("the folder {why}"))?;
+/// The folder a person chose for a custom destination's `kind`, checked the same way. A refusal names the type.
+pub(crate) fn custom_root(kind: SourceKind, folder: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    let subject = format!("The {} folder", kind.heading());
+    check_folder(folder).map_err(|why| format!("{subject} {why}"))?;
     let path = PathBuf::from(folder.trim());
     if crate::source::is_isolated(env) {
-        check_isolated(&path, env, "a custom destination folder")?;
+        check_isolated(&path, env, &subject)?;
     }
     Ok(path)
 }
@@ -592,6 +605,9 @@ impl Config {
         let mut next = self.destinations.clone();
         let dest = next.custom.iter_mut().find(|c| c.id == id).ok_or_else(|| format!("there is no custom destination '{}'", pathsafe::printable(id)))?;
         let slot = dest.folders.slot(kind).ok_or("Plugins are only installed through Copilot CLI")?;
+        if let Some(f) = folder {
+            check_folder(f).map_err(|why| format!("The {} folder {why}", kind.heading()))?;
+        }
         *slot = folder.map(|f| f.trim().to_owned());
         next.validate()?;
         self.destinations = next;
@@ -731,6 +747,8 @@ mod tests {
         for bad in ["", "relative", r"D:\a\..\b", r"D:\bad|name", r"\\?\C:\x", "D:"] {
             assert!(cfg.set_custom_folder(&id, Skills, Some(bad)).is_err(), "{bad:?}");
         }
+        assert_eq!(cfg.set_custom_folder(&id, Agents, Some("")).unwrap_err(), "The Agents folder is empty");
+        assert!(cfg.set_custom_folder(&id, Agents, Some("relative")).unwrap_err().starts_with("The Agents folder is not usable"));
         cfg.set_custom_folder(&id, Skills, Some(r"  D:\share\skills  ")).unwrap();
         assert_eq!(cfg.destinations.custom(&id).unwrap().folder(Skills), Some(r"D:\share\skills"));
     }
@@ -814,8 +832,8 @@ mod tests {
         }
         let vars = [home, ("TSS_CLAUDE_SKILLS_DIR", r"D:\sandbox\claude")];
         assert!(builtin_root(CLAUDE, &env(&vars)).is_err(), "cannot check the profile without USERPROFILE");
-        assert!(custom_root(r"C:\Users\someone\.agents\skills", &env(&[home, profile])).is_err());
-        assert_eq!(custom_root(r"D:\sandbox\share", &env(&[home, profile])).unwrap(), Path::new(r"D:\sandbox\share"));
+        assert!(custom_root(Skills, r"C:\Users\someone\.agents\skills", &env(&[home, profile])).is_err());
+        assert_eq!(custom_root(Skills, r"D:\sandbox\share", &env(&[home, profile])).unwrap(), Path::new(r"D:\sandbox\share"));
     }
 
     #[test]

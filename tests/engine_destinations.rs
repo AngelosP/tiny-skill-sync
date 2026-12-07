@@ -248,20 +248,39 @@ fn resolving_one_copy_changes_only_that_copy() {
 
     let diff = s.engine.diff_at(&s.cfg, "codex", REPO_ID, "alpha", &cancel).expect("compares Codex's copy");
     assert!(diff.here && diff.on_github);
-    let kept = (snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir()));
-    let claude = snapshot_of(&s.w.claude_skills());
+    let others = s.w.others_than("codex");
+    assert_eq!(others.destinations(), ["copilot", "claude"]);
 
     s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", Resolution::Overwrite, &cancel).expect("overwrites Codex's copy");
 
     assert_eq!(read_in(&s.w, "codex", "alpha/SKILL.md"), ALPHA_V2);
     assert_eq!(backups_of(&s.w, "codex").len(), 1, "what was there is kept in Codex's own backups");
-    assert_eq!((snapshot_of(&s.w.skills), snapshot_of(&s.w.work_dir())), kept, "Copilot's folder and work folder are untouched");
-    assert_eq!(snapshot_of(&s.w.claude_skills()), claude, "Claude Code's folder is untouched");
+    others.unchanged(&s.w);
     assert!(backups_of(&s.w, "claude").is_empty());
 
     s.advance(60);
     let report = s.sync();
     assert!(matches!(copy(only(&report), "codex").outcome, Outcome::Synced | Outcome::Unchanged), "{:?}", copy(only(&report), "codex").outcome);
+}
+
+#[test]
+fn every_choice_on_one_copy_leaves_the_other_copies_exactly_as_they_were() {
+    let mut s = codex_holds();
+    let cancel = cancel_flag();
+    let others = s.w.others_than("codex");
+
+    s.engine.preview_at(&s.cfg, "codex", REPO_ID, "alpha", &cancel).unwrap();
+    s.engine.diff_at(&s.cfg, "codex", REPO_ID, "alpha", &cancel).unwrap();
+    others.unchanged(&s.w);
+
+    s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", Resolution::KeepMine, &cancel).unwrap();
+    others.unchanged(&s.w);
+    s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", Resolution::ManageAgain, &cancel).unwrap();
+    others.unchanged(&s.w);
+    s.engine.diff_at(&s.cfg, "codex", REPO_ID, "alpha", &cancel).unwrap();
+    s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", Resolution::Overwrite, &cancel).unwrap();
+    others.unchanged(&s.w);
+    assert_eq!(read_in(&s.w, "codex", "alpha/SKILL.md"), ALPHA_V2);
 }
 
 #[test]
@@ -291,12 +310,33 @@ fn a_comparison_of_one_copy_cannot_overwrite_another() {
     let cancel = cancel_flag();
 
     s.engine.diff_at(&s.cfg, "codex", REPO_ID, "alpha", &cancel).unwrap();
+    let others = s.w.others_than("claude");
     let before = snapshot_of(&s.w.claude_skills());
     let err = s.engine.resolve_at(&s.cfg, "claude", REPO_ID, "alpha", Resolution::Overwrite, &cancel).unwrap_err();
 
     assert!(err.to_string().contains("The comparison changed"), "{err}");
+    others.unchanged(&s.w);
     assert_eq!(snapshot_of(&s.w.claude_skills()), before, "nothing was replaced");
     assert!(backups_of(&s.w, "claude").is_empty());
+}
+
+#[test]
+fn a_copy_cannot_be_settled_once_its_source_stops_delivering_there() {
+    let mut s = codex_holds();
+    let cancel = cancel_flag();
+    s.cfg.set_source_route(REPO_ID, "codex", SourceKind::Skills, Some(false)).unwrap();
+    let record = std::fs::read(s.w.paths().state_file_for("codex")).unwrap();
+    let copies = snapshot_of(&s.w.codex_skills());
+
+    // Codex still holds a record of this source, so only the settings can say that nothing may be settled there.
+    for how in [Resolution::Overwrite, Resolution::KeepMine, Resolution::ManageAgain] {
+        let err = s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", how, &cancel).unwrap_err();
+        assert!(err.to_string().contains("off for this source"), "{how:?}: {err}");
+    }
+
+    assert_eq!(std::fs::read(s.w.paths().state_file_for("codex")).unwrap(), record, "no record was written");
+    assert_eq!(snapshot_of(&s.w.codex_skills()), copies, "nothing was replaced, backed up or moved");
+    s.engine.resolve_at(&s.cfg, "copilot", REPO_ID, "alpha", Resolution::KeepMine, &cancel).expect("Copilot is not routed, so its answer is unchanged");
 }
 
 #[test]

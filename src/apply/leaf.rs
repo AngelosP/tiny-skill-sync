@@ -81,7 +81,11 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 fn is_leaf_work(p: &Path) -> bool {
-    p.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(WORK))
+    // Copilot's `.tss-leaf-work`, and every other destination's `.tss-leaf-work-ID`.
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+        let (name, base) = (s.as_bytes(), WORK.as_bytes());
+        name.eq_ignore_ascii_case(base) || (name.len() > base.len() && name[..base.len()].eq_ignore_ascii_case(base) && name[base.len()] == b'-')
+    })
 }
 
 impl LeafTarget<'_> {
@@ -93,7 +97,7 @@ impl LeafTarget<'_> {
             return Err(local("the source destination changed"));
         }
         let dir = self.binding.directory();
-        let work = self.root.parent().ok_or_else(|| local("the loose destination needs a parent for staging"))?.join(WORK);
+        let work = self.root.parent().ok_or_else(|| local("the loose destination needs a parent for staging"))?.join(&a.leaf_work);
         let home = a.state_path.parent().ok_or_else(|| local("missing state directory"))?;
         if self.root.ancestors().any(is_leaf_work)
             || dir.ancestors().any(is_leaf_work)

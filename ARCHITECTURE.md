@@ -35,7 +35,8 @@ case by case. Code that talks to Windows is kept in `src\win\`.
 | Module | Job | Pure? |
 | --- | --- | --- |
 | `config` | Configuration model and local `config.json` parsing and writing; the lane views of each source. | file I/O |
-| `sources` | Source settings (format 3): the type and folder rules, lane IDs, and the migration of typed entries. | yes |
+| `sources` | Source settings (format 3, 4 once a destination choice exists): the type and folder rules, lane IDs, per-source destination choices, and the migration of typed entries. | yes |
+| `destination` | Destinations other than Copilot: the fixed capability table, defaults and per-source choices, custom folders, record and work-folder names, and the rules for their roots (see [Destinations](#destinations)). | yes |
 | `location` | Reads `owner/repo` and github.com addresses, and splits a `tree/` address into a branch and a folder. | yes |
 | `inventory` | Everything a branch listing holds below a folder, per type, each with its status and install name. | yes |
 | `portable` | Versioned settings and repository companion files beside the executables; portable skills-path expansion. | file I/O |
@@ -311,6 +312,103 @@ the engine runs each lane through the same typed pipeline as before, using a `Re
   source would get, and where its files would go. It writes nothing and never starts Copilot CLI;
   `Config::add_source_config` saves the result.
 
+### Destinations
+
+A **destination** is a place a source's items are delivered. Copilot is the one the app has always had; Claude Code,
+Codex and any number of user-defined **custom folders** are opt-in. `destination.rs` holds the model and the rules
+(settings only: no disk, clock or environment except through an `env` argument). Each destination is a complete
+namespace, so every safety rule above holds in each one on its own:
+
+| Destination | ID | Takes | Roots | Record | Work folders |
+| --- | --- | --- | --- | --- | --- |
+| Copilot | `copilot` | skills, agents, instructions, plugins | exactly as before | `state.json` | `.tss-work`, `.tss-leaf-work` |
+| Claude Code | `claude` | skills | `%USERPROFILE%\.claude\skills`, or `TSS_CLAUDE_SKILLS_DIR` | `state-claude.json` | `.tss-work-claude` beside the root |
+| Codex | `codex` | skills | `%USERPROFILE%\.agents\skills`, or `TSS_CODEX_SKILLS_DIR` | `state-codex.json` | `.tss-work-codex` beside the root |
+| Custom | `custom-N` | each type the user gave a folder | the chosen folders | `state-custom-N.json` | `.tss-work-custom-N` beside the skills folder; `.tss-leaf-work-custom-N` beside the agents and instructions folders |
+
+The capabilities are a fixed table (`builtin_supports`), not a setting. A custom destination copies the files
+**unchanged**: no conversion between formats, and never a plugin install. Plugins stay Copilot's. Lane IDs are the
+same in every namespace, so (destination, lane) is the key and nothing is re-keyed; a Copilot record is
+byte-for-byte what it was before. A leaf work folder always holds an `.owner` mark; an agents-only custom destination
+gets a record that says "no skills folder" through a path under the app's own folder (`no_skills_stand_in`) that is
+never created.
+
+**Settings.** Whether a source reaches a destination is `source override ?? Settings default ?? built-in default`,
+per type. Everything except Copilot is off by default, so an upgrade opts nobody in. Copilot is not routable: its
+route is the existing type switches. `Config::delivers(source, dest, kind)` needs three things: the type is on for the
+source, the destination can take it (a custom one: a folder is chosen for that type) and the route is on.
+`config.json` and the portable sources file move to **format 4**, and the portable settings file to **format 2**,
+only when the first destination choice is saved; until then they stay format 3 and 1 byte for byte. Custom
+destinations, their folders and the counter that keeps IDs from being reused (`next_custom`) are machine-local and
+never written to the portable companions, which carry only logical choices keyed by destination ID (an ID this
+machine does not know is ignored, not an error). Removing a custom destination forgets its choices and deletes
+nothing; its record file and its folders stay as they are.
+
+**One listing, one copy per destination.** `sync_source` lists a source once. `Session` holds one `Slot` per other
+destination (its own record, `Applier`, volume facts and work folders), and the existing typed pipeline (reconcile,
+then `apply`) runs once for each destination that receives the lane, with that slot's pieces swapped in
+(`Session::at`). `State::follow_folder` is never cycled to do this. The conditional request is sent only when
+**every** destination that receives a lane holds the same tagged ETag, so a destination turned on later has no tag,
+forces one full listing and installs even though the first destination was told "304". Each destination saves its own
+ETag, listing outcome and holds; one destination's hold or failure never marks another settled. Files are downloaded
+once per copy (documented cost: the tree is listed once, the bytes are fetched for each destination that needs them).
+A confirmation of an empty listing names its destination (`SyncOptions::confirm_destination`; none means Copilot only),
+and the guard is judged per destination.
+
+**Binding and overlap.** Roots are placed first-come: Copilot, Claude Code, Codex, then the custom destinations in
+order, all validated together with the settings home before anything is written (`engine::roots`). A later root that
+is equal to, inside, or around an earlier one, or that resolves to the same folder through a link or a share (the file
+ID of the nearest existing ancestor), makes **that destination's** copy fail with a plain reason: its record file is
+not written, and Copilot and the others keep working. This physical check is defence in depth behind `win::fs`, which
+never follows a link. Each destination's record is checked against its own root (`validate_state(dest, ...)`): a
+source bound to another root is refused (a custom folder that holds files cannot be pointed somewhere else until they
+are dealt with, as for `TSS_AGENTS_DIR`). If any folder a destination needs is unusable, the whole destination is
+blocked for the call (it over-blocks harmlessly). An interrupted change is recovered only from its own record, root
+and work folder (`recover` runs per slot), never from today's settings; a destination that is switched off keeps its
+records, which stay dormant and are neither updated nor deleted. Start-up sweeps only a destination's own work folder
+names, and only when every lane is skills.
+
+**Problems and the folders Settings shows.** `engine::destination_list(paths, cfg)` is `Config::destination_list`
+plus what only the disk can tell: for each destination, `DestinationInfo::problem` (`None`, or why the destination
+cannot be used, in the words a check gives) and, for a built-in destination, the resolved folder in
+`TypeInfo::folder` (a custom destination keeps the text its owner typed; Plugins never have one). It places the
+folders exactly as a check does (`judge` in `engine\roots.rs`), but reads each record without writing and never
+quarantines one. A destination nobody uses (nothing delivers to it and it has no record) is placed alone and released,
+so it never blocks one that is in use. It reads the disk: call it where a check would run (opening a page), not on
+every paint. `engine::check_destination_change(paths, before, after, dest)` is for a save: it places `dest` after every
+other destination, in use or not, and refuses with that problem only when `after` gives `dest` a problem `before` did
+not, so a clash with a destination that is switched off is refused now rather than on the day it is turned on, and an
+old problem never blocks an unrelated edit. `set_custom_folder` already refuses a folder that is empty or not usable
+on its own; the clashes need the call. Every text starts with a word, never a path, because the window and `tss`
+capitalise the first letter, and names its type (`The Agents folder overlaps the Copilot agents folder.`, `The Skills
+folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the one that holds the files already
+delivered from source 'x' (they are in ...): choose that folder again`).
+
+**Per-copy addressing.** Each lane report and each look at the disk has one entry per destination copy
+(`RepoReport::copies` holds `CopyReport`s, `VerifyReport::copies` holds `CopyVerify`s: destination ID, name and
+outcome or rows). Choosing on a copy is addressed by
+(lane ID, destination ID): `resolve_at`, `diff_at` and `preview_at`; the shorter calls mean Copilot. A comparison made
+with Show changes is kept with the destination it was made of (`SkillComparison::dest`, `FileReview::dest`) next to the
+root-bound binding and the file identity, and an overwrite of another destination's copy is refused with "The
+comparison changed". So a skill edited only in Codex is held in Codex alone, the other copies update, and replacing,
+keeping or managing it again changes no other copy. `remove_source` forgets the records of every destination; the
+files stay unless `--delete-skills` deletes the skills of a Skills source, each by its own destination's rules.
+`resolve_at` also refuses a non-Copilot destination that is off for the source ("That destination is off for this
+source"), even while a record of that source remains there, so a stale choice cannot touch a copy the settings no longer
+deliver to; `diff_at` and `preview_at` only read.
+A copy of an Agents or Instructions file that fails midway reports only a copy-level failure (no per-file row).
+
+**`tss`.** `tss destinations` lists the destinations with the folder of each type and, when there is one, a `Problem:`
+line. `tss destination ID default KIND=on|off|default`,
+`add NAME [--skills DIR] [--agents DIR] [--instructions DIR]`, `ID folder KIND DIR|none`, `ID rename NAME` and
+`remove ID` change them; `add` and `folder` are refused (exit 3, nothing saved) when they would give the destination a
+problem. `tss source REPO destination DEST KIND=on|off|default` is the per-source override.
+`tss check` and `tss status` show a section per destination copy, `tss check REPO --delete-all --destination DEST`
+confirms one copy's empty listing, and `tss resolve REPO ITEM ACTION --destination DEST` settles one copy. A row of
+another destination's copy carries that destination's name after the item (`! alpha (Codex): Update held: edited
+locally`); Copilot's rows keep today's wording. A destination that is unknown, or that does not receive the source's
+type (its route is off), is a bad command line (exit 3) and names the destinations that do; nothing is written.
+
 ## Deciding: the reconcile table
 
 `reconcile.rs` turns three facts about each skill into a verdict: what upstream lists, what the record says the app
@@ -473,7 +571,8 @@ A refusal or failed lookup is not absence. The empty-listing confirmation is sep
 Remote planning and downloads finish before changing files. After a local binding is recorded, a blocked leaf is
 held without moving the binding or holding unrelated leaves. Agents use only their root. An old agent subfolder binding remains readable but is never used to sync or recover a file, or reinterpreted as ownership in the root. Instructions still check the alternate layout for that exact name; an ambiguous unbound layout is never selected.
 
-`apply::leaf` stages verified bytes in `.tss-leaf-work` on the destination volume, outside the installed files.
+`apply::leaf` stages verified bytes in `.tss-leaf-work` on the destination volume, outside the installed files (in another
+destination, `.tss-leaf-work-ID`, which belongs to that destination alone and is never swept by another).
 New work requires the directory's owner marker to match its physical identity and the settings home. The journal
 and opened file identities authorize only its named live, staged and backup objects. Recovery restores a proven
 original or finishes an already proven change; it never installs a stage on its own or sweeps unrelated contents.
@@ -691,6 +790,11 @@ flowchart TD
   the same location, token, interval and enabled state and different types merge into one source. Lane IDs are
   derived from the settings file alone (see [Sources and lanes](#sources-and-lanes)); a file without `version` that
   holds `sources` or `global` is refused rather than read as an empty format 1 file. Plugin approval is never inferred.
+  Saving the first destination choice (see [Destinations](#destinations)) moves these files to format 4 and the
+  portable settings file to format 2; a file nobody changed that way stays in the old format, byte for byte.
+- Every destination other than Copilot has its own record, `state-ID.json`, in the settings home, written in the same
+  way as `state.json` and read by nothing else, and its own work folders beside its roots (`.tss-work-ID`,
+  `.tss-leaf-work-ID`). Copilot's `state.json`, `.tss-work` and `.tss-leaf-work` are exactly as before.
 - `state.json` is written in the oldest format that holds everything in it (`State::wire_version`): format 1 for
   skills only, 2 with loose-file or plugin records, 3 once it holds plugin approval roots or lane poll data
   (`lane_polls`). A file below format 3 that contains those fields is refused, so an older app never drops them.
@@ -737,7 +841,8 @@ flowchart TD
   Cooperating writers must see the same folder; separately synchronised cloud copies do not share a lock.
 - `seen.json` (local, beside `state.json`, format 1) is the display cache described in
   [Sources and lanes](#sources-and-lanes). It never travels with portable settings and nothing is decided from it.
-- The app keeps nothing inside the skills folder, so Copilot only ever sees skill folders.
+- The app keeps nothing inside the skills folder, so Copilot only ever sees skill folders. The same holds in every
+  other destination's folders.
 
 ## The tray and the window
 
@@ -956,6 +1061,7 @@ text fits (`scripts\e2e-lib.ps1`). See [CONTRIBUTING.md](CONTRIBUTING.md#live-en
 | --- | --- |
 | Which folders count as skills, agents, instructions or plugins, and the folder rules | `inventory.rs` (then `tree.rs` for one lane's items) |
 | Source settings, type switches and migration of older settings | `sources.rs`, `config.rs`, `portable.rs` |
+| Destinations: which places a source reaches, their folders, records and overlap rules | `destination.rs` (rules), `engine\roots.rs` (validating the roots), `engine.rs` (`load_slots`, `Session::at`), `engine\root.rs` (the per-destination run) |
 | What is installed, updated, deleted or held | `reconcile.rs` (and its tests first) |
 | How a change is made on disk | `apply.rs` |
 | How edits are found | `verify.rs`, `win\fs.rs` |
