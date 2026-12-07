@@ -34,8 +34,10 @@ Start with `scripts\dev.ps1`; it runs the others.
 
 The **sandbox** is `.tss-test\` in the repository (ignored by git): its own settings (`.tss-test\home`), skills
 folder (`.tss-test\skills`), agents folder (`.tss-test\agents`) and instructions folder (`.tss-test\instructions`),
-set through `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGENTS_DIR` and `TSS_INSTRUCTIONS_DIR`. The live scripts set all four
-too. A sandbox copy of the tray runs beside a
+set through `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGENTS_DIR` and `TSS_INSTRUCTIONS_DIR`. The Claude Code and Codex
+destinations get `.tss-test\claude-skills` and `.tss-test\codex-skills` through `TSS_CLAUDE_SKILLS_DIR` and
+`TSS_CODEX_SKILLS_DIR`; an isolated copy without them refuses to deliver there rather than use the real profile. The
+live scripts set all six too. A sandbox copy of the tray runs beside a
 real one, with its own icon. Its Start with Windows entry is kept under `HKCU\Software\tiny-skill-sync-test`, which
 Windows never reads, so turning it on there starts nothing at sign-in. The sandbox also uses its own Windows
 Credential Manager target. By default, `TSS_GH_EXE` and `TSS_GIT_EXE` point at a missing executable, blocking the
@@ -227,6 +229,7 @@ fixture token.
 | `autodetect` | One bare branch holds skills at several depths, an agent, an instructions file, a plugin listed by a branch-root marketplace, a plugin no marketplace lists, a skill bundled in the plugin, `AGENTS.md`, and skills under `tests` and `.github`. The CLI preview lists each item once, skips the filtered folders and the bundled skill, says the unlisted plugin cannot be installed and lists `AGENTS.md` as never synced; it saves and installs nothing. `tss add --yes` without `--approve-plugins` leaves the plugin waiting and starts no Copilot CLI; the check installs exactly the five skills, the agent and the instructions file, byte-equal to upstream. With Copilot CLI found, `tss resolve ... approve PUBLISHER` and a check install the plugin into throwaway Copilot folders. A second profile adds the `kit` folder and gets only the one skill inside it. |
 | `changes` | Six kinds of upstream change reach the disk through the tray's **Sync now**. |
 | `local-edit` | An edit made while the app runs, then an upstream change to the same skill. |
+| `destinations` | One source delivered to Copilot, Claude Code, a custom destination and, for this source only, Codex. Settings lists the four destinations, and the Add custom destination pop-up and a source preview save and copy nothing. An edit to the Codex copy is held while the other copies update; the window names only that copy and its comparison; `--destination codex` keeps, hands back and replaces it, with a backup in `.tss-work-codex`. Turning Codex off deletes nothing there. |
 | `converged` | Three skills edited here, then the edits pushed to GitHub: one with Windows line endings against GitHub's Unix ones, one byte for byte, one differently. The first two are marked as in sync with nothing written and take the next update; the third stays edited. |
 | `edit-stopped` | Edits made while the app was not running, including ones that keep a file's size and time; a file added meanwhile is not reported and stays. |
 | `holds` | A skill deleted locally; a skill deleted upstream after being edited; every skill deleted upstream, where only the files GitHub put there go and a file the user added stays. |
@@ -250,6 +253,10 @@ For mixed-source work, use `scripts\dev.ps1 e2e -Only mixed,autodetect` and insp
 disposable `USERPROFILE`, `LOCALAPPDATA`, `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGENTS_DIR` and `TSS_INSTRUCTIONS_DIR`
 values. Their sibling work folders must also be separate and disposable. The harness disables saved-token reads and
 app updates and never places test files in the real Copilot folders. Run the normal test and benchmark gates too.
+
+For destination work, run `scripts\dev.ps1 e2e -Only destinations` and compare its `destinations-*` screenshots with the
+approved designs. Each live profile has its own `claude-skills` and `codex-skills` folders; a test must never resolve
+`~\.claude\skills` or `~\.agents\skills`.
 
 Run `scripts\dev.ps1 e2e -Only plugins` for Plugins changes. The live script uses the full path in `TSS_COPILOT_CLI`
 or `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe`; if no executable is found it prints `SKIP`, not a pass. Tests
