@@ -10,6 +10,7 @@
 //! A control has no background of its own: it asks its parent to draw what is under it into the same bitmap first
 //! ([`WM_PAINTBG`]), so rounded corners and tints blend with the card or page beneath.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
@@ -90,6 +91,17 @@ impl RowCmd {
             Self::OnGitHub => "Open on GitHub",
             Self::Compare => "Show changes",
             Self::ManageAgain => "Manage again",
+        }
+    }
+
+    /// The label, naming the copy a grouped row's folder commands read ("Open Codex folder"); `copy` is its printable
+    /// destination name, or None for a plain row.
+    pub fn label_for(self, copy: Option<&str>) -> Cow<'static, str> {
+        match (self, copy) {
+            (Self::Open, Some(name)) => format!("Open {name} folder").into(),
+            (Self::CopyPath, Some(name)) => format!("Copy {name} path").into(),
+            (Self::Preview, Some(name)) => format!("Preview {name} copy").into(),
+            _ => self.label().into(),
         }
     }
 
@@ -212,12 +224,14 @@ pub enum Look {
         custom: bool,
         overridden: bool,
     },
-    /// A skill header. `disclosure` is its expanded state, or None for a flat row.
+    /// A skill header. `disclosure` is its expanded state, or None for a flat row. `copy` names the copy a grouped row's
+    /// folder commands read.
     Row {
         tone: Tone,
         glyph: Option<char>,
         commands: Vec<RowCmd>,
         disclosure: Option<bool>,
+        copy: Option<String>,
     },
     Pill {
         tone: Tone,
@@ -613,12 +627,12 @@ impl RowTarget {
         }
     }
 
-    fn tip(self) -> &'static str {
+    fn tip(self, copy: Option<&str>) -> Cow<'static, str> {
         match self {
-            Self::Cmd(RowCmd::Open) => "Open this skill’s folder in File Explorer.",
-            Self::Cmd(cmd) => cmd.label(),
-            Self::More => "More actions",
-            Self::Disclosure => "Show or hide repair choices",
+            Self::Cmd(RowCmd::Open) if copy.is_none() => "Open this skill’s folder in File Explorer.".into(),
+            Self::Cmd(cmd) => cmd.label_for(copy),
+            Self::More => "More actions".into(),
+            Self::Disclosure => "Show or hide repair choices".into(),
         }
     }
 }
@@ -1003,7 +1017,7 @@ fn draw_ctl(hwnd: HWND) {
                 paint::glyph(at, mark, 14, ink);
             }
         }
-        Look::Row { tone, glyph, disclosure, commands } => {
+        Look::Row { tone, glyph, disclosure, commands, .. } => {
             let RowText { name: text, tag, .. } = RowText::parse(&text);
             if tint == Role::Sel {
                 // A pressed row is as round as a lit one.
@@ -2008,8 +2022,12 @@ fn row_tool_move(hwnd: HWND, c: &mut Ctl, wp: WPARAM, lp: LPARAM) {
             unsafe { SendMessageW(tip, TTM_ADDTOOLW, 0, (&raw const info) as isize) };
             strings.push(s);
         };
+        let copy = match &c.look {
+            Look::Row { copy, .. } => copy.as_deref(),
+            _ => None,
+        };
         for (target, rect) in parts.icons.iter().copied().chain(disclosure) {
-            add(rect, target.tip());
+            add(rect, &target.tip(copy));
         }
         // Native tools must not overlap. The disclosure spans the row height; command
         // slots form one contiguous band, with body space above and below it.
@@ -2125,7 +2143,7 @@ mod tests {
             id: FIRST + i,
             at: [0, i * 48, 560, 44],
             text: format!("skill {i}"),
-            look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: None },
+            look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: None, copy: None },
             enabled: true,
         };
         Surface { items: (0..ROWS).map(row).collect(), height: ROWS * 48, ..Surface::default() }
@@ -2808,7 +2826,7 @@ mod tests {
                     id: page::skill_id(0, 0),
                     at: [0, 0, 500, 40],
                     text: skill.into(),
-                    look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: Some(true) },
+                    look: Look::Row { tone: Tone::Ok, glyph: None, commands: vec![], disclosure: Some(true), copy: None },
                     enabled: true,
                 },
                 Item {
@@ -2847,7 +2865,13 @@ mod tests {
         let (top, panel) = test_panel();
         let at = [8, 5, 510, 48];
         let page = |text: &str, commands| Surface {
-            items: vec![Item { id: FIRST, at, text: text.into(), look: Look::Row { tone: Tone::Ok, glyph: None, commands, disclosure: None }, enabled: true }],
+            items: vec![Item {
+                id: FIRST,
+                at,
+                text: text.into(),
+                look: Look::Row { tone: Tone::Ok, glyph: None, commands, disclosure: None, copy: None },
+                enabled: true,
+            }],
             height: 60,
             ..Surface::default()
         };
@@ -2945,7 +2969,7 @@ mod tests {
                 id: FIRST,
                 at,
                 text: "alpha\nUp to date".to_string(),
-                look: Look::Row { tone: Tone::Ok, glyph: Some(glyph::OK), commands: vec![RowCmd::Open, RowCmd::Preview], disclosure },
+                look: Look::Row { tone: Tone::Ok, glyph: Some(glyph::OK), commands: vec![RowCmd::Open, RowCmd::Preview], disclosure, copy: None },
                 enabled: true,
             }],
             height: 42,

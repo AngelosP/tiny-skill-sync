@@ -697,8 +697,8 @@ pub fn snapshot() -> Option<Snapshot> {
 }
 
 /// The skills folder of the destination `dest`, from the settings as they are now: the same place the worker writes.
-pub fn destination_root(dest: &str) -> Option<PathBuf> {
-    with_shell(|s| s.paths().destination_root(s.app.cfg(), dest, crate::source::SourceKind::Skills).ok()).flatten()
+pub fn destination_root(dest: &str) -> Result<PathBuf, String> {
+    with_shell(|s| s.paths().destination_root(s.app.cfg(), dest, crate::source::SourceKind::Skills)).unwrap_or_else(|| Err("the app is busy. Try again".into()))
 }
 
 fn with_source_edit<T>(edit: impl FnOnce(&mut App) -> Result<T, String>) -> Result<T, String> {
