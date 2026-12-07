@@ -205,3 +205,5 @@
 - Fix pass (re-review, read only): `CopyRef::still_same` now also refuses a destination the source no longer delivers to.
   tests\app.rs `copy_jobs` + `refused` helpers run Resolve x2, Diff preview false/true and DeleteGone. Grouped-row
   open state uses `page::open_key` (a `\n` suffix when the row is closed by default), so a toggle stays tied to the default it changed.
+- e7e3935 (agents/instructions grouped rows): tests\common roots Copilot agents/instructions at `root\agents` / `root\instructions` (`with_file_roots`); app tests `agents_in_team` helper. No instructions-kind grouped test at review.
+- 179953b (settings-problems worktree): Done.destinations is listed by the worker from order.cfg, the optimistic 'after' of a pending save; a refused save reverts App.cfg but keeps that list (stale-list risk when destination IDs match). App-level tests use a `finish_save` helper in src\app.rs tests.
