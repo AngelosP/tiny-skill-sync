@@ -3106,7 +3106,17 @@ mod tests {
         app.settings_reloaded(loaded(&changed), &Job::Plan);
         app.queue.clear();
         app.want(Job::Plan);
-        assert!(app.next_order().unwrap().list_destinations, "a changed one lists them again");
+        let order = app.next_order().unwrap();
+        assert!(order.list_destinations, "a changed one lists them again");
+        let mut done = app_update_done(order.job, order.update_generation, Ok(Answer::Planned));
+        done.destinations = Some((changed.clone(), changed.destination_list()));
+        app.finish(done, 10);
+        // The same settings with another skills folder: Copilot's row shows that folder.
+        let moved = LoadedSettings { skills_dir: "elsewhere".into(), ..loaded(&changed) };
+        app.settings_reloaded(moved, &Job::Plan);
+        app.queue.clear();
+        app.want(Job::Plan);
+        assert!(app.next_order().unwrap().list_destinations, "a moved skills folder lists them again");
     }
 
     #[test]

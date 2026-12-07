@@ -120,6 +120,7 @@
   `-Filter board` 54 passed; `-Filter cli` 17 passed (12 lib, 5 tests\cli.rs). All 0 failed.
 - 2026-11-22, uncommitted app-update token retry: `-Filter every_page_fits_a_narrow_and_a_wide_window` 1 passed,
   646 filtered out (647 lib tests). The cargo test binaries ran on this PC that day.
+- 2026-12-07, 915d635: `-Quick -Filter destination_dialog` 2 passed (858 lib tests); `-Filter destination_form` 17 passed.
 
 ## Open proposals
 
@@ -130,6 +131,12 @@
 - Sign-in wizard (proposed 2026-12-03): Enter on a way row selects it before Next (or one radio tab stop whose arrows
   select); first focus on the selected row; move focus from fallback Back to Primary once it enables; grey captions in
   Text2. Shots still wanted: a greyed row, the failure-card and error-box Sign in buttons, dark Add/Settings.
+- Destinations (proposed 2026-12-07): seed the Folders… pop-up's `Request.error` with the destination's problem; show
+  the add pop-up's validation neutral until the first edit or Add; "On by default" when every supported type is on;
+  keep the last listed problem/built-in folder while a relist is pending. Shots wanted: problem row, Team library page,
+  chosen-folder focus, preview Reset. Status 2026-12-07: the first three are done (the hints are grey rather than
+  hidden); keeping the last listed problem was declined because problems deliberately show only while the listed
+  settings equal the current ones; the problem row and a custom page now have shots.
 
 - Destinations (#10, reviewed 2026-12-06 by inspection, no live shot): pages in `page\destinations.rs`; custom modal in
   `destination_form.rs` (layout, ASK_W, ROW_H 48, STATUS one LINE with ellipsis) + `destination_dialog.rs` (a WH_GETMESSAGE
@@ -160,3 +167,26 @@
 - 75c4b2c (settings leg fixes): edit refusals are `app::CHECK_RUNNING` "A check is running. Try again when it finishes."
   (whenever `portable_probe_pending`, which `request_settings_reload` also sets) and `STILL_SAVING` (a save queued or
   unanswered). Problems show only while the listed `Config` equals the current one. Clash-in-dialog fix deferred by owner.
+
+- #10 coordinator pass f94ccee..915d635 (reviewed 2026-12-07 from live shots + e2e log + inspection):
+  - Folder picker runs in a helper copy (`folder_pick.rs` `choose`: dialog disabled, `--choose-folder <hwnd> <title>`,
+    pumps until the helper exits; `close_active` ends it on Quit). `destination_dialog.rs` `activate` keeps the focused
+    child id on WA_INACTIVE and refocuses it on WA_ACTIVE. e2e covers only the Cancel path (keyboard on 612, 3 of 3);
+    a chosen folder keeps the same id (`row(i)[2]` becomes the "…" MORE icon button; `control::set` reuses the hwnd
+    by id), not seen live. Enter again before the helper exits is ignored (`pick` needs `editable()`, `pick.is_none()`).
+  - `edit_custom_destination` (window.rs ~1279) passes `error: None`, so the Folders… pop-up never names the problem.
+    `Request.error` shows in STATUS (Err ink) until a field changes and does not disable OK (OK = `validation()` only).
+    The add pop-up shows `validation()` in Err ink at open ("Enter a name for this destination.", add-dialog shot).
+  - Settings status words (destinations.rs 244-246): "Off by default" / "1 type on by default" / "n types on by default";
+    the approved designs (destinations-list/01, compact-destinations/03) say "On by default" / "Off by default".
+  - `App::destination_list` falls back to `cfg.destination_list()` (no problem, built-in folders None) while the listed
+    cfg differs, i.e. after every edit until the worker relists: a page's problem box and Codex folder line drop out.
+  - `destinations_wanted` starts false; `window.rs go()` lists for Settings/Destination pages; every save sets it.
+  - Shots `bench\out\shots-20261207-151907\destinations-*`: codex-narrow-folder is byte-identical to codex-narrow
+    (`$reveal` did not need to scroll); held does not show the alpha row (the log reads its text). No shot of a problem
+    line, the custom destination page (Folders…/Remove), a preview override/Reset, or a chosen folder. e2e logs are UTF-8.
+  - Fixed later the same day (coordinator): `Request::open` seeds the Folders… pop-up with the problem (Err ink, OK
+    still enabled); missing name/folder hints are Text2, a name clash stays Err; Settings says "On by default" when every
+    supported type is on. e2e `destinations` (129/0) now checks the ink by measuring only drawn pixels (`InkMean`:
+    hint redness about -1, problem about 90) and shoots `destinations-problem-settings/-page/-edit` and
+    `destinations-remove-question`. Still no shot of a chosen folder or a preview Reset.

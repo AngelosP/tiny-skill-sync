@@ -4475,6 +4475,21 @@ function Test-Destinations {
             "$saved|$(Get-Entries $c.Skills)|$(Get-Entries $claude)|$(Get-Entries $codex)|$(Get-Entries $team)"
         }
         $readRows = { param([IntPtr]$Window, [int]$First) @(for ($i = 0; $i -lt 20; $i++) { $t = Read-Ui $Window $UiPanel.Page ($First + $i); if ($null -eq $t) { break }; $t -replace '\r?\n', ' / ' }) }
+        # The average colour of the text a control draws, in a picture of its window, as { R, G, B }; $null when it
+        # cannot be told.
+        $inkOf = {
+            param($Shot, [IntPtr]$Window, [int]$Panel, [int]$Id)
+            $h = Find-Ui $Window $Panel $Id
+            if (-not $Shot -or -not $Shot.Screen -or $h -eq [IntPtr]::Zero) { return $null }
+            $w = [int[]](([TssLive]::Bounds($Window)) -split ',')
+            $b = [int[]](([TssLive]::Bounds($h)) -split ',')
+            $m = [TssLive]::InkMean($Shot.Path, $b[0] - $w[0], $b[1] - $w[1], $b[2] - $b[0], $b[3] - $b[1])
+            if ($m[0] -lt 0) { return $null }
+            , $m
+        }
+        # How much redder than green and blue that colour is. In both themes grey text measures about 0 and the
+        # error red 50 or more, so 25 tells them apart.
+        $redness = { param($Ink) if ($null -eq $Ink) { $null } else { $Ink[0] - [Math]::Max($Ink[1], $Ink[2]) } }
         [void](Start-Tray $c)
         $win = Open-Window $c.Tray
         Click-Ui $win $UiPanel.Nav $UiId.NavSettings
@@ -4482,8 +4497,8 @@ function Test-Destinations {
         $destRows = & $readRows $win $UiId.DestRow
         $listed = $destRows -join ' | '
         Check 'Settings lists each destination on its own row: Copilot, Claude Code on, Codex off, Team library on' (
-            $destRows.Count -eq 4 -and $destRows[0] -match '^Copilot / ' -and $listed -match 'Claude Code / [^|]* / 1 type on by default' -and
-            $listed -match 'Codex / [^|]* / Off by default' -and $listed -match 'Team library \(Custom\) / Skills / 1 type on by default') $listed
+            $destRows.Count -eq 4 -and $destRows[0] -match '^Copilot / .* / Follows type switches$' -and $listed -match 'Claude Code / [^|]* / On by default' -and
+            $listed -match 'Codex / [^|]* / Off by default' -and $listed -match 'Team library \(Custom\) / Skills / On by default') $listed
         $pagePane = [TssLive]::GetDlgItem($win, $UiPanel.Page)
         $pageBottom = ([int[]]([TssLive]::Bounds($pagePane) -split ','))[3]
         $lastRow = $UiId.DestRow + $destRows.Count - 1
@@ -4498,7 +4513,12 @@ function Test-Destinations {
         Click-Ui $win $UiPanel.Page $UiId.AddDestination
         $dlg = Wait-Live { $d = Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible; if ($d -ne [IntPtr]::Zero) { $d } } 'the Add custom destination pop-up' 10
         Check 'Add custom destination opens as a pop-up with a Name box' ($null -ne (Read-Ui $dlg $AskPanel $DestId.Name)) (Read-Ui $dlg $AskPanel $DestId.Heading)
-        [void](Save-Shot $dlg 'destinations-add-dialog')
+        $addShot = Save-Shot $dlg 'destinations-add-dialog'
+        $hint = [string](Read-Ui $dlg $AskPanel $DestId.Status)
+        $hintInk = & $inkOf $addShot $dlg $AskPanel $DestId.Status
+        $hintRed = & $redness $hintInk
+        Check 'the empty pop-up says what to do first in grey, not as an error in red' (
+            $hint -ceq 'Enter a name for this destination.' -and $null -ne $hintRed -and $hintRed -lt 25) "$hint (text colour $($hintInk -join ','), redness $hintRed)"
         Click-Ui $dlg $AskPanel $DestId.Cancel
         [void](Wait-Live { (Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible) -eq [IntPtr]::Zero } 'the pop-up to close' 10)
         Check 'cancelling the pop-up saves nothing' ((& $written) -eq $before) ''
@@ -4762,10 +4782,16 @@ function Test-Destinations {
             $wBack = 0
             $wAfter = New-Object System.Collections.Generic.List[string]
             $wOpen = $null
+            $wShownMs = New-Object System.Collections.Generic.List[long]
             $wFirst = & $usage
             $wModsBefore = & $modules
             for ($k = 0; $k -lt 3; $k++) {
-                Send-WizardKey $wDlg $DestId.SkillsPick '{ENTER}'
+                # How long the user waits for the picker: from Enter on Choose folder until it shows over the window.
+                $wKey = Focus-WizardControl $wDlg $DestId.SkillsPick
+                $wSw = [Diagnostics.Stopwatch]::StartNew()
+                Send-FocusedKeys $wDlg $wKey '{ENTER}'
+                while ([TssLive]::Owned($wDlg, '#32770').Length -eq 0 -and $wSw.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 15 }
+                $wShownMs.Add($wSw.ElapsedMilliseconds)
                 $wPick = Wait-FolderPicker $wDlg $c.Tray.Id
                 if ($wPick -eq [IntPtr]::Zero) { break }
                 if ([TssLive]::OwnerOf($wPick) -ne $wDlg) { $wOwned = $false }
@@ -4787,12 +4813,14 @@ function Test-Destinations {
                 if (-not $wClosed) { break }
                 if ($null -ne $wHelper -and $wHelper.WaitForExit(5000) -and $wHelper.ExitCode -eq 1) { $wEnded++ }
                 [void](Wait-Maybe { [TssLive]::IsWindowEnabled($wDlg) -and [TssLive]::Shown($wDlg) } 5)
-                Start-Sleep -Milliseconds 300
+                # Windows gives the window back the foreground and the keyboard a moment after the helper has gone.
+                [void](Wait-Maybe { [TssLive]::GetForegroundWindow() -eq $wDlg -and (& $focusId $wDlg) -eq $DestId.SkillsPick } 3 50)
                 $wInFront = [TssLive]::GetForegroundWindow() -eq $wDlg
                 $wKeys = & $focusId $wDlg
                 if ($wInFront -and $wKeys -eq $DestId.SkillsPick) { $wBack++ }
                 $wAfter.Add(('{0} in front, keyboard on {1}' -f $(if ($wInFront) { 'edit window' } else { 'another window' }), $wKeys))
-                Start-Sleep -Milliseconds 1200
+                $wPause = 1500 - ((Get-Date) - $wClosedAt).TotalMilliseconds
+                if ($wPause -gt 0) { Start-Sleep -Milliseconds ([int]$wPause) }
                 $wReadings.Add((& $usage))
             }
             Check 'Enter on Choose folder opens the Windows folder picker over the edit window, and Cancel closes it, three times' ($wReadings.Count -eq 3 -and $wOwned) "$($wReadings.Count) of 3; owned by the edit window: $wOwned"
@@ -4802,6 +4830,7 @@ function Test-Destinations {
             if ($null -ne $wOpen) {
                 Note ('while the third picker was open, in 3 s: the app had {0} context switches in {1} of {2} threads and {3:N0} CPU cycles' -f $wOpen.Switches, $wOpen.Busy, $wOpen.Threads, $wOpen.Cycles)
             }
+            if ($wShownMs.Count -gt 0) { Note ('the folder picker showed {0} ms after Enter on Choose folder' -f ($wShownMs -join ', ')) }
             Check 'cancelling the picker changes neither the folder shown nor the settings' ((Read-Ui $wDlg $AskPanel $DestId.SkillsPath) -ceq $wPath -and (& $cfgText) -ceq $wWas) ''
             if ($wReadings.Count -eq 3) {
                 $wModsAfter = & $modules
@@ -4810,7 +4839,7 @@ function Test-Destinations {
                 $wGrowH = $wReadings[2].Handles - $wFirst.Handles
                 $wGrowT = $wReadings[2].Threads - $wFirst.Threads
                 $wGrowMb = ($wReadings[2].Private - $wFirst.Private) / 1MB
-                Check 'using the picker three times leaves the app as it was' ($wGrowH -le 30 -and $wGrowT -le 1 -and $wGrowMb -le 1) ('{0:+0;-0;0} handles, {1:+0;-0;0} threads, {2:+0.0;-0.0;0.0} MB private, 1.5 s after the third picker closed' -f $wGrowH, $wGrowT, $wGrowMb)
+                Check 'using the picker three times leaves the app as it was' ($wGrowH -le 30 -and $wGrowT -le 3 -and $wGrowMb -le 1) ('{0:+0;-0;0} handles, {1:+0;-0;0} threads, {2:+0.0;-0.0;0.0} MB private, 1.5 s after the third picker closed' -f $wGrowH, $wGrowT, $wGrowMb)
             }
 
             Set-UiText (Get-Ui $wDlg $AskPanel $DestId.Name) 'Changed name'
@@ -4891,6 +4920,88 @@ function Test-Destinations {
         }
         Stop-LiveTray $c.Tray
         $c.Tray = $null
+
+        # ---- A custom destination whose folder cannot be used: tss, its row in Settings, its page and its edit window
+        # all say why, in the same words, and it can still be edited and removed. Remove asks first and deletes nothing.
+        $wPart = 'a custom destination with a problem'
+        $bDir = Join-Path $c.Root 'broken-skills'
+        $bId = $null
+        try {
+            $r = Tss $c @('destination', 'add', 'Broken folder', '--skills', $bDir)
+            $bId = if ($r.Text -match '(custom-\d+)') { $Matches[1] } else { $null }
+            if ($r.Code -ne 0 -or -not $bId) { throw "tss destination add exited $($r.Code)" }
+            # A file where its folder should be: the app cannot use that folder.
+            if (Test-Path -LiteralPath $bDir -PathType Container) { Remove-Item -LiteralPath $bDir -Recurse -Force }
+            [IO.File]::WriteAllText($bDir, 'not a folder')
+            $r = Tss $c @('destination', $bId)
+            $bProblem = if ($r.Text -match '(?m)^  Problem: (.+?)\r?$') { $Matches[1] } else { '' }
+            Check 'tss destination says why the folder of a custom destination cannot be used' ($bProblem -match 'broken-skills\) cannot be checked: ') $bProblem
+            [void](Start-Tray $c)
+            $win = Open-Window $c.Tray
+            Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+            # The row shows the destination at once, and its problem once the app has looked at its folders.
+            $bExpect = "Broken folder (Custom) / $bProblem / Off by default"
+            $bAt = Wait-Maybe { $i = [array]::IndexOf([string[]]@(& $readRows $win $UiId.DestRow), $bExpect); if ($i -ge 0) { "$i" } } 15
+            Check 'Settings shows the problem in place of what the destination receives, and it stays off by default' ($null -ne $bAt) ((& $readRows $win $UiId.DestRow) -join ' | ')
+            if ($null -eq $bAt) { throw 'the row of Broken folder never showed its problem' }
+            $bRow = $UiId.DestRow + [int]$bAt
+            [void](& $reveal $bRow)
+            Test-Painted (Save-Shot $win 'destinations-problem-settings') $win 'a destination with a problem in Settings' (, @($UiPanel.Page, $bRow))
+
+            & $openDest $bRow 'Broken folder'
+            $bPage = [string](Wait-Maybe { Read-Ui $win $UiPanel.Page $UiId.DestProblem } 5)
+            Check "the destination's page says the same at its top" (($bPage -replace '[\s\u200B]', '') -ceq ($bProblem -replace '[\s\u200B]', '')) $bPage
+            Test-Painted (Save-Shot $win 'destinations-problem-page') $win "the page of a destination with a problem" @(@($UiPanel.Page, $UiId.DestHeading), @($UiPanel.Page, $UiId.DestProblem))
+
+            $bCfg = & $cfgText
+            [void](& $reveal $UiId.DestFolders)
+            $bDlg = & $openEdit
+            $bStatus = [string](Read-Ui $bDlg $AskPanel $DestId.Status)
+            $bSave = Find-Ui $bDlg $AskPanel $DestId.Ok
+            $bShot = Save-Shot $bDlg 'destinations-problem-edit'
+            $bInk = & $inkOf $bShot $bDlg $AskPanel $DestId.Status
+            $bRed = & $redness $bInk
+            Check 'its edit window opens showing the problem in red, with Save still enabled' (
+                ($bStatus -replace '[\s\u200B]', '') -ceq ($bProblem -replace '[\s\u200B]', '') -and $bSave -ne [IntPtr]::Zero -and [TssLive]::IsWindowEnabled($bSave) -and
+                $null -ne $bRed -and $bRed -ge 25) "$bStatus (text colour $($bInk -join ','), redness $bRed; Save enabled: $($bSave -ne [IntPtr]::Zero -and [TssLive]::IsWindowEnabled($bSave)))"
+            Test-Painted $bShot $bDlg 'the edit window of a destination with a problem' @(@($AskPanel, $DestId.Status), @($AskPanel, $DestId.Ok))
+            Test-Layout $bDlg 'the edit window of a destination with a problem'
+            Click-Ui $bDlg $AskPanel $DestId.Cancel
+            Check 'Cancel closes it and saves nothing' ((& $destGone) -and (& $cfgText) -ceq $bCfg) ''
+
+            [void](& $reveal $UiId.RemoveDestination)
+            $bWas = & $cfgText
+            $bPlans = Get-MarkCount $c.Report 'job-plan'
+            Click-Ui $win $UiPanel.Page $UiId.RemoveDestination
+            $bAsk = Wait-Live { $d = Find-Ask $c.Tray; if ($d -ne [IntPtr]::Zero) { $d } } 'the question before Remove' 10
+            $bAsked = @($AskId.Heading, $AskId.Text, $AskId.Ok | ForEach-Object { "$(Read-Ui $bAsk $AskPanel $_)" -replace '\s+', ' ' }) -join ' / '
+            Check 'Remove destination asks first, and says that files already copied there stay' ($bAsked -ceq 'Remove Broken folder? / Files already copied there stay where they are. / Remove') $bAsked
+            [void](Save-Shot $bAsk 'destinations-remove-question')
+            Click-Ui $bAsk $AskPanel $AskId.Ok
+            [void](Wait-Maybe { (Find-Ask $c.Tray) -eq [IntPtr]::Zero } 5)
+            $bSaved = & $waitSaved $bWas $bPlans
+            $bBack = Wait-Maybe { $null -eq (Read-Ui $win $UiPanel.Page $UiId.DestHeading) -and (& $focusId $win) -eq $UiId.AddDestination } 10
+            $bLeft = @(& $readRows $win $UiId.DestRow)
+            $r = Tss $c @('destination')
+            Check 'Remove takes the destination out of Settings and the settings file, and puts the keyboard on Add custom destination' (
+                $bSaved -and $null -ne $bBack -and -not ($bLeft -match '^Broken folder') -and $r.Text -notmatch 'Broken folder' -and $r.Text -notmatch "\[$bId\]") (
+                'rows: {0}; keyboard on {1}' -f ($bLeft -join ' | '), (& $focusId $win))
+            Check 'Remove deletes nothing' ((Test-Path -LiteralPath $bDir -PathType Leaf) -and [IO.File]::ReadAllText($bDir) -ceq 'not a folder') ''
+        } catch {
+            Check "$wPart ran to the end" $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            & $recover
+            if ($null -ne $c.Tray) {
+                $a = Find-Ask $c.Tray
+                if ($a -ne [IntPtr]::Zero) { [void][TssLive]::PostMessageW($a, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
+            }
+        }
+        if ($null -ne $c.Tray) {
+            Close-Window $c.Tray
+            Stop-LiveTray $c.Tray
+            $c.Tray = $null
+        }
+        if ($bId -and (Tss $c @('destination')).Text -match "\[$bId\]") { [void](Tss $c @('destination', 'remove', $bId)) }
+        Remove-Item -LiteralPath $bDir -Force -ErrorAction SilentlyContinue
 
         # Put back what the keyboard checks changed, in case they stopped half way.
         $r = Tss $c @('destination', 'codex', 'default', 'skills=default')

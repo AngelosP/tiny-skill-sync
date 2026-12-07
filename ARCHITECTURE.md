@@ -965,15 +965,19 @@ editor shows the native Windows folder picker from a separate copy of the progra
   version 6; the test executables do not load that, so importing it would stop them from starting.
 - **`destination_dialog.rs`** uses the same frame for custom destinations. Enter activates the focused button or
   switch, or saves from the frame or name field. Save refusals stay in the dialog and wrap like other long messages.
+  **Folders…** opens it showing the destination's problem, if it has one (`destination_form::Request::open`), until a
+  field changes; Save stays enabled so the fix can be saved. A missing name or folder is a hint in secondary text, and
+  only a refusal, a problem or a name clash uses error ink. Every message passes through `printable` first.
   Like a dialog box, it remembers which control had the keyboard when it stops being the active window and gives it
   back when it is active again (`WM_ACTIVATE`); otherwise Windows gives the keyboard to the frame, where Enter saves.
 - **The folder picker** (`win::folder_pick`) runs in a copy of the tray exe started with
   `--choose-folder <owner window> <title>`. Windows' picker loads code that stays loaded: in the tray it kept about
-  420 handles and 7 MiB, and threads that kept waking the idle app. The copy takes all that with it when it
+  400 handles and 8.5 MB of private memory, and threads that kept waking the idle app. The copy takes all that with it when it
   ends. The tray disables the dialog, starts the copy with only an output pipe, in a job that ends it if the tray goes
   (what it starts may leave the job), and keeps handling its own messages while it waits on the copy's process. The
   copy enables the dialog again, shows the picker with the dialog as its owner, writes the answer to the pipe as UTF-16 and
-  exits: 0 with the chosen folder, 1 for Cancel, 2 with a message for the user, 3 when it could not write its answer.
+  exits: 0 with the chosen folder, 1 for Cancel, 2 with a message for the user (at most 512 UTF-16 units; a longer one
+  reads as the picker having stopped), 3 when it could not write its answer.
   A tray started before an update replaced its exe starts the newer copy, so the flag, its arguments and these codes
   never change meaning. Quit with the picker open cancels the dialog, which ends the copy (that reads as Cancel), and
   quits once the dialog has closed; it does not keep sending Cancel while the picker is open.

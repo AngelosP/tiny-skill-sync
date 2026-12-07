@@ -281,6 +281,36 @@ public static class TssLive {
         }
     }
 
+    // The average colour of what is drawn on a part of a picture, as { R, G, B }: of every pixel that differs by more
+    // than 32 in any one colour from the part's most common colour (its background). Unlike Mean, it does not fade as
+    // the text gets shorter. { -1, -1, -1 } when nothing is drawn there or the part is outside the picture.
+    public static int[] InkMean(string path, int x, int y, int w, int h) {
+        using (Bitmap bmp = new Bitmap(path)) {
+            System.Collections.Generic.Dictionary<int, int> counts = new System.Collections.Generic.Dictionary<int, int>();
+            for (int j = Math.Max(0, y); j < Math.Min(bmp.Height, y + h); j++) {
+                for (int i = Math.Max(0, x); i < Math.Min(bmp.Width, x + w); i++) {
+                    int argb = bmp.GetPixel(i, j).ToArgb();
+                    int seen;
+                    counts.TryGetValue(argb, out seen);
+                    counts[argb] = seen + 1;
+                }
+            }
+            int bg = 0, most = 0;
+            foreach (System.Collections.Generic.KeyValuePair<int, int> kv in counts) { if (kv.Value > most) { most = kv.Value; bg = kv.Key; } }
+            Color b = Color.FromArgb(bg);
+            long[] sum = new long[3];
+            long n = 0;
+            foreach (System.Collections.Generic.KeyValuePair<int, int> kv in counts) {
+                Color c = Color.FromArgb(kv.Key);
+                if (Math.Abs(c.R - b.R) <= 32 && Math.Abs(c.G - b.G) <= 32 && Math.Abs(c.B - b.B) <= 32) continue;
+                sum[0] += (long)c.R * kv.Value; sum[1] += (long)c.G * kv.Value; sum[2] += (long)c.B * kv.Value;
+                n += kv.Value;
+            }
+            if (n == 0) return new int[] { -1, -1, -1 };
+            return new int[] { (int)(sum[0] / n), (int)(sum[1] / n), (int)(sum[2] / n) };
+        }
+    }
+
     // How many pixels of a part differ between two pictures of the same window by more than 16 in any one colour, or
     // -1 when the pictures are not the same size.
     public static int Differ(string pathA, string pathB, int x, int y, int w, int h) {
@@ -643,7 +673,7 @@ $AskId = @{ Ok = 1; Cancel = 2; Edit = 10; Heading = 11; Text = 12; Label = 13; 
 # file type has a row of five ids from 610 (Skills), 615 (Agents) and 620 (Instructions): its name, its folder, the
 # button that opens the Windows folder picker, a dash, and its default switch (only once the type has a folder).
 $DEST_CLASS = 'TinySkillSyncDestinationDialog'
-$DestId = @{ Ok = 1; Cancel = 2; Heading = 600; Name = 603; SkillsPath = 611; SkillsPick = 612; SkillsSwitch = 614 }
+$DestId = @{ Ok = 1; Cancel = 2; Heading = 600; Name = 603; Status = 607; SkillsPath = 611; SkillsPick = 612; SkillsSwitch = 614 }
 
 # The sign-in wizard uses the same panel. Names and ids match page.rs, mod wizard_id.
 $WizardId = @{

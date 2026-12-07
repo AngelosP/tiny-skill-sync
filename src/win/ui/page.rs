@@ -3282,6 +3282,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_settings_row_says_on_by_default_once_every_type_it_takes_is_on() {
+        use crate::destination::CLAUDE;
+        let mut cfg = destination_fixture();
+        let team = cfg.destination_list()[3].id.clone();
+        cfg.set_destination_default(CLAUDE, SourceKind::Skills, Some(true)).unwrap();
+        cfg.set_custom_folder(&team, SourceKind::Agents, Some(r"D:\team\agents")).unwrap();
+        cfg.set_destination_default(&team, SourceKind::Agents, Some(true)).unwrap();
+        let input = settings(Ok(&Startup::Off));
+        let status = |cfg: &Config, n: usize| {
+            let s = settings_page_with_destinations(&input, &cfg.destination_list(), 900, &fit);
+            item(&s, destination_row_id(n).unwrap()).text.rsplit('\n').next().unwrap().to_owned()
+        };
+        assert_eq!(status(&cfg, 1), "On by default", "Claude Code takes only Skills");
+        assert_eq!(status(&cfg, 3), "1 type on by default");
+        cfg.set_destination_default(&team, SourceKind::Skills, Some(true)).unwrap();
+        assert_eq!(status(&cfg, 3), "On by default");
+        assert_eq!(status(&cfg, 4), "Off by default", "a destination without folders takes nothing");
+    }
+
+    #[test]
     fn destination_settings_only_offers_controls_for_supported_types() {
         let cfg = destination_fixture();
         let catalogue = cfg.destination_list();

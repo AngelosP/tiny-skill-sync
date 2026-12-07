@@ -111,17 +111,47 @@
     (`dev.ps1 run`) sets no TSS_GH_EXE/TSS_GIT_EXE, so the real gh, Git and GCM can start there.
 
 - Destination UI (#10, reviewed 2026-12-06 at agents/windows-destination-workflow-implementation, diff ce04ed2..HEAD):
-  - `win::folder_pick`: `LoadLibraryExW(ole32, LOAD_LIBRARY_SEARCH_SYSTEM32)`; drop order Item→Dialog Release→
-    CoUninitialize→FreeLibrary; `ACTIVE` holds the dialog only during Show (`ClearActive`); `close_sent` blocks reentry.
+  - `win::folder_pick` (in-process then; since 915d635 the same COM code runs only in the helper, see below):
+    `LoadLibraryExW(ole32, LOAD_LIBRARY_SEARCH_SYSTEM32)`; drop order Item→Dialog Release→CoUninitialize→FreeLibrary.
     Returns a PathBuf only; nothing is opened or written. Cargo.toml has `panic = "abort"`.
   - `destination_dialog::run`: thread-scoped WH_GETMESSAGE hook (null hmod, current thread id), unhooked on every
     path after install; Enter on the modal or its children becomes OK.
   - Save path: `Form::apply` → `Config::set_custom_folder` (validate → `check_folder` → `source::check_root`) via
     `App::edit_destinations` (SaveIntent::SaveOnly). Overlap/real-profile checks happen only at use (`custom_root`).
-  - `pathsafe::check_component` allows bidi/format characters; the page uses `printable` for folders but the modal
-    (`destination_form.rs` ~347) shows the raw path.
-  - Tray Quit while a modal is open posts IDCANCEL + CMD_QUIT again (`shell.rs` on_command), so it loops until the
-    modal ends.
+  - `pathsafe::check_component` allows bidi/format characters. By f94ccee both the page and the modal
+    (`destination_form.rs` ~346) show folders through `printable`, which does not escape zero-width/format characters.
+  - Tray Quit while a modal is open (915d635): the `CMD_QUIT if !ask.is_null()` arm calls
+    `destination_dialog::defer_quit` (sets `quit_tray`) and posts IDCANCEL; `cancel` calls `folder_pick::close_active`.
+    The quit is posted again once the modal closes; when deferral fails it re-posts CMD_QUIT.
+
+- Folder picker helper (#10, reviewed 2026-12-07, diff f94ccee..915d635):
+  - `shell::run` calls `folder_pick::helper(args)` first, before `Paths::home_dir`, the mutex, settings, token or
+    registry. The flag must equal `--choose-folder` exactly (case variants fall to `start_of` → message box, exit 2);
+    `parse` takes exactly [owner usize, title]. `IsWindow(owner) == 0` → exit 1. Exit codes: 0 chosen, 1 cancel,
+    2 message, 3 unwritten. Every exit-2 text is a fixed `&'static str`.
+  - `proc::Helper::start`: `current_exe()` as `lpApplicationName`, no hold/verification (unlike relaunch), inherited
+    environment and current folder, default DLL search (no `SetDefaultDllDirectories` anywhere). Arguments: the flag,
+    the HWND in decimal and a fixed title from `folder_action` (no user text); `command_line` refuses `"`.
+  - Handles: a handle list with only the pipe write end (nulls filtered); stdin/stderr null; read end not
+    inheritable; write end dropped after CreateProcess; the helper clears inherit on its stdout first. Every other
+    non-test CreateProcess uses an explicit list or inherit 0, so the write end cannot leak to another child.
+  - Job: `kill_on_close_job(SILENT_BREAKAWAY_OK)` assigned through JOB_LIST at creation. Pipe 64 KiB, PIPE_NOWAIT
+    both ends; `finish` terminates a running helper with exit 1 (reads as Cancel), waits 2 s, drains ≤ 64 KiB and
+    fails closed on one more byte (`drain_nowait` peek) → STOPPED.
+  - `outcome`: odd byte count → empty; 0 needs non-empty, no NUL, `is_absolute()` (UNC, `\\?\`, `\\.\` pass here);
+    2 needs non-empty and is shown raw via `wrap_report` (no `printable`, no length cap); anything else → STOPPED.
+  - A chosen path only sets `form.folders[row]` (generation-checked `Pick`). Save: `to_str` → `set_custom_folder`
+    (`check_folder` trims, `check_root` Disk/UNC only) → worker `check_destination_change` (refuses a new problem);
+    at use `judge` overlap/alias and `check_isolated` (.copilot/.claude/.agents refused under isolation).
+  - Windows' own picker keeps HKCU ComDlg32 LastVisitedPidlMRU/CIDSizeMRU keyed by exe name, shared by test copies and
+    an installed app. e2e `destinations` only ever cancels the picker, checks the folder MRU is unchanged (hashes
+    only) and merely notes a CIDSizeMRU change; it takes no screenshot of the picker.
+  - Harness: `New-LiveStartInfo` and `Invoke-InSandbox` set TSS_CLAUDE_SKILLS_DIR/TSS_CODEX_SKILLS_DIR under the
+    root; only `places` (`Get-E2eAppEnv`) removes them, with USERPROFILE/LOCALAPPDATA redirected and checked first.
+  - Fixed later the same day (coordinator): a code-2 message longer than 512 UTF-16 units reads as STOPPED
+    (`MAX_MESSAGE`), and the pop-up shows every notice through `printable` before `wrap_report`. `printable` escapes
+    controls, U+2028/2029 and the bidi marks, embeddings and isolates (pathsafe.rs `needs_escape`), not zero-width
+    characters (U+200B-U+200D, U+FEFF) or a soft hyphen.
 
 - Per-copy actions (#10, reviewed 2026-12-06, uncommitted tree on b66371f; static + tests):
   - `app::CopyRef { dest, witness }`; `still_same` passes Copilot only with no witness, else needs
@@ -174,6 +204,10 @@
 
 - 2026-12-06 per-copy actions review: `scripts\dev.ps1 test -Quick -Filter copy` (lib 14, app 3 + others) and
   `-Filter settled_in_codex` (app 1) exited 0. No app, e2e, bench, clean or scanner was run.
+- 2026-12-07 picker helper review (915d635): each exited 0. `-Filter folder_pick`: lib 5 + cli 1 passed;
+  `-Filter folder_picker`: lib 1 + cli 1; `-Filter 'win::proc::tests'`: 20 passed. No `Helper` unit test exists;
+  `drain_nowait`'s limit is covered by `capturing_drains_both_streams_even_after_each_limit`. The helper ran only inside
+  the cli test; no hand-started app or helper, e2e, clippy, full gate or scanner. Cargo.toml/Cargo.lock unchanged.
 
 ## Open proposals
 

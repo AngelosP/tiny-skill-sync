@@ -259,3 +259,35 @@
 - Bench regression (2026-12-07): listing at App::new AND again after the first settings load (default cfg != loaded) put
   two `judge` runs on the start path: job-startup median 7.5 -> 15.9 ms (budget 10), sign-in read 573 -> 5,002 bytes.
   Fixed: `destinations_wanted` starts false and a reload re-lists only when `App.destinations` is Some (a list exists).
+
+## Destinations finish #10 (review of f94ccee..915d635, 2026-12-07)
+
+- Listing triggers now (inspection; tests `starting_up_lists_no_destinations_until_settings_asks_for_them` and
+  `a_reload_lists_the_destinations_again_only_when_it_changed_the_settings_they_were_listed_for` passed): `window.rs go()`
+  for Settings/Destination pages (each visit), every config save (app.rs:1605) and failed save (:2124), and a reload that
+  changed cfg or moved while `App.destinations` is Some (:1618). `destinations` is never reset, so after the first
+  Settings visit that rule holds for the whole tray session. Poll/ScheduledUpdate/InstallOnQuit/Flush never list
+  (:1865); a wanted listing after one queues a single Plan (:2180). A non-portable unchanged poll loads no settings
+  (app.rs:705-710), so it cannot re-arm.
+- Bench unchanged-poll gate with -UseToken allows <=4 read ops and <=100 bytes for the sign-in answer
+  (bench.ps1:442-445); "3 reads / 41 bytes" is that answer, not a listing.
+- Folder picker helper (src/win/folder_pick.rs, proc.rs Helper): `shell::run` short-circuits on the flag before anything
+  else. `Helper{process, output, _job}` are all `Owned`; `finish(self)` consumes it; start errors drop locals; `create`
+  closes hThread and deletes the attribute list on every path; every inheriting `create` uses a handle list. The wait is
+  `shell::pump` (MsgWaitForMultipleObjectsEx INFINITE); a signalled handle is marked exited and leaves the wait set; only
+  WAIT_FAILED sleeps 10 ms. `finish` blocks the UI thread up to 2 s only when the pump returned before the helper ended
+  (Quit). Test `an_ended_picker_is_no_longer_waited_on` passed.
+- e2e destinations, two runs (15:19 and 15:32): picker open 1 context switch in 3 s, 150-157k cycles; "nothing new
+  loaded" into the tray. App that used the picker, 40 s after the window closed: 393-396 handles, 6 threads, 4.0-4.2 MB
+  private, 0.5 MB working set; next 30 s: 9-10 switches, 2.7-2.8M cycles, 0 I/O, 334-340 faults, and threads 6 -> 5 in
+  that window (both runs). App that never used it: 396 handles, 6 threads, 4.1-4.3 MB, 1.8-1.9 MB working set; 8-10
+  switches, 0.64-0.72M cycles, 1-2 faults. 0.5 MB + ~340 x 4 KiB ~= 1.9 MB: probably the same one-off re-fault of trimmed
+  pages at a different time, here with a thread ending (hypothesis; no second idle window measured).
+- Not measured anywhere: "Choose folder..." to picker shown (`Wait-FolderPicker` polls every 150 ms and logs no time);
+  Quit with the picker open (e2e allows 10 s); Settings problem lines arriving (the bench window opens a repository
+  page, not Settings).
+- No bench-*.md in this worktree's bench\out; the coordinator's bench numbers were taken elsewhere.
+- Measured later the same day (coordinator, e2e `destinations` 129/0): the picker showed 242, 229 and 230 ms after Enter
+  on Choose folder… (the helper start included); 1.5 s after the third picker closed the tray had 0 more handles,
+  threads or private MB (limit now 3 threads, waited on instead of fixed sleeps). Bench `bench-20261207-162256.md`:
+  every row within budget, exe 2,095,616 bytes, startup job 7.40 ms, window painted 30.5 ms, poll 0/0 reads/writes.

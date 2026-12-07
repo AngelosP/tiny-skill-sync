@@ -1017,6 +1017,31 @@ mod tests {
         std::fs::rename(&tray, dir.join("other.exe")).expect("only the hold refused the swap");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_helper_still_running_is_ended_by_finish_or_by_dropping_it() {
+        use windows_sys::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE};
+
+        const WAIT: &str = "tss-helper-waits";
+        if std::env::args().any(|arg| arg == WAIT) {
+            // Started below as the helper: it stays until it is ended.
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        let args = ["--exact", "win::proc::tests::a_helper_still_running_is_ended_by_finish_or_by_dropping_it", "--test-threads=1", WAIT].map(OsStr::new);
+        let helper = Helper::start(&args).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(helper.handle(), 300) }, WAIT_TIMEOUT, "the helper must still be running");
+        let asked = Instant::now();
+        assert_eq!(helper.finish().map(|(code, _)| code), Some(1), "an ended helper reads as Cancel");
+        assert!(asked.elapsed() < Duration::from_secs(2));
+
+        let helper = Helper::start(&args).unwrap();
+        let process = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, GetProcessId(helper.handle())) });
+        assert!(!process.0.is_null());
+        assert_eq!(unsafe { WaitForSingleObject(process.0, 300) }, WAIT_TIMEOUT);
+        drop(helper);
+        assert_eq!(unsafe { WaitForSingleObject(process.0, 2000) }, WAIT_OBJECT_0, "the tray going must end its helper");
+    }
 }
 
 #[cfg(test)]

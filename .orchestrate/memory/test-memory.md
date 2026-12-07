@@ -208,3 +208,22 @@
 - e7e3935 (agents/instructions grouped rows): tests\common roots Copilot agents/instructions at `root\agents` / `root\instructions` (`with_file_roots`); app tests `agents_in_team` helper. No instructions-kind grouped test at review.
 - 179953b (settings-problems worktree): Done.destinations is listed by the worker from order.cfg, the optimistic 'after' of a pending save; a refused save reverts App.cfg but keeps that list (stale-list risk when destination IDs match). App-level tests use a `finish_save` helper in src\app.rs tests.
 - 75c4b2c fix: Done.destinations is now (Config, list), shown only while it equals App.cfg; a failed save sets destinations_wanted; destination edits refused (STILL_SAVING) while a save is queued or sent. portable_probe_pending is also set by request_settings_reload, so CHECK_RUNNING can show during a reload.
+
+## Folder picker helper #10 (review of 915d635, 2026-12-07)
+
+- Filters: `folder_pick` = 5 lib + cli `the_tray_executable_started_as_the_folder_picker_only_answers`; `win::proc::tests` = 20
+  (stream tests are `win::proc::stream_tests`); `destination_dialog` 2; `destination_form` 17. All passed.
+- No test calls `folder_pick::choose()` or `proc::Helper::start/finish`: owner re-enable after a failed helper, the "already open"
+  refusal, finish() ending a running helper and kill-on-close are untested. Live Quit ends the helper via `close_active`, not the job.
+- Survivors observed in a temp worktree: EXIT_CHOSEN/EXIT_UNWRITTEN 0<->3 swap (only 1 and 2 are pinned, by tests\cli.rs);
+  `moved ||` removed from `App::settings_reloaded` (`-Filter destination` 119 tests, `app::tests` 31).
+- Temp-worktree mutants: `git worktree add --detach $env:TEMP\tss-review-mutants HEAD`, then robocopy `target\debug` there
+  with `/XD incremental` (about 1 GB, seconds); only the crate rebuilds, no Smart App Control block seen. Target uses the new
+  build-dir layout (`target\debug\build\tiny-skill-sync\<hash>\out\*.exe`, no `deps`).
+- Other agents commit in this checkout during a review (HEAD moved 915d635 -> a67788b, scripts only): check `git log -1` at the end.
+- Live logs: `%TEMP%\tss-e2e-dest-final.txt` 106/0 (915d635), `tss-e2e-dest-shots.txt` 112/0 (a67788b). LastVisitedPidlMRU has no
+  tiny-skill-sync.exe entry on this machine, so that check holds on an empty set.
+- Closed later the same day (coordinator): `the_helper_answer_is_a_whole_path_a_cancel_or_a_message` pins exit codes 0-3 as
+  literals; `a_picker_that_ends_without_an_answer_leaves_its_window_usable` calls `choose()` (owner re-enabled, "already
+  open" refused); `a_helper_still_running_is_ended_by_finish_or_by_dropping_it` (proc.rs) covers finish() and kill-on-close;
+  the app.rs reload test now also moves the skills folder, killing the `moved ||` survivor. Full gate 1,365 passed / 0 failed.

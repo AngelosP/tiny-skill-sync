@@ -1,5 +1,5 @@
 //! The Windows folder picker. It runs in a short-lived copy of this program, started with [`HELPER_FLAG`], because what
-//! Windows loads for it stays loaded: in the tray it kept about 420 handles and 7 MiB, and threads that kept waking it.
+//! Windows loads for it stays loaded: in the tray it kept about 400 handles and 8.5 MB, and threads that kept waking it.
 //! The copy writes its answer to a pipe and ends; the tray goes on handling its own messages while it waits.
 
 use std::cell::Cell;
@@ -37,6 +37,8 @@ const EXIT_FAILED: u32 = 2;
 /// The answer could not be written whole.
 const EXIT_UNWRITTEN: u32 = 3;
 const STOPPED: &str = "The folder picker stopped unexpectedly.";
+/// The longest message from the helper that the tray shows, in UTF-16 units. Its own messages are one short sentence.
+const MAX_MESSAGE: usize = 512;
 
 const CANCELLED: HRESULT = (0x8007_0000 | (ERROR_CANCELLED & 0xFFFF)) as HRESULT;
 const COINIT_APARTMENTTHREADED: u32 = 2;
@@ -406,7 +408,7 @@ fn outcome(code: u32, bytes: &[u8]) -> Result<Option<PathBuf>, String> {
             let path = PathBuf::from(OsString::from_wide(&units));
             if path.is_absolute() { Ok(Some(path)) } else { Err(STOPPED.into()) }
         }
-        EXIT_FAILED if !units.is_empty() => Err(String::from_utf16_lossy(&units)),
+        EXIT_FAILED if (1..=MAX_MESSAGE).contains(&units.len()) => Err(String::from_utf16_lossy(&units)),
         _ => Err(STOPPED.into()),
     }
 }
@@ -430,25 +432,58 @@ mod tests {
 
     #[test]
     fn the_helper_answer_is_a_whole_path_a_cancel_or_a_message() {
+        // A tray older or newer than its helper reads the same exit codes: 0 chosen, 1 cancelled, 2 a message.
         let path = "C:\\Users\\Zo\u{eb}\\\u{6280}\u{80fd} \u{1F600}\\skills";
-        assert_eq!(outcome(EXIT_CHOSEN, &answer(path)), Ok(Some(PathBuf::from(path))));
-        assert_eq!(outcome(EXIT_CANCELLED, &[]), Ok(None));
-        assert_eq!(outcome(EXIT_CANCELLED, &answer(path)), Ok(None), "the tray ended a helper that was about to exit");
+        assert_eq!(outcome(0, &answer(path)), Ok(Some(PathBuf::from(path))));
+        assert_eq!(outcome(1, &[]), Ok(None));
+        assert_eq!(outcome(1, &answer(path)), Ok(None), "the tray ended a helper that was about to exit");
         let message = "Windows could not open the folder picker.";
-        assert_eq!(outcome(EXIT_FAILED, &answer(message)), Err(message.to_string()));
+        assert_eq!(outcome(2, &answer(message)), Err(message.to_string()));
+        let longest = "m".repeat(512);
+        assert_eq!(outcome(2, &answer(&longest)), Err(longest.clone()));
         let mut cut = answer(path);
         cut.pop();
         for (code, bytes) in [
-            (EXIT_CHOSEN, Vec::new()),
-            (EXIT_CHOSEN, cut),
-            (EXIT_CHOSEN, answer("C:\\chosen\0skills")),
-            (EXIT_CHOSEN, answer("chosen\\skills")),
-            (EXIT_FAILED, Vec::new()),
-            (EXIT_UNWRITTEN, answer(path)),
+            (0, Vec::new()),
+            (0, cut),
+            (0, answer("C:\\chosen\0skills")),
+            (0, answer("chosen\\skills")),
+            (2, Vec::new()),
+            (2, answer(&format!("{longest}m"))),
+            (3, answer(path)),
             (0xC000_0005, Vec::new()),
         ] {
             assert_eq!(outcome(code, &bytes), Err(STOPPED.to_string()), "exit code {code:#x} with {} bytes", bytes.len());
         }
+    }
+
+    #[test]
+    fn a_picker_that_ends_without_an_answer_leaves_its_window_usable() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
+        let owner =
+            unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 10, 10, null_mut(), null_mut(), null_mut(), std::ptr::null()) };
+        assert!(!owner.is_null());
+        let pump = |done: &dyn Fn() -> bool| {
+            while !done() {
+                let process = waiting().expect("the picker is waited on until it ends");
+                assert_eq!(unsafe { WaitForSingleObject(process, 10_000) }, WAIT_OBJECT_0);
+                assert!(signalled(process));
+            }
+        };
+        // The helper is this test program, which does not know the picker's flag and ends at once.
+        assert_eq!(choose(owner, "Choose folder for Skills", pump), Err(STOPPED.to_string()));
+        assert_ne!(unsafe { IsWindowEnabled(owner) }, 0, "the window is enabled again");
+        assert_eq!(waiting(), None);
+
+        ACTIVE.with(|slot| slot.set(Some(Waiting { process: 0x7c as HANDLE, exited: false })));
+        let _clear = ClearActive;
+        let refused = choose(owner, "Choose folder for Agents", |_: &dyn Fn() -> bool| panic!("a second picker must not start"));
+        assert_eq!(refused, Err("A folder picker is already open.".to_string()));
+        assert_ne!(unsafe { IsWindowEnabled(owner) }, 0, "a refused picker leaves the window alone");
+        unsafe { DestroyWindow(owner) };
     }
 
     #[test]

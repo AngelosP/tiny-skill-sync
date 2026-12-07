@@ -238,10 +238,12 @@ pub(super) fn settings_list(o: &mut Out, catalogue: &[DestinationInfo], [x, mut 
     y += o.para(id::DESTINATIONS_TEXT, [x, y, cw], "Choose where sources sync and what each destination receives.", Font::Caption, Role::Text2) + GAP;
     let mark = o.s.decos.len();
     let rows = catalogue.iter().take(MAX_DESTINATIONS).map(|dest| {
+        let taken = dest.types.iter().filter(|t| t.supported).count();
         let on = dest.types.iter().filter(|t| t.supported && t.default.on).count();
         let status = match (dest.kind, on) {
             (DestKind::Copilot, _) => "Follows type switches".into(),
             (_, 0) => "Off by default".into(),
+            (_, n) if n == taken => "On by default".into(),
             (_, 1) => "1 type on by default".into(),
             (_, n) => format!("{n} types on by default"),
         };

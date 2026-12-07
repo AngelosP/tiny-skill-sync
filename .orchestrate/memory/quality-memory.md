@@ -84,6 +84,14 @@
   - `App::destination_list` keeps the worker's problems and folders only while the destination IDs match the settings.
   - Fixed in 75c4b2c: `Done.destinations` is now a `Listed` (cfg, list) pair, shown only while that cfg equals `self.cfg`. A failed save sets `destinations_wanted`. `check_destination_edit` refuses with STILL_SAVING while `saves_sent` is set or a save is queued.
   - `CHECK_RUNNING` is chosen by `portable_probe_pending`, which `request_settings_reload` also sets.
+- Folder picker helper (#10, commit 915d635):
+  - `tiny-skill-sync.exe --choose-folder <owner hwnd, decimal> <title>` answers as UTF-16 LE on its stdout pipe. Exit codes: 0 chosen, 1 cancel, 2 message, 3 unwritten; anything else reads as "The folder picker stopped unexpectedly." Only the flag and codes 1 and 2 are pinned by tests\cli.rs.
+  - Tray side: `folder_pick::choose` disables the owner, `proc::Helper::start` (job set via PROC_THREAD_ATTRIBUTE_JOB_LIST, kill-on-close with SILENT_BREAKAWAY_OK, nowait 64 KiB pipe), then a nested `shell::pump` until ACTIVE is marked exited. `Helper::finish` uses TerminateProcess(1) and waits 2 s.
+  - The helper writes its answer only after CoUninitialize and FreeLibrary. Show re-enables the owner before that, so the dialog is enabled while `Editor.pick` is still pending (`editable()` false) until the helper exits.
+  - `control::set` never rewrites the text of a `Look::Edit`, and destroys stale controls rather than hiding them. The dialogs' STYLE (dialogs.rs) has no minimize box.
+  - Start-up lists no destinations. window.rs `go()` calls `shell::list_destinations` for Settings and Destination pages. `settings_reloaded` re-arms only when a list exists; it runs before `finish` stores the job's list, so one redundant listing is possible.
+  - Filters at 915d635, all exit 0: `folder_pick` 5 lib + 1 cli; `folder_picker` 1 + 1; `destination_dialog` 2; `destination_form` 17; `starting_up_lists_no_destinations` 1; `a_reload_lists_the_destinations_again` 1.
+  - Later the same day (coordinator): the lib test `the_helper_answer_is_a_whole_path_a_cancel_or_a_message` pins all four exit codes as literals, and a helper message over 512 UTF-16 units reads as STOPPED.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.

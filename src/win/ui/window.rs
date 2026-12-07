@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::control::{self, BN_CLICKED, CBN_SELENDOK, RowCmd, Surface};
-use super::destination_dialog::{self, Form, Mode, Request};
+use super::destination_dialog::{self, Mode, Request};
 use super::destination_form::check_original;
 use super::dialogs::{self, Ask, Check, Field};
 use super::github_auth_wizard;
@@ -1275,8 +1275,8 @@ fn edit_custom_destination(hwnd: HWND, mode: Mode) {
             return None;
         }
         let existing_names = catalogue.into_iter().filter(|d| original.as_ref().is_none_or(|own| own.id != d.id)).map(|d| d.name).collect();
-        let initial = original.as_ref().map_or_else(Form::default, Form::from_destination);
-        Some((st.page_revision, original, Request { mode, initial, existing_names, error: None }))
+        let request = Request::open(original.as_ref(), existing_names);
+        Some((st.page_revision, original, request))
     })
     .flatten() else {
         return;

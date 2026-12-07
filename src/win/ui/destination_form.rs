@@ -79,11 +79,19 @@ pub struct Request {
     pub initial: Form,
     /// Names of the other destinations, not the one being edited.
     pub existing_names: Vec<String>,
-    /// A refusal from a previous save, shown until a field changes.
+    /// A refusal from a previous save, or the destination's problem when the window opens. Shown until a field changes.
     pub error: Option<String>,
 }
 
 impl Request {
+    /// Adds a destination, or edits `original` as the page showed it.
+    pub(super) fn open(original: Option<&DestinationInfo>, existing_names: Vec<String>) -> Self {
+        match original {
+            Some(dest) => Self { mode: Mode::Edit, initial: Form::from_destination(dest), existing_names, error: dest.problem.clone() },
+            None => Self { mode: Mode::Add, initial: Form::default(), existing_names, error: None },
+        }
+    }
+
     pub(super) fn retry(mut self, outcome: Outcome, save: impl FnOnce(&Form) -> Result<(), String>) -> Option<Self> {
         let Outcome::Saved(form) = outcome else { return None };
         self.error = Some(save(&form).err().map(|why| super::sentence(&why))?);
@@ -158,21 +166,25 @@ impl Editor {
         Self { mode, form: initial, reserved, request_error: error, picker_error: None, generation: 0, pick: None, cancelled: false }
     }
 
-    fn validation(&self) -> Option<&'static str> {
+    /// What still stops a save: a missing field reads as a hint, a name clash as an error.
+    fn validation(&self) -> Option<(&'static str, Role)> {
         let key = name_key(&self.form.name);
         if key.is_empty() {
-            Some("Enter a name for this destination.")
+            Some(("Enter a name for this destination.", Role::Text2))
         } else if self.reserved.contains(&key) {
-            Some("That destination name is already in use.")
+            Some(("That destination name is already in use.", Role::Err))
         } else if self.form.folders.iter().all(Option::is_none) {
-            Some("Choose at least one destination folder.")
+            Some(("Choose at least one destination folder.", Role::Text2))
         } else {
             None
         }
     }
 
-    fn notice(&self) -> Option<&str> {
-        self.request_error.as_deref().or(self.picker_error.as_deref()).or_else(|| self.validation())
+    fn notice(&self) -> Option<(&str, Role)> {
+        match self.request_error.as_deref().or(self.picker_error.as_deref()) {
+            Some(error) => Some((error, Role::Err)),
+            None => self.validation(),
+        }
     }
 
     fn changed(&mut self) {
@@ -361,10 +373,11 @@ fn surface(editor: &Editor, name_focused: bool, fit: Fit) -> Surface {
     }
 
     let y = card_y + card_h + 16;
-    let status_h = if let Some(error) = editor.notice() {
-        let error = wrap_report(error.to_owned(), WIDTH, Font::Caption, fit);
-        let h = fit(&error, Font::Caption, WIDTH).1.max(20);
-        text(&mut s, id::STATUS, [PAD, y, WIDTH, h], error, Font::Caption, Role::Err, WRAP);
+    let status_h = if let Some((notice, ink)) = editor.notice() {
+        // A problem or refusal can quote a folder name, so odd characters in it are shown escaped, as on the page.
+        let notice = wrap_report(printable(notice).into_owned(), WIDTH, Font::Caption, fit);
+        let h = fit(&notice, Font::Caption, WIDTH).1.max(20);
+        text(&mut s, id::STATUS, [PAD, y, WIDTH, h], notice, Font::Caption, ink, WRAP);
         h
     } else {
         20
@@ -539,16 +552,18 @@ mod tests {
     #[test]
     fn invalid_fields_explain_what_to_do_and_disable_add() {
         let mut editor = add();
-        for (name, reason) in [
-            ("  ", "Enter a name for this destination."),
-            ("research TOOLS", "That destination name is already in use."),
-            ("CAFÉ", "That destination name is already in use."),
-            ("  A new destination  ", "Choose at least one destination folder."),
+        for (name, reason, ink) in [
+            ("  ", "Enter a name for this destination.", Role::Text2),
+            ("research TOOLS", "That destination name is already in use.", Role::Err),
+            ("CAFÉ", "That destination name is already in use.", Role::Err),
+            ("  A new destination  ", "Choose at least one destination folder.", Role::Text2),
         ] {
             editor.set_name(name.into());
             let s = editor.surface(false, &fit);
             assert_eq!(item_of(&s, id::HEADING).text, "Add custom destination");
-            assert_eq!(item_of(&s, id::STATUS).text, reason);
+            let status = item_of(&s, id::STATUS);
+            assert_eq!(status.text, reason);
+            assert!(matches!(status.look, Look::Text { ink: shown, .. } if shown == ink), "{reason} is shown as {:?}", status.look);
             assert!(!item_of(&s, id::OK).enabled);
             assert!(editor.saved().is_none());
         }
@@ -710,11 +725,38 @@ mod tests {
         let mut shown = cfg.destination_list().pop().unwrap();
         shown.problem = Some(r"The Skills folder (Z:\gone\skills) cannot be checked: the drive is not connected.".into());
         assert_eq!(check_original(&cfg, &shown), Ok(()), "a problem found on the disk is not a change of the settings");
+        let mut removed = cfg.clone();
+        let remove = check_original(&removed, &shown).and_then(|()| removed.remove_custom_destination(&id));
+        assert_eq!(remove, Ok(()), "Remove checks the destination as the page showed it, then removes it");
         let mut form = Form::from_destination(&shown);
         form.folders[0] = Some(r"D:\team\skills".into());
         assert_eq!(form.apply(&mut cfg, Some(&shown)), Ok(id.clone()));
         assert_eq!(cfg.destinations.custom(&id).unwrap().folder(Skills), Some(r"D:\team\skills"));
         assert!(check_original(&cfg, &shown).is_err(), "a window opened before that edit is still refused");
+    }
+
+    #[test]
+    fn a_destination_with_a_problem_opens_showing_it_until_a_field_changes() {
+        use crate::source::SourceKind::Skills;
+        let mut cfg = Config::default();
+        let id = cfg.add_custom_destination("Team library").unwrap();
+        cfg.set_custom_folder(&id, Skills, Some("Z:\\gone\u{202e}\\skills")).unwrap();
+        let mut shown = cfg.destination_list().pop().unwrap();
+        shown.problem = Some("The Skills folder (Z:\\gone\u{202e}\\skills) cannot be checked: the drive is not connected.".into());
+        let request = Request::open(Some(&shown), vec!["Copilot".into()]);
+        assert_eq!((request.mode, &request.initial), (Mode::Edit, &Form::from_destination(&shown)));
+        let mut editor = Editor::new(request);
+        let s = editor.surface(false, &fit);
+        let status = item_of(&s, id::STATUS);
+        assert_eq!(status.text, r"The Skills folder (Z:\gone\u{202e}\skills) cannot be checked: the drive is not connected.");
+        assert!(matches!(status.look, Look::Text { ink: Role::Err, .. }));
+        assert!(item_of(&s, id::OK).enabled, "the problem must not stop the fix from being saved");
+        let (pick, _) = editor.begin_pick(0).unwrap();
+        assert!(editor.complete_pick(pick, Ok(Some(r"D:\team\skills".into()))));
+        assert!(!editor.surface(false, &fit).items.iter().any(|item| item.id == id::STATUS));
+
+        let add = Request::open(None, vec!["Copilot".into()]);
+        assert_eq!((add.mode, add.initial, add.error), (Mode::Add, Form::default(), None));
     }
 
     #[test]
