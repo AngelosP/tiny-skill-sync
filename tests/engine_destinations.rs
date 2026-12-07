@@ -321,6 +321,25 @@ fn a_comparison_of_one_copy_cannot_overwrite_another() {
 }
 
 #[test]
+fn a_copy_cannot_be_settled_once_its_source_stops_delivering_there() {
+    let mut s = codex_holds();
+    let cancel = cancel_flag();
+    s.cfg.set_source_route(REPO_ID, "codex", SourceKind::Skills, Some(false)).unwrap();
+    let record = std::fs::read(s.w.paths().state_file_for("codex")).unwrap();
+    let copies = snapshot_of(&s.w.codex_skills());
+
+    // Codex still holds a record of this source, so only the settings can say that nothing may be settled there.
+    for how in [Resolution::Overwrite, Resolution::KeepMine, Resolution::ManageAgain] {
+        let err = s.engine.resolve_at(&s.cfg, "codex", REPO_ID, "alpha", how, &cancel).unwrap_err();
+        assert!(err.to_string().contains("off for this source"), "{how:?}: {err}");
+    }
+
+    assert_eq!(std::fs::read(s.w.paths().state_file_for("codex")).unwrap(), record, "no record was written");
+    assert_eq!(snapshot_of(&s.w.codex_skills()), copies, "nothing was replaced, backed up or moved");
+    s.engine.resolve_at(&s.cfg, "copilot", REPO_ID, "alpha", Resolution::KeepMine, &cancel).expect("Copilot is not routed, so its answer is unchanged");
+}
+
+#[test]
 fn a_destination_that_is_not_in_use_cannot_be_addressed() {
     let mut s = codex_holds();
     let cancel = cancel_flag();

@@ -2613,6 +2613,11 @@ impl Engine {
             return Err(failed("Use a plugin choice to resolve a Copilot plugin."));
         }
         pathsafe::check_component(skill).map_err(|why| failed(why.to_string()))?;
+        // Copilot's answer is the type switch; every other destination also has a route, and a source that stopped
+        // delivering there has no live copy to settle even while a record of it remains.
+        if dest != crate::destination::COPILOT && !cfg.delivers(&repo.source, dest, repo.kind) {
+            return Err(failed("That destination is off for this source; nothing was changed there."));
+        }
         let mut s = self.begin_settled(cfg)?.ok_or_else(folder_changed)?;
         let result = if repo.kind.is_skills() {
             s.within(dest, true, |s| {

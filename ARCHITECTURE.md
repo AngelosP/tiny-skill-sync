@@ -393,6 +393,9 @@ root-bound binding and the file identity, and an overwrite of another destinatio
 comparison changed". So a skill edited only in Codex is held in Codex alone, the other copies update, and replacing,
 keeping or managing it again changes no other copy. `remove_source` forgets the records of every destination; the
 files stay unless `--delete-skills` deletes the skills of a Skills source, each by its own destination's rules.
+`resolve_at` also refuses a non-Copilot destination that is off for the source ("That destination is off for this
+source"), even while a record of that source remains there, so a stale choice cannot touch a copy the settings no longer
+deliver to; `diff_at` and `preview_at` only read.
 A copy of an Agents or Instructions file that fails midway reports only a copy-level failure (no per-file row).
 
 **`tss`.** `tss destinations` lists the destinations with the folder of each type and, when there is one, a `Problem:`
