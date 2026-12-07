@@ -146,7 +146,11 @@
   - One order carries every queued `ConfigSave`, run in order. The local save is `save_if_unchanged`, which compares
     the file with the save's `before`, so a save that follows a refused one fails. A portable save goes through
     `portable::save_changes(before, after)`.
-  - `App::finish` reverts a failed save only when `cfg == save.requested`.
+  - `App::finish` reverts a failed save only when `cfg == save.requested`. Edits are therefore made one save at a time:
+    every Shell edit path (`settings_edit_quiet`, `edit_config`, `edit_app_update`) refuses while
+    `Shell.saving_settings` is set. That flag is cleared when an order carrying saves is answered. After 75c4b2c,
+    `App::check_destination_edit` also refuses while `config_saves` is queued or `saves_sent` is set.
+    `drop_from_config` queues a save after `finish`, with the current settings as `before`.
   - `engine::roots::judge` reads state files only. At use, Copilot is placed first, then used destinations in
     settings order; a clash blocks the later one. `check_destination_change` judges the edited destination last.
 

@@ -82,6 +82,8 @@
   - The worker lists the destinations from `cfg = order.cfg`. That is the requested `after` even when a save was refused, because `perform_with_updates` never reverts `cfg`.
   - On a failed save, the UI's revert (`self.cfg = save.before` in `finish`) does not set `destinations_wanted`.
   - `App::destination_list` keeps the worker's problems and folders only while the destination IDs match the settings.
+  - Fixed in 75c4b2c: `Done.destinations` is now a `Listed` (cfg, list) pair, shown only while that cfg equals `self.cfg`. A failed save sets `destinations_wanted`. `check_destination_edit` refuses with STILL_SAVING while `saves_sent` is set or a save is queued.
+  - `CHECK_RUNNING` is chosen by `portable_probe_pending`, which `request_settings_reload` also sets.
 ## Baselines
 
 - `cargo test --lib win::proc` with TSS_NO_APP_UPDATES=1 and TSS_NO_SAVED_TOKEN=1: 9 passed.

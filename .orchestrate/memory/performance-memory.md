@@ -252,3 +252,7 @@
   (first job), every `request_settings_reload` - which `window::open` calls (window.rs:403), so EVERY window open, not only
   Settings - every config save, a settings load that changed cfg, and each navigation to Settings/Destination (window.rs:765).
   An unchanged poll does not list. A save that rides on a poll queues a follow-up Plan.
+- Fix 75c4b2c: `request_settings_reload` no longer sets `destinations_wanted`, so opening the window lists nothing unless the
+  reload changed cfg (or moved). Still re-listed on each Settings/Destination navigation (window.rs:765) and `judge` still
+  parses Copilot's state.json from disk (roots.rs:284), separate from the engine cache. `App::destination_list` clones the
+  cached list per snapshot (window update only).

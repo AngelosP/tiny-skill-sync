@@ -157,3 +157,6 @@
   `portable_probe_pending`, which `want(Job::Check)` sets until that check ends, so a turn-on check (network) blocks every
   destination edit. Refusals via `shell::settings_edit` now reach `tell` (status feedback); clash refusals arrive after
   the custom form closed, as "Settings could not be saved: ...", and the typed folder is reverted.
+- 75c4b2c (settings leg fixes): edit refusals are `app::CHECK_RUNNING` "A check is running. Try again when it finishes."
+  (whenever `portable_probe_pending`, which `request_settings_reload` also sets) and `STILL_SAVING` (a save queued or
+  unanswered). Problems show only while the listed `Config` equals the current one. Clash-in-dialog fix deferred by owner.
