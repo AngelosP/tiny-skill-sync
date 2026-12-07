@@ -4546,7 +4546,8 @@ function Test-Destinations {
         $alphaRow = Wait-Maybe { $rows = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' -and $_.Tag -match 'Codex' }); if ($rows.Count) { $rows[0] } } 10
         $texts = @($alphaRow.Buttons | ForEach-Object { $_.Text })
         $alphaCount = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' }).Count
-        Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Keep my version') "$($alphaRow.Tag) / $($texts -join ', ')"
+        # A grouped row's choices name the copy they act on, as the comparison page does.
+        Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Use GitHub for Codex' -and $texts -contains 'Keep Codex copy') "$($alphaRow.Tag) / $($texts -join ', ')"
         # The row has one line per copy ("Codex: edited on this PC ..."): only the Codex one may say it needs you.
         $lines = @("$($alphaRow.Detail)" -split '\r?\n')
         $copyLine = @{}
