@@ -28,7 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::board::{Board, Health, Level, Row, SourceView, capitalized, preview_source_view, previewed_plugins, recorded_plugin_rows, source_label};
+use crate::board::{
+    Board, CopyRow, CopyWitness, Health, Level, Row, SourceView, capitalized, copy_witness, other_destinations, preview_source_view, previewed_plugins,
+    recorded_plugin_rows, source_label,
+};
 use crate::config::{Config, Paths, RepoConfig};
 use crate::destination::{COPILOT, ROUTED};
 use crate::engine::{
@@ -87,13 +90,14 @@ pub enum Job {
         repo: String,
         skill: String,
         how: Resolution,
+        copy: CopyRef,
     },
     ResolvePlugin {
         repo: String,
         choice: Choice,
     },
-    /// Upstream lists no skills at all, and the user confirmed that the ones gone from it are deleted.
-    DeleteGone(String),
+    /// Upstream lists no skills at all, and the user confirmed that the ones gone from it are deleted from this copy.
+    DeleteGone(String, CopyRef),
     /// Stop managing a whole source (given its source ID or any lane ID) before it leaves the settings, deleting the
     /// unedited skills if asked.
     Remove {
@@ -106,11 +110,56 @@ pub enum Job {
         repo: String,
         skill: String,
         preview: bool,
+        copy: CopyRef,
     },
     /// Quitting: save what is waiting to be saved.
     Flush,
     /// The settings changed: work out when to wake up next. Reads nothing.
     Plan,
+}
+
+/// The copy of a skill a choice is about: Copilot's, or the one in another destination. Another destination's copy
+/// carries the witness the window showed (`board::copy_witness`); the worker refuses the job when the settings it runs
+/// with no longer give the same one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyRef {
+    pub dest: String,
+    pub witness: Option<CopyWitness>,
+}
+
+impl CopyRef {
+    pub fn copilot() -> CopyRef {
+        CopyRef { dest: COPILOT.to_owned(), witness: None }
+    }
+
+    pub fn is_copilot(&self) -> bool {
+        self.dest == COPILOT
+    }
+
+    /// The copy a grouped row showed. Copilot's is addressed the usual way.
+    pub fn of(copy: &CopyRow) -> CopyRef {
+        if copy.destination_id == COPILOT {
+            return CopyRef::copilot();
+        }
+        CopyRef { dest: copy.destination_id.clone(), witness: Some(copy.witness.clone()) }
+    }
+
+    /// The job may run on this copy under these settings: Copilot's always (its lane is checked on its own), another
+    /// destination's only while the settings still give the witness it was shown with and the source still delivers
+    /// skills there.
+    pub fn still_same(&self, cfg: &Config, lane: &str) -> Result<(), EngineError> {
+        if self.is_copilot() && self.witness.is_none() {
+            return Ok(());
+        }
+        let name = || crate::pathsafe::printable(&cfg.destinations.name_of(&self.dest).unwrap_or_else(|| "destination".into())).into_owned();
+        if self.witness.is_none() || self.witness != copy_witness(cfg, lane, &self.dest) {
+            return Err(EngineError::Failed(format!("The {} folder changed after this was shown. Look at the skill again.", name())));
+        }
+        if !cfg.delivers(lane, &self.dest, SourceKind::Skills) {
+            return Err(EngineError::Failed(format!("{} is off for this source now. Nothing was changed.", name())));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,7 +369,7 @@ impl Job {
     fn target(&self) -> Option<&str> {
         match self {
             Job::Check(Some(target)) => Some(target.id()),
-            Job::DeleteGone(id)
+            Job::DeleteGone(id, _)
             | Job::Resolve { repo: id, .. }
             | Job::ResolvePlugin { repo: id, .. }
             | Job::Remove { repo: id, .. }
@@ -331,7 +380,7 @@ impl Job {
 
     /// The user asked for it, so they are told how it went.
     fn by_user(&self) -> bool {
-        matches!(self, Job::Check(_) | Job::AppUpdate(_) | Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::DeleteGone(_) | Job::Remove { .. })
+        matches!(self, Job::Check(_) | Job::AppUpdate(_) | Job::Resolve { .. } | Job::ResolvePlugin { .. } | Job::DeleteGone(..) | Job::Remove { .. })
     }
 
     fn update_request(&self) -> Option<Request> {
@@ -532,6 +581,16 @@ impl UpdateState {
     }
 }
 
+/// What one destination other than Copilot has on record for one Skills lane.
+#[derive(Debug, Default)]
+pub struct CopyRecord {
+    pub dest: String,
+    pub lane: String,
+    pub last_check: Option<UnixSecs>,
+    pub kept: Vec<String>,
+    pub facts: Vec<SkillFacts>,
+}
+
 /// What the worker sends back: the answer, and what the engine knows now.
 #[derive(Debug)]
 pub struct Done {
@@ -548,6 +607,8 @@ pub struct Done {
     pub lists_nothing: Vec<(String, bool)>,
     /// Whether each repository was found to need the token. This is the last known access, not a new sign-in failure.
     pub private: Vec<(String, bool)>,
+    /// What each other destination's record says about the Skills lanes it receives or still holds.
+    pub copy_records: Vec<CopyRecord>,
     /// The stamp of `state.json` as this job left it.
     pub stamp: Option<Stamp>,
     /// Settings loaded before a startup, poll, check or window-open reload.
@@ -763,12 +824,22 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
                 let sync = engine.sync(&cfg, &which, &SyncOptions::default(), cancel)?;
                 Ok(Answer::Checked { verified: Some(verified), sync })
             }),
-            Job::Resolve { repo, skill, how } => engine.resolve(&cfg, repo, skill, *how, cancel).map(Answer::Resolved),
+            Job::Resolve { repo, skill, how, copy } => copy
+                .still_same(&cfg, repo)
+                .and_then(|()| {
+                    if copy.is_copilot() {
+                        engine.resolve(&cfg, repo, skill, *how, cancel)
+                    } else {
+                        engine.resolve_at(&cfg, &copy.dest, repo, skill, *how, cancel)
+                    }
+                })
+                .map(Answer::Resolved),
             Job::ResolvePlugin { repo, choice } => engine.resolve_plugin(&cfg, repo, choice, cancel).map(Answer::PluginResolved),
-            Job::DeleteGone(id) => {
-                let opts = SyncOptions { ignore_etag: true, confirm_mass_delete: true, ..SyncOptions::default() };
+            Job::DeleteGone(id, copy) => copy.still_same(&cfg, id).and_then(|()| {
+                let confirm_destination = (!copy.is_copilot()).then(|| copy.dest.clone());
+                let opts = SyncOptions { ignore_etag: true, confirm_mass_delete: true, confirm_destination, ..SyncOptions::default() };
                 engine.sync(&cfg, &Which::One(id.clone()), &opts, cancel).map(|sync| Answer::Checked { verified: None, sync })
-            }
+            }),
             Job::Remove { repo, delete_skills } => (|| {
                 let whole = cfg.find_source(repo).ok_or_else(|| EngineError::Failed("The source changed. Choose the source you want again.".into()))?;
                 let lanes = removal_lanes(engine, &cfg, whole).map_err(EngineError::Failed)?;
@@ -782,8 +853,15 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
                 let lanes = remove_whole_source(engine, &cfg, &lanes, *delete_skills, false)?;
                 Ok(Answer::Removed { source: id, label, lanes })
             })(),
-            Job::Diff { repo, skill, preview: false } => engine.diff(&cfg, repo, skill, cancel).map(Answer::Diffed),
-            Job::Diff { repo, skill, preview: true } => engine.preview(&cfg, repo, skill, cancel).map(Answer::Diffed),
+            Job::Diff { repo, skill, preview, copy } => copy
+                .still_same(&cfg, repo)
+                .and_then(|()| match (*preview, copy.is_copilot()) {
+                    (false, true) => engine.diff(&cfg, repo, skill, cancel),
+                    (true, true) => engine.preview(&cfg, repo, skill, cancel),
+                    (false, false) => engine.diff_at(&cfg, &copy.dest, repo, skill, cancel),
+                    (true, false) => engine.preview_at(&cfg, &copy.dest, repo, skill, cancel),
+                })
+                .map(Answer::Diffed),
             Job::Flush => engine.flush().map(|()| Answer::Flushed),
             Job::Plan => Ok(Answer::Planned),
             Job::AppUpdate(_) | Job::ScheduledUpdate | Job::InstallOnQuit { .. } => unreachable!("release jobs are handled separately"),
@@ -811,6 +889,19 @@ pub(crate) fn perform_with_updates(engine: &mut Engine, order: &Order, cancel: &
         },
         lists_nothing: reported().map(|r| (r.id.clone(), engine.lists_nothing(&r.id))).collect(),
         private: reported().map(|r| (r.id.clone(), engine.needs_token(&r.id))).collect(),
+        copy_records: reported()
+            .filter(|r| r.kind == SourceKind::Skills)
+            .flat_map(|r| other_destinations(&cfg).map(move |dest| (r, dest)))
+            .filter_map(|(r, dest)| {
+                // A copy that is neither delivered nor recorded has nothing to show; an unloaded slot reads nothing.
+                let delivered = cfg.delivers(&r.id, dest, SourceKind::Skills);
+                let last_check = engine.last_check_at(dest, &r.id);
+                let kept = engine.kept_at(dest, &r.id);
+                let facts = engine.facts_at(dest, &r.id);
+                let shown = delivered || last_check.is_some() || !kept.is_empty() || !facts.is_empty();
+                shown.then(|| CopyRecord { lane: r.id.clone(), dest: dest.to_owned(), last_check, kept, facts })
+            })
+            .collect(),
         stamp: engine.state_stamp(),
         settings,
         config_saves,
@@ -847,6 +938,8 @@ pub struct Shown {
     pub repo: String,
     pub skill: String,
     pub preview: bool,
+    /// The copy that was compared.
+    pub copy: CopyRef,
     pub result: Result<DiffReport, String>,
     /// For Wiring: Engine's sign-in reason if the remote comparison failed; the display text is unchanged.
     pub need: Option<Need>,
@@ -881,7 +974,7 @@ impl SignInCandidate {
 enum SignInRetry {
     Draft(Arc<DraftInput>),
     Source { config: SourceConfig, scope: Option<CheckTarget>, on_board: bool },
-    Diff { lane: RepoConfig, skill: String, preview: bool, request: u64 },
+    Diff { lane: RepoConfig, skill: String, preview: bool, copy: CopyRef, request: u64 },
 }
 
 #[derive(Debug)]
@@ -1489,6 +1582,7 @@ impl App {
                 self.board.forget_repo(&old.id);
             }
         }
+        self.board.retain_destinations(cfg);
         if moved {
             self.diff_request = None;
         }
@@ -1872,21 +1966,31 @@ impl App {
                     }
                     Answer::Started(report) => {
                         self.board.note_startup(&report, now);
+                        self.board.note_copy_verify(&report.verify, &self.cfg, now);
                         self.started = true;
                         self.at_sign_in = false;
                         settled.feedback = self.restart_note.take();
                     }
-                    Answer::Looked(report) => self.board.note_verify(&report, now),
+                    Answer::Looked(report) => {
+                        self.board.note_verify(&report, now);
+                        self.board.note_copy_verify(&report, &self.cfg, now);
+                    }
                     Answer::Checked { verified, sync } => {
                         if let Some(report) = &verified {
                             self.board.note_verify(report, now);
+                            self.board.note_copy_verify(report, &self.cfg, now);
                         }
                         self.board.note_source_sync(&sync, now, &self.cfg);
+                        self.board.note_copy_sync(&sync, now, &self.cfg);
                         checked = Some(sync);
                     }
                     Answer::Resolved(report) => {
-                        if let Job::Resolve { repo, skill, how } = &job {
-                            self.board.note_resolved(repo, skill, *how);
+                        if let Job::Resolve { repo, skill, how, copy } = &job {
+                            if copy.is_copilot() {
+                                self.board.note_resolved(repo, skill, *how);
+                            } else {
+                                self.board.note_copy_resolved(&copy.dest, repo, skill, *how);
+                            }
                         }
                         let mut text = format!("{}.", report.message);
                         for backup in &report.backups {
@@ -1976,6 +2080,9 @@ impl App {
         for (id, needs_token) in &done.private {
             self.board.note_private(id, *needs_token);
         }
+        for c in &done.copy_records {
+            self.board.note_copy_records(&c.dest, &c.lane, c.last_check, &c.kept, &c.facts);
+        }
         if job == Job::Poll {
             self.hold(now + MIN_POLL_GAP);
         }
@@ -2004,7 +2111,13 @@ impl App {
                         SignInTarget::Source(lane.source.clone()),
                         need,
                         trigger,
-                        SignInRetry::Diff { lane: lane.clone(), skill: shown.skill.clone(), preview: shown.preview, request: shown.request },
+                        SignInRetry::Diff {
+                            lane: lane.clone(),
+                            skill: shown.skill.clone(),
+                            preview: shown.preview,
+                            copy: shown.copy.clone(),
+                            request: shown.request,
+                        },
                     )
                 })
             }),
@@ -2166,7 +2279,9 @@ impl App {
                     Job::PreviewSource(input.clone())
                 }
                 SignInRetry::Source { scope, .. } => Job::Check(scope.clone()),
-                SignInRetry::Diff { lane, skill, preview, .. } => Job::Diff { repo: lane.id.clone(), skill: skill.clone(), preview: *preview },
+                SignInRetry::Diff { lane, skill, preview, copy, .. } => {
+                    Job::Diff { repo: lane.id.clone(), skill: skill.clone(), preview: *preview, copy: copy.clone() }
+                }
             }
         } else {
             if !self.board.source_views(&self.cfg, 0).iter().any(|view| view.need.is_some()) {
@@ -2347,7 +2462,9 @@ fn backoff(failures: u32) -> UnixSecs {
 
 fn shown(job: &Job, request: u64, result: Result<DiffReport, String>, need: Option<Need>) -> Option<Shown> {
     match job {
-        Job::Diff { repo, skill, preview } => Some(Shown { request, repo: repo.clone(), skill: skill.clone(), preview: *preview, result, need }),
+        Job::Diff { repo, skill, preview, copy } => {
+            Some(Shown { request, repo: repo.clone(), skill: skill.clone(), preview: *preview, copy: copy.clone(), result, need })
+        }
         _ => None,
     }
 }
@@ -2505,7 +2622,7 @@ mod tests {
         let mut app = App::new(Config::default(), PathBuf::from("skills"));
         app.queue.clear();
         app.want(Job::Check(None));
-        let choice = Job::Resolve { repo: "r".into(), skill: "alpha".into(), how: Resolution::PauseHistory };
+        let choice = Job::Resolve { repo: "r".into(), skill: "alpha".into(), how: Resolution::PauseHistory, copy: CopyRef::copilot() };
         app.want(choice.clone());
         assert_eq!(app.next_order().unwrap().job, choice);
         assert!(app.next_order().is_none(), "only one worker owns the engine");
@@ -2564,7 +2681,7 @@ mod tests {
         assert!(!app.want_from(Job::Plan, Other));
         signin_expect_origin(&mut app, Job::Startup, WindowSyncNow);
 
-        let keep = Job::Resolve { repo: "s".into(), skill: "alpha".into(), how: Resolution::KeepMine };
+        let keep = Job::Resolve { repo: "s".into(), skill: "alpha".into(), how: Resolution::KeepMine, copy: CopyRef::copilot() };
         assert!(app.want_from(Job::Poll, BackgroundPoll));
         assert!(app.want_from(keep.clone(), Resolve));
         assert!(!app.want_from(Job::Plan, SourceTryAgain));
@@ -2655,6 +2772,7 @@ mod tests {
             plugin_records: vec![],
             lists_nothing: vec![],
             private: vec![],
+            copy_records: vec![],
             stamp: None,
             settings: None,
             config_saves: vec![],
@@ -2844,6 +2962,7 @@ mod tests {
             plugin_records: vec![],
             lists_nothing: vec![],
             private: vec![],
+            copy_records: vec![],
             stamp: None,
             settings: None,
             config_saves: vec![],

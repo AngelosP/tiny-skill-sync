@@ -538,7 +538,6 @@ fn activate(hwnd: HWND) {
 }
 
 /// Read the choice by identity, not by the combo's window text.
-#[allow(dead_code, reason = "the window dispatches this choice in the wiring leg")]
 pub fn selected_copy(hwnd: HWND) -> Option<CopyChoice> {
     let c = ctl_of(hwnd)?.try_borrow().ok()?;
     let Look::CopyCombo { choices, selected, .. } = &c.look else { return None };

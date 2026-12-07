@@ -41,9 +41,9 @@ use super::paint::{self, Font, Rect, glyph};
 use super::shell::{self, SignInFrom, Snapshot};
 use super::theme::{self, Role};
 use super::{bench, local_time, open_folder, place, register_class, scale, sentence, text_of, tray};
-use crate::app::{DraftStage, Job, SourceDraft};
+use crate::app::{CopyRef, DraftStage, Job, SourceDraft};
 use crate::autostart::{Keys, Startup};
-use crate::board::{APP_NAME, Action, Row, SourceView, source_label};
+use crate::board::{APP_NAME, Action, CopyRow, Row, SourceView, source_label};
 use crate::config::{Config, Paths, RepoConfig, UpdatePrefs};
 use crate::destination::{COPILOT, DestKind, DestinationInfo};
 use crate::github::web_url;
@@ -115,6 +115,8 @@ struct Win {
     retry_add_form: Option<AddForm>,
     /// The skills of the repository shown that the user opened or closed, by name.
     toggled: HashSet<String>,
+    /// The copy chosen in a grouped row's "Copy to repair", by the row's toggle key: the destination ID.
+    selected_copies: HashMap<String, String>,
     diff: Option<DiffView>,
     /// Return to the comparison button rather than the header if it is still visible.
     from_card: bool,
@@ -139,6 +141,7 @@ impl Win {
         self.page_revision = self.page_revision.wrapping_add(1);
         self.source_destination = None;
         self.toggled.clear();
+        self.selected_copies.clear();
         true
     }
 
@@ -383,6 +386,7 @@ pub fn open() {
         adding: None,
         retry_add_form: None,
         toggled: HashSet::new(),
+        selected_copies: HashMap::new(),
         diff: None,
         from_card: false,
         token_saved: cred::has_token(),
@@ -446,10 +450,12 @@ fn update(hwnd: HWND) {
     REFRESH_POSTED.with(|p| p.set(false));
     let snap = shell::snapshot();
     let shown = shell::take_diff();
+    let held = focused_row();
     let (moved, dismissed_diff) = with_state(|st| {
         if let Some(shown) = shown {
-            let waiting =
-                st.diff.as_mut().filter(|d| d.source.id == shown.repo && d.skill == shown.skill && d.preview == shown.preview && d.report == Report::Loading);
+            let waiting = st.diff.as_mut().filter(|d| {
+                d.source.id == shown.repo && d.skill == shown.skill && d.preview == shown.preview && d.copy == shown.copy && d.report == Report::Loading
+            });
             if let Some(d) = waiting {
                 d.report = match shown.result {
                     Ok(report) => Report::Ready(report),
@@ -472,7 +478,9 @@ fn update(hwnd: HWND) {
                 st.retry_add_form = None;
             }
         }
-        let dismissed_diff = st.diff.as_ref().is_some_and(|d| snap.cfg.find(&d.source.id) != Some(&d.source));
+        // Another destination's comparison also goes when its folder setting changes.
+        let dismissed_diff =
+            st.diff.as_ref().is_some_and(|d| snap.cfg.find(&d.source.id) != Some(&d.source) || d.copy.still_same(&snap.cfg, &d.source.id).is_err());
         if dismissed_diff {
             st.diff = None;
         }
@@ -496,8 +504,22 @@ fn update(hwnd: HWND) {
             let mut previous = std::mem::take(&mut st.toggled);
             if let Some(view) = snap.sources.iter().find(|view| view.id == *id) {
                 let rows = view.kinds.iter().flat_map(|k| k.rows.iter().map(move |r| (k, r)));
-                st.toggled.extend(rows.filter(|(_, r)| page::expandable(r)).filter_map(|(k, r)| previous.take(&page::toggle_key(&k.lane, &r.name))));
+                st.toggled.extend(rows.filter(|(_, r)| page::expandable(r)).filter_map(|(k, r)| previous.take(&page::open_key(r, &k.lane))));
             }
+        }
+        if !moved
+            && !st.selected_copies.is_empty()
+            && let Some(Page::Repo(id)) = &st.page
+        {
+            // A choice lasts while its row still shows that copy.
+            let view = snap.sources.iter().find(|view| view.id == *id);
+            st.selected_copies.retain(|key, dest| {
+                view.is_some_and(|v| {
+                    v.kinds
+                        .iter()
+                        .any(|k| k.rows.iter().any(|r| page::toggle_key(&k.lane, &r.name) == *key && r.copies.iter().any(|c| c.destination_id == *dest)))
+                })
+            });
         }
         st.snap = Some(snap);
         Some((moved.then_some(st.p.page), dismissed_diff))
@@ -511,6 +533,24 @@ fn update(hwnd: HWND) {
         control::scroll_top(panel);
     }
     render(hwnd);
+    // A refresh can move or close the row that had the focus, such as one just resolved: the focus follows it by name.
+    if let (Some((lane, name, n, from_card, was)), None) = (held, moved) {
+        if unsafe { GetFocus() } != was || shown_source(|_, v| page::row_index(v, &lane, &name)).flatten() != Some(n) {
+            focus_skill(hwnd, &lane, &name, from_card);
+        }
+    }
+}
+
+/// The row of the shown source that has the keyboard focus: its lane, name and position, whether the focus is in its
+/// card, and the control that has it.
+fn focused_row() -> Option<(String, String, usize, bool, HWND)> {
+    let focus = unsafe { GetFocus() };
+    let panel = with_state(|st| st.p.page)?;
+    if focus.is_null() || unsafe { IsChild(panel, focus) } == 0 {
+        return None;
+    }
+    let Hit::Skill(n, part) = page::hit(unsafe { GetDlgCtrlID(focus) }) else { return None };
+    shown_source(|_, v| page::row_at(v, n).map(|(k, r)| (k.lane.clone(), r.name.clone(), n, part != Part::Row, focus))).flatten()
 }
 
 /// What each panel shows and where, or `None` to hide it.
@@ -567,7 +607,8 @@ fn page_of(st: &Win, snap: &Snapshot, w: i32, fit: Fit) -> Surface {
                 let p = SourcePage { view, source, global: snap.cfg.global(), default, now: snap.now, toggled: &st.toggled, draft: None, sections: &sections };
                 let catalogue = snap.cfg.destination_list();
                 let views = source_destination_views(&catalogue, |d| SourceDestinationView::saved(d, &snap.cfg, source));
-                let destinations = SourceDestinations { catalogue: &views, open_destination: st.source_destination.as_deref(), selected_copies: None };
+                let destinations =
+                    SourceDestinations { catalogue: &views, open_destination: st.source_destination.as_deref(), selected_copies: Some(&st.selected_copies) };
                 page::source_page_with_destinations(&p, &destinations, w, fit)
             }
             _ => page::welcome(w, fit),
@@ -767,9 +808,19 @@ fn lane_shown(lane: &RepoConfig, check: impl FnOnce(&[Row]) -> bool) -> bool {
         == Some(true)
 }
 
-/// Whether the row named `name` of `lane` still offers `action`.
-fn still_offers(lane: &RepoConfig, name: &str, action: Action) -> bool {
-    lane_shown(lane, |rows| rows.iter().any(|row| row.name == name && row.actions.contains(&action)))
+/// Whether the row named `name` of `lane` still offers `action` on the same copy: through that copy in a grouped row,
+/// or, in a plain row, only for Copilot's copy.
+fn still_offers(lane: &RepoConfig, name: &str, copy: &CopyRef, action: Action) -> bool {
+    lane_shown(lane, |rows| {
+        rows.iter().any(|row| {
+            row.name == name
+                && if row.copies.is_empty() {
+                    copy.is_copilot() && row.actions.contains(&action)
+                } else {
+                    row.copies.iter().any(|c| CopyRef::of(c) == *copy && c.actions.contains(&action))
+                }
+        })
+    })
 }
 
 fn source_mut<'a>(cfg: &'a Config, shown: &SourceConfig) -> Result<&'a SourceConfig, String> {
@@ -1486,12 +1537,18 @@ fn command_target(source: &SourceConfig, view: &SourceView, lane: &RepoConfig, n
 fn skill(hwnd: HWND, index: usize, part: Part) {
     let Some((repo, on, row)) = shown_row(index) else { return };
     let label = format!("{}: {} [{}]", repo.kind.heading(), repo.label(), repo.id);
+    if !row.copies.is_empty() && !matches!(part, Part::Row | Part::CopyLink | Part::OnGitHub) {
+        if on || matches!(part, Part::Open | Part::CopyPath) {
+            grouped_skill(hwnd, repo, &label, row, part);
+        }
+        return;
+    }
     match part {
         Part::Row => {
             if !page::expandable(&row) {
                 return;
             }
-            let key = page::toggle_key(&repo.id, &row.name);
+            let key = page::open_key(&row, &repo.id);
             with_state(|st| {
                 if !st.toggled.remove(&key) {
                     st.toggled.insert(key);
@@ -1502,7 +1559,7 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
         // A type that does not sync only offers what reads the files already there.
         _ if !on && !matches!(part, Part::Open | Part::CopyPath | Part::CopyLink | Part::OnGitHub) => {}
         Part::Compare if repo.kind != SourceKind::Plugins => compare(hwnd, repo, row, false),
-        Part::Open if repo.kind == SourceKind::Skills => open_skill(&row.name),
+        Part::Open if repo.kind == SourceKind::Skills => open_skill(&row.name, None),
         Part::Action(k) => {
             if let Some(&action) = row.actions.get(k) {
                 if let Some(choice) = row.plugin_choice(action) {
@@ -1514,19 +1571,19 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
                             ..Ask::default()
                         };
                         // A check may finish while the question is open. Recheck the source and choice by name.
-                        if dialogs::ask(hwnd, question).is_none() || !still_offers(&repo, &row.name, action) {
+                        if dialogs::ask(hwnd, question).is_none() || !still_offers(&repo, &row.name, &CopyRef::copilot(), action) {
                             return;
                         }
                     }
                     shell::want(Job::ResolvePlugin { repo: repo.id, choice }, ActionOrigin::PluginApproval);
                 } else {
-                    act(hwnd, &repo, &label, row.name, action);
+                    act(hwnd, &repo, &label, row.name, action, None);
                 }
             }
         }
         Part::Preview if repo.kind != SourceKind::Plugins => compare(hwnd, repo, row, true),
         Part::CopyPath if repo.kind == SourceKind::Skills => {
-            if let Some(dir) = skill_dir(&row.name) {
+            if let Some(dir) = skill_dir(&row.name, None) {
                 copy(hwnd, dir.as_os_str());
             }
         }
@@ -1548,20 +1605,81 @@ fn skill(hwnd: HWND, index: usize, part: Part) {
     }
 }
 
-fn act(hwnd: HWND, repo: &RepoConfig, label: &str, skill: String, action: Action) {
+/// A grouped row's Show changes or repair choice: it goes to the copy chosen in "Copy to repair", or the one the card
+/// shows by default. Open folder, Copy path and Preview read that copy (or the first copy), in the folder the worker
+/// uses for it.
+fn grouped_skill(hwnd: HWND, repo: RepoConfig, label: &str, row: Row, part: Part) {
+    let key = page::toggle_key(&repo.id, &row.name);
+    let selected = with_state(|st| st.selected_copies.get(&key).cloned()).flatten();
+    let files = matches!(part, Part::Open | Part::CopyPath | Part::Preview);
+    let target = if files { page::folder_copy(&row, selected.as_deref()) } else { page::copy_target(&row, selected.as_deref()) };
+    let Some(chosen) = target.cloned() else { return };
+    match part {
+        Part::Open | Part::CopyPath => {
+            let Some(root) = shell::destination_root(&chosen.destination_id) else { return };
+            if part == Part::Open {
+                open_skill(&row.name, Some(root));
+            } else if let Some(dir) = skill_dir(&row.name, Some(root)) {
+                copy(hwnd, dir.as_os_str());
+            }
+        }
+        Part::Compare | Part::Preview if (files && chosen.can_preview) || (!files && chosen.can_compare) => {
+            let view = DiffView {
+                source: repo,
+                skill: row.name.clone(),
+                destination_name: (chosen.destination_id != COPILOT).then(|| chosen.destination_name.clone()),
+                copy: CopyRef::of(&chosen),
+                preview: files,
+                actions: if files { Vec::new() } else { chosen.actions.clone() },
+                report: Report::Loading,
+                file: 0,
+                gaps: Vec::new(),
+            };
+            show_diff(hwnd, view, !files && page::expandable(&row));
+        }
+        Part::Action(k) => {
+            if let Some(&action) = chosen.actions.get(k) {
+                act(hwnd, &repo, label, row.name, action, Some(&chosen));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The copy chosen in a grouped row's "Copy to repair". The choice names the copy by destination, lane and witness, and
+/// is kept only if the row still shows that very copy.
+fn choose_copy(hwnd: HWND, ctl: HWND, index: usize) {
+    let Some(choice) = control::selected_copy(ctl) else { return };
+    let Some((repo, _, row)) = shown_row(index) else { return };
+    let same =
+        repo.id == choice.lane && row.copies.iter().any(|c| c.destination_id == choice.destination_id && c.lane == choice.lane && c.witness == choice.witness);
+    if !same {
+        return;
+    }
+    let key = page::toggle_key(&repo.id, &row.name);
+    with_state(|st| st.selected_copies.insert(key, choice.destination_id));
+    render(hwnd);
+}
+
+/// A repair choice for one copy of a skill: Copilot's in a plain row (`copy` is `None`), or the one a grouped row chose.
+fn act(hwnd: HWND, repo: &RepoConfig, label: &str, skill: String, action: Action, copy: Option<&CopyRow>) {
+    let target = copy.map_or_else(CopyRef::copilot, CopyRef::of);
     match action.resolution() {
         Some(how) => {
-            shell::want(Job::Resolve { repo: repo.id.clone(), skill, how }, ActionOrigin::Resolve);
+            if copy.is_none() || still_offers(repo, &skill, &target, action) {
+                shell::want(Job::Resolve { repo: repo.id.clone(), skill, how, copy: target }, ActionOrigin::Resolve);
+            }
         }
         None if action == Action::RemoveThem && repo.kind != SourceKind::Plugins => {
+            let place = copy.map(|c| format!(" in {}", printable(&c.destination_name))).unwrap_or_default();
             let question = Ask {
-                heading: format!("Delete the {} that are gone from {}?", repo.kind.nouns().1, printable(label)),
+                heading: format!("Delete the {} that are gone from {}{place}?", repo.kind.nouns().1, printable(label)),
                 text: "It lists no matching items now, which can be a mistake upstream. Items you edited are kept.".to_string(),
                 ok: "Delete them".to_string(),
                 ..Ask::default()
             };
-            if dialogs::ask(hwnd, question).is_some() && still_offers(repo, &skill, action) {
-                shell::want(Job::DeleteGone(repo.id.clone()), ActionOrigin::Other);
+            if dialogs::ask(hwnd, question).is_some() && still_offers(repo, &skill, &target, action) {
+                shell::want(Job::DeleteGone(repo.id.clone(), target), ActionOrigin::Other);
             }
         }
         None => {}
@@ -1576,8 +1694,23 @@ fn compare_origin(preview: bool) -> ActionOrigin {
 fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     let from_card = !preview && page::expandable(&row);
     let actions = if preview { Vec::new() } else { row.actions };
-    let repo = source.id.clone();
-    let view = DiffView { source, skill: row.name.clone(), destination_name: None, preview, actions, report: Report::Loading, file: 0, gaps: Vec::new() };
+    let view = DiffView {
+        source,
+        skill: row.name,
+        destination_name: None,
+        copy: CopyRef::copilot(),
+        preview,
+        actions,
+        report: Report::Loading,
+        file: 0,
+        gaps: Vec::new(),
+    };
+    show_diff(hwnd, view, from_card);
+}
+
+fn show_diff(hwnd: HWND, view: DiffView, from_card: bool) {
+    let job = Job::Diff { repo: view.source.id.clone(), skill: view.skill.clone(), preview: view.preview, copy: view.copy.clone() };
+    let origin = compare_origin(view.preview);
     let Some(p) = with_state(|st| {
         st.diff = Some(view);
         st.from_card = from_card;
@@ -1585,7 +1718,7 @@ fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     }) else {
         return;
     };
-    shell::want(Job::Diff { repo, skill: row.name, preview }, compare_origin(preview));
+    shell::want(job, origin);
     control::scroll_top(p.files);
     control::scroll_top(p.code);
     render(hwnd);
@@ -1595,9 +1728,9 @@ fn compare(hwnd: HWND, source: RepoConfig, row: Row, preview: bool) {
     }
 }
 
-pub(super) fn recheck_diff(repo: &str, skill: &str, preview: bool) {
+pub(super) fn recheck_diff(repo: &str, skill: &str, preview: bool, copy: &CopyRef) {
     with_state(|st| {
-        if let Some(diff) = st.diff.as_mut().filter(|d| d.source.id == repo && d.skill == skill && d.preview == preview) {
+        if let Some(diff) = st.diff.as_mut().filter(|d| d.source.id == repo && d.skill == skill && d.preview == preview && d.copy == *copy) {
             diff.report = Report::Loading;
             diff.file = 0;
             diff.gaps.clear();
@@ -1650,17 +1783,17 @@ fn open_gap(hwnd: HWND, row: usize) {
 
 /// One of the choices in the diff view's header: it is made, and the window goes back to the repository.
 fn diff_action(hwnd: HWND, index: usize) {
-    let Some((repo, skill, action)) = with_state(|st| {
+    let Some((repo, skill, copy, action)) = with_state(|st| {
         let d = st.diff.as_ref().filter(|d| !d.preview && matches!(d.report, Report::Ready(_)))?;
-        Some((d.source.clone(), d.skill.clone(), *d.actions.get(index)?))
+        Some((d.source.clone(), d.skill.clone(), d.copy.clone(), *d.actions.get(index)?))
     })
     .flatten() else {
         return;
     };
     leave_diff(hwnd);
-    if still_offers(&repo, &skill, action) {
+    if still_offers(&repo, &skill, &copy, action) {
         if let Some(how) = action.resolution() {
-            shell::want(Job::Resolve { repo: repo.id, skill, how }, ActionOrigin::Resolve);
+            shell::want(Job::Resolve { repo: repo.id, skill, how, copy }, ActionOrigin::Resolve);
         }
     }
 }
@@ -1714,18 +1847,18 @@ fn open_backups() {
     }
 }
 
-/// Open folder, of a skill.
-fn open_skill(name: &str) {
-    if let Some(path) = skill_dir(name) {
+/// Open folder, of a skill in `root`, or in Copilot's skills folder.
+fn open_skill(name: &str, root: Option<PathBuf>) {
+    if let Some(path) = skill_dir(name, root) {
         if let Err(e) = open_folder(&path) {
             shell::tell(e);
         }
     }
 }
 
-/// A skill's folder, if it is there; if not, the status line says so.
-fn skill_dir(name: &str) -> Option<PathBuf> {
-    let dir = with_state(|st| st.snap.as_ref().map(|s| s.skills_dir.clone())).flatten()?;
+/// A skill's folder in `root` (or in Copilot's skills folder), if it is there; if not, the status line says so.
+fn skill_dir(name: &str, root: Option<PathBuf>) -> Option<PathBuf> {
+    let dir = root.or_else(|| with_state(|st| st.snap.as_ref().map(|s| s.skills_dir.clone())).flatten())?;
     // Only a plain folder name: the name comes from upstream, and a rejected one is listed too.
     let plain = !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']);
     let path = dir.join(name);
@@ -1800,6 +1933,7 @@ fn on_command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
         (Hit::Other(n), CBN_SELENDOK) if (id::SOURCE_DEST_KIND..id::SOURCE_DEST_KIND + 4).contains(&n) => {
             source_destination_choice(hwnd, n, Some(control::combo_value(&text_of(ctl))));
         }
+        (Hit::Skill(j, Part::Copy), CBN_SELENDOK) => choose_copy(hwnd, ctl, j),
         (Hit::Skill(j, Part::Row), code) if code == control::ROW_MENU || RowCmd::from_code(code).is_some() => row_command(hwnd, ctl, j, code),
         (_, code) if code != BN_CLICKED => {}
         (Hit::Repo(i), _) => {

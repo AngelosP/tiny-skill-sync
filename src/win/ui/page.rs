@@ -914,10 +914,24 @@ fn row_level(row: &Row) -> Level {
 }
 
 /// Resolve against the rendered row. A dispatched choice must carry this copy's destination, lane and witness.
-/// If nothing needing attention is selected, the fallback is in catalogue order.
+/// The chosen copy counts while it still needs attention or has a choice to offer (such as Manage again); otherwise
+/// the first copy that needs attention, then the first with a choice, in catalogue order.
 pub fn copy_target<'a>(row: &'a Row, selected: Option<&str>) -> Option<&'a CopyRow> {
-    let mut needy = row.copies.iter().filter(|c| c.needs_attention);
-    selected.and_then(|id| needy.clone().find(|c| c.destination_id == id)).or_else(|| needy.next())
+    let mut repairable = row.copies.iter().filter(|c| repairable(c));
+    selected
+        .and_then(|id| repairable.clone().find(|c| c.destination_id == id))
+        .or_else(|| row.copies.iter().find(|c| c.needs_attention))
+        .or_else(|| repairable.next())
+}
+
+fn repairable(copy: &CopyRow) -> bool {
+    copy.needs_attention || !copy.actions.is_empty()
+}
+
+/// The copy a grouped row's Open folder and Copy path go to: the one its card is about, or else the first, if its
+/// folder should be there.
+pub fn folder_copy<'a>(row: &'a Row, selected: Option<&str>) -> Option<&'a CopyRow> {
+    copy_target(row, selected).or(row.copies.first()).filter(|c| c.has_folder)
 }
 
 /// The colour and mark of a skill's label.
@@ -947,19 +961,42 @@ pub fn expandable(row: &Row) -> bool {
     (row.plugin.is_some() || row.level >= Level::Attention) && row.actions.iter().any(|a| *a != Action::ManageAgain)
 }
 
+/// Open unless the user closed it. A grouped row in which no copy needs attention opens only when the user asks, for a
+/// choice such as Manage again.
 pub fn is_open(row: &Row, lane: &str, toggled: &HashSet<String>) -> bool {
-    expandable(row) && !toggled.contains(&toggle_key(lane, &row.name))
+    expandable(row) && opens_by_default(row) != toggled.contains(&open_key(row, lane))
+}
+
+fn opens_by_default(row: &Row) -> bool {
+    row.copies.is_empty() || row.copies.iter().any(|c| c.needs_attention)
+}
+
+/// What remembers that the user opened or closed a row. It names the default the user changed, so a row whose default
+/// changes shows its new default and a row the user closed is not reopened by it.
+pub fn open_key(row: &Row, lane: &str) -> String {
+    let mut key = toggle_key(lane, &row.name);
+    if !opens_by_default(row) {
+        key.push('\n');
+    }
+    key
 }
 
 /// Commands shared by the inline icons and the row's menu, in display order.
 pub fn row_commands(row: &Row, kind: SourceKind, linkable: bool) -> Vec<RowCmd> {
-    // The usual local commands do not identify a destination for grouped rows.
+    // A grouped row reads the folder of the copy its card is about.
     if kind == SourceKind::Plugins || !row.copies.is_empty() {
-        return if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
-            vec![RowCmd::CopyLink, RowCmd::OnGitHub]
-        } else {
-            Vec::new()
-        };
+        let mut commands = Vec::new();
+        if let Some(copy) = folder_copy(row, None) {
+            commands.push(RowCmd::Open);
+            if copy.can_preview {
+                commands.push(RowCmd::Preview);
+            }
+            commands.push(RowCmd::CopyPath);
+        }
+        if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
+            commands.extend([RowCmd::CopyLink, RowCmd::OnGitHub]);
+        }
+        return commands;
     }
     let mut commands = Vec::new();
     if row.has_folder() {
@@ -1699,7 +1736,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDes
             None => row.facts.as_ref().map(|f| printable(&board::facts_text(f, p.now)).into_owned()).unwrap_or_default(),
         };
         let (tag, explanation) = if grouped {
-            let detail = row.copies.iter().map(copy_line).collect::<Vec<_>>().join("\n");
+            let detail = row.copies.iter().map(CopyRow::line).collect::<Vec<_>>().join("\n");
             (Cow::Owned(grouped_tag(row)), Cow::Owned(detail))
         } else {
             let explanation = if !row.plain() || row.facts.is_none() { printable_lines(&row.text) } else { "".into() };
@@ -1723,7 +1760,7 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDes
                 let selected = destinations.selected_copies.and_then(|copies| copies.get(&key)).map(String::as_str);
                 grouped_skill_card(o, row, key, selected, base, [tx, y, tw])
             } else {
-                skill_card(o, &row.actions, row.can_compare(), base, [tx, y, tw])
+                skill_card(o, &row.actions, row.can_compare(), None, base, [tx, y, tw])
             } + 6;
         }
         if y > start + ROW_H {
@@ -1752,18 +1789,29 @@ fn source_row_commands(p: &SourcePage, k: &KindView, row: &Row) -> Vec<RowCmd> {
     kind_commands(row, k, crate::github::web_url(&lane, None).is_some())
 }
 
-fn copy_line(copy: &CopyRow) -> String {
-    format!("{}: {}", printable(&copy.destination_name), lower_first(&printable(&copy.text)))
+/// "Codex · update held": the copy and what is held there, or its short status.
+fn copy_tag(copy: &CopyRow) -> String {
+    format!("{} · {}", printable(&copy.destination_name), copy.hold().map_or_else(|| lower_first(&printable(&copy.tag)), Into::into))
 }
 
 fn grouped_tag(row: &Row) -> String {
     let mut needy = row.copies.iter().filter(|c| c.needs_attention);
     match needy.next() {
         Some(first) => match needy.count() {
-            0 => format!("{} · {}", printable(&first.destination_name), lower_first(&printable(&first.tag))),
+            0 => copy_tag(first),
             others => format!("{} destinations need attention", others + 1),
         },
-        None => format!("All {} up to date", row.copies.len()),
+        None => {
+            if let Some(first) = row.copies.iter().find(|c| !c.actions.is_empty()) {
+                return copy_tag(first);
+            }
+            let off: Vec<_> = row.copies.iter().filter(|c| c.tag == board::DESTINATION_OFF_TAG).map(|c| printable(&c.destination_name)).collect();
+            match off.as_slice() {
+                [] => format!("All {} up to date", row.copies.len()),
+                [one] => format!("Up to date; {one} is off for this source"),
+                many => format!("Up to date; {} destinations are off for this source", many.len()),
+            }
+        }
     }
 }
 
@@ -1775,7 +1823,7 @@ fn grouped_skill_card(o: &mut Out, row: &Row, key: String, selected: Option<&str
             Level::Attention => (glyph::WARN, Role::Warn),
             Level::Error => (glyph::ERR, Role::Err),
         };
-        let text = copy_line(c);
+        let text = c.line();
         let h = (o.fit)(&text, Font::Body, (w - 28).max(1)).1.max(20);
         o.glyph([x, y, 16, 20], mark, 14, ink);
         o.text([x + 28, y, w - 28, h], text, Font::Body, if c.needs_attention { ink } else { Role::Text2 }, WRAP);
@@ -1784,7 +1832,7 @@ fn grouped_skill_card(o: &mut Out, row: &Row, key: String, selected: Option<&str
     let choices: Vec<_> = row
         .copies
         .iter()
-        .filter(|c| c.needs_attention)
+        .filter(|c| repairable(c))
         .map(|c| CopyChoice {
             label: format!("{} copy", printable(&c.destination_name)),
             destination_id: c.destination_id.clone(),
@@ -1793,33 +1841,49 @@ fn grouped_skill_card(o: &mut Out, row: &Row, key: String, selected: Option<&str
         })
         .collect();
     if choices.len() > 1 {
-        let selected = choices.iter().position(|c| c.destination_id == copy.destination_id).expect("the chosen copy needs attention");
-        let text = two_lines("Copy to repair", &choices[selected].label);
-        o.item(base + id::COPY_PART, [x, y, COMBO_W.min(w), 32], text, Look::CopyCombo { row_key: key, choices, selected }, true);
-        y += 38;
+        let selected = choices.iter().position(|c| c.destination_id == copy.destination_id).expect("the chosen copy is one of the choices");
+        let text = two_lines(COPY_TO_REPAIR, &choices[selected].label);
+        // A label above the chooser, apart from it: page controls do not clip each other.
+        o.text([x, y, w, 16], COPY_TO_REPAIR, Font::Caption, Role::Text2, ONE_LINE);
+        o.item(base + id::COPY_PART, [x, y + 20, COMBO_W.min(w), 32], text, Look::CopyCombo { row_key: key, choices, selected }, true);
+        y += 20 + 38;
     }
     if !copy.can_compare && copy.actions.is_empty() {
         return y;
     }
-    let scope = format!("These choices affect only the {} copy of {}.", printable(&copy.destination_name), printable(&row.name));
+    let name = printable(&copy.destination_name);
+    let about = if copy.text != copy.tag { printable_lines(&copy.text) + "\n" } else { "".into() };
+    let scope = format!("{about}These choices affect only the {name} copy of {}.", printable(&row.name));
     let h = (o.fit)(&scope, Font::Caption, w.max(1)).1.max(16);
     o.text([x, y, w, h], scope, Font::Caption, Role::Text2, WRAP);
-    skill_card(o, &copy.actions[..copy.actions.len().min(4)], copy.can_compare, base, [x, y + h + 8, w])
+    let named = (copy.destination_id != crate::destination::COPILOT).then_some(&*name);
+    skill_card(o, &copy.actions[..copy.actions.len().min(4)], copy.can_compare, named, base, [x, y + h + 8, w])
 }
+
+const COPY_TO_REPAIR: &str = "Copy to repair";
 
 fn row_level_for_copy(copy: &CopyRow) -> Level {
     if copy.needs_attention { copy.level.max(Level::Attention) } else { Level::Ok }
 }
 
+/// A choice's label, naming the copy it affects when that is not Copilot's.
+fn action_label(action: Action, destination: Option<&str>) -> Cow<'static, str> {
+    match (action, destination) {
+        (Action::KeepMine, Some(name)) => Cow::Owned(format!("Keep {name} copy")),
+        (Action::Overwrite, Some(name)) => Cow::Owned(format!("Use GitHub for {name}")),
+        _ => Cow::Borrowed(action.label()),
+    }
+}
+
 /// An open card contains just the comparison and repair choices. Returns the bottom.
-fn skill_card(o: &mut Out, actions: &[Action], can_compare: bool, base: i32, [x, y, w]: [i32; 3]) -> i32 {
+fn skill_card(o: &mut Out, actions: &[Action], can_compare: bool, destination: Option<&str>, base: i32, [x, y, w]: [i32; 3]) -> i32 {
     let mut choices = Vec::new();
     if can_compare {
         let kind = if actions.contains(&Action::Overwrite) { Kind::Accent } else { Kind::Standard };
         choices.push(btn(base + 2, "Show changes", kind, Some(glyph::FILE)));
     }
     for (k, action) in actions.iter().enumerate() {
-        choices.push(btn(base + 4 + k as i32, action.label(), Kind::Standard, action_glyph(*action)));
+        choices.push(btn(base + 4 + k as i32, &action_label(*action, destination), Kind::Standard, action_glyph(*action)));
     }
     o.flow(x, y, x + w, 28, choices)
 }
@@ -2243,6 +2307,8 @@ pub struct DiffView {
     pub skill: String,
     /// The displayed destination name for a grouped copy, or None for the legacy comparison.
     pub destination_name: Option<String>,
+    /// The copy this compares: its choices act on that copy alone.
+    pub copy: crate::app::CopyRef,
     /// A Preview rather than a comparison: no choices, no legend, and one column of line numbers.
     pub preview: bool,
     /// The skill's choices when it was opened.
@@ -2291,6 +2357,9 @@ impl DiffView {
 
 /// The sentence under the skill's name.
 pub fn diff_sub(v: &DiffView) -> String {
+    if let (Some(name), Report::Loading, false) = (&v.destination_name, &v.report, v.preview) {
+        return format!("Reading the {} copy and GitHub's version…", printable(name));
+    }
     if let (Some(name), Report::Ready(r)) = (&v.destination_name, &v.report) {
         let name = printable(name);
         return if v.preview {
@@ -2343,11 +2412,7 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
             continue;
         }
         let kind = if matches!(action, Action::Overwrite | Action::Restore) { Kind::BandAccent } else { Kind::Standard };
-        let label = match (action, &destination) {
-            (Action::KeepMine, Some(name)) => Cow::Owned(format!("Keep {name} copy")),
-            (Action::Overwrite, Some(name)) => Cow::Owned(format!("Use GitHub for {name}")),
-            _ => Cow::Borrowed(action.label()),
-        };
+        let label = action_label(*action, destination.as_deref());
         let b = btn(id::DIFF_ACTION + k as i32, &label, kind, action_glyph(*action));
         let bw = o.button_width(&b.text, b.glyph).min(label_limit);
         if right - bw < 56 + 120 {
@@ -3432,11 +3497,13 @@ pub(super) mod tests {
             destination_id: id.into(),
             destination_name: name.into(),
             lane: format!("lane-{id}"),
-            text: if held { "Edited on this PC · update held" } else { "Up to date" }.into(),
-            tag: if held { "update held" } else { "up to date" }.into(),
+            text: if held { "Update held: edited locally (SKILL.md)" } else { "Up to date" }.into(),
+            tag: if held { "Edited on this PC" } else { "Up to date" }.into(),
             level: if held { Level::Attention } else { Level::Ok },
             needs_attention: held,
             edited_locally: held,
+            has_folder: true,
+            can_preview: false,
             witness: format!("witness-{id}").into(),
             can_compare: held,
             actions: if held { vec![Action::Overwrite, Action::KeepMine] } else { vec![] },
@@ -3457,18 +3524,31 @@ pub(super) mod tests {
             assert_unique_ids(&s);
             assert_eq!(
                 item(&s, id::SKILL).text,
-                "alpha\nCodex · update held\n\nCopilot: up to date\nClaude Code: up to date\nCodex: edited on this PC · update held"
+                "alpha\nCodex · update held\n\nCopilot: Up to date\nClaude Code: Up to date\nCodex: Edited on this PC · update held"
             );
             assert!(item(&s, skill_id(1, 0)).text.starts_with("beta\nAll 3 up to date\n"));
             assert_eq!(item(&s, id::SKILL + 2).text, "Show changes");
-            assert_eq!(item(&s, id::SKILL + 4).text, "Use the GitHub version");
+            assert_eq!(item(&s, id::SKILL + 4).text, "Use GitHub for Codex");
+            assert_eq!(item(&s, id::SKILL + 5).text, "Keep Codex copy");
             assert!(s.items.iter().all(|i| i.id != id::SKILL + id::COPY_PART));
-            assert!(s.decos.iter().any(|d| deco_text(d) == "These choices affect only the Codex copy of alpha."));
+            let explained = "Update held: edited locally (SKILL.md)\nThese choices affect only the Codex copy of alpha.";
+            assert!(s.decos.iter().any(|d| deco_text(d) == explained));
             assert!(matches!(&item(&s, id::SECTION_KIND).look, Look::Section { summary: Some(s), .. } if s == "Syncs to 3 destinations"));
         }
         let h = hero_of(&[skills_view("o/a", vec![alpha, beta])], None, "", false, NOW);
         assert_eq!(h.title, "1 skill needs your attention");
         assert_eq!(h.sub, "Codex: alpha was edited locally. The other destinations are up to date.");
+    }
+
+    #[test]
+    fn a_grouped_row_the_user_closed_stays_closed_when_its_default_changes() {
+        let copilot = copy_fixture("app-1", "Copilot", false);
+        let needy = Row { copies: vec![copilot.clone(), copy_fixture("app-3", "Codex", true)], ..ok("alpha") };
+        let toggled: HashSet<String> = [open_key(&needy, "o/a")].into();
+        assert!(!is_open(&needy, "o/a", &toggled));
+        let kept = CopyRow { level: Level::Ok, needs_attention: false, can_compare: false, actions: vec![Action::ManageAgain], ..needy.copies[1].clone() };
+        let settled = Row { copies: vec![copilot, kept], ..needy };
+        assert!(expandable(&settled) && !is_open(&settled, "o/a", &toggled));
     }
 
     #[test]
@@ -3485,6 +3565,8 @@ pub(super) mod tests {
         let chooser = item(&s, id::SKILL + id::COPY_PART);
         assert_eq!(hit(chooser.id), Hit::Skill(0, Part::Copy));
         assert_eq!(chooser.text, "Copy to repair\nCodex copy");
+        let label = s.decos.iter().find(|d| deco_text(d) == "Copy to repair").map(deco_at).expect("a visible label");
+        assert!(label[1] + label[3] <= chooser.at[1], "the label {label:?} sits above the chooser {:?}", chooser.at);
         let Look::CopyCombo { choices, selected, .. } = &chooser.look else { panic!("no copy chooser") };
         assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Claude Code copy", "Codex copy"]);
         assert_eq!(choices[*selected].destination_id, codex.destination_id);
@@ -3548,6 +3630,8 @@ pub(super) mod tests {
             assert_eq!(item(&head, id::DIFF_ACTION + 1).text, "Keep Codex copy");
             assert!(head.decos.iter().any(|d| deco_text(d) == "Only in Codex"));
             assert_eq!(item(&diff_files(&named, 200, &fit), id::FILE).text, "SKILL.md\nOnly in Codex");
+            assert_eq!(diff_sub(&DiffView { report: Report::Loading, ..named.clone() }), "Reading the Codex copy and GitHub's version…");
+            assert_eq!(diff_sub(&DiffView { report: Report::Loading, ..v.clone() }), "Reading both copies…");
         }
     }
 
@@ -5041,6 +5125,14 @@ pub(super) mod tests {
             [CopyLink, OnGitHub],
             "neither the failure tag nor an install record proves the folder exists"
         );
+        // A grouped row's folder commands follow the copy its card is about: Codex's here, then Copilot's.
+        let codex = CopyRow { can_preview: true, ..copy_fixture("codex", "Codex", true) };
+        let grouped =
+            Row { copies: vec![copy_fixture("copilot", "Copilot", false), codex.clone()], listed: true, ..row("alpha", Level::Attention, "", vec![]) };
+        assert_eq!(folder_copy(&grouped, None), Some(&codex));
+        assert_eq!(row_commands(&grouped, SourceKind::Skills, true), [Open, Preview, CopyPath, CopyLink, OnGitHub]);
+        let unreadable = Row { copies: vec![copy_fixture("copilot", "Copilot", false), CopyRow { has_folder: false, ..codex }], ..grouped };
+        assert!(row_commands(&unreadable, SourceKind::Skills, false).is_empty(), "a copy that could not be read has no folder to open");
     }
 
     #[test]
@@ -5329,6 +5421,7 @@ pub(super) mod tests {
             source: RepoConfig { repo: "o/a".into(), id: "o-a".into(), ..Default::default() },
             skill: "beta".to_string(),
             destination_name: None,
+            copy: crate::app::CopyRef::copilot(),
             preview: false,
             actions: vec![Action::Overwrite, Action::KeepMine],
             report: Report::Ready(DiffReport { on_github: true, here: true, files: vec![change] }),
