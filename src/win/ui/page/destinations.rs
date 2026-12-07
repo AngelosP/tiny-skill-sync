@@ -161,7 +161,7 @@ fn route_note(ty: &TypeInfo, route: Route) -> String {
 
 fn source_line(view: &SourceDestinationView) -> (String, String) {
     if view.dest.kind == DestKind::Copilot {
-        return ("Follows the type switches below.".into(), String::new());
+        return (types_taken(view.dest), String::new());
     }
     let changed = view.dest.types.iter().filter(|ty| ty.supported && view.route(ty.kind).from == RouteFrom::Source).collect::<Vec<_>>();
     let state = |on| if on { "on" } else { "off" };
@@ -262,12 +262,12 @@ fn destination_toggle(o: &mut Out, n: i32, [x, y, cw]: [i32; 3], title: &str, on
     let th = (o.fit)(title, Font::Body, tw.max(1)).1.max(20);
     let h = (th + 16).max(44);
     o.text([x, y + (h - th) / 2, tw, th], title, Font::Body, Role::Text, WRAP);
-    o.item(n, [x + cw - TOGGLE_W, y + (h - 32) / 2, TOGGLE_W, 32], format!("{title}: {}", on_off(on)), Look::Toggle { on }, true);
+    o.item(n, [x + cw - TOGGLE_W, y + (h - 32) / 2, TOGGLE_W, 32], format!("Default sync for {title}: {}", on_off(on)), Look::Toggle { on }, true);
     h
 }
 
 fn unavailable(o: &mut Out, n: i32, [x, y, w]: [i32; 3], dest: &DestinationInfo, kind: SourceKind) -> i32 {
-    let reason = if dest.kind == DestKind::Custom && kind == SourceKind::Plugins { "Requires an app installer" } else { "Not available" };
+    let reason = if dest.kind == DestKind::Custom && kind == SourceKind::Plugins { "requires an app installer" } else { "not available" };
     let text = format!("{} — {reason}", kind.heading());
     12 + o.para(n, [x, y + 12, w], text, Font::Body, Role::Text2) + 12
 }
@@ -343,15 +343,20 @@ pub(super) fn source_card(o: &mut Out, view: &SourceDestinations, [x, y, cw]: [i
     let count_w = o.width(&count, Font::Caption) + 2;
     o.label(id::DESTINATIONS_CARD, [x + 16, y + 4, cw - 32 - count_w - 8, 32], "Destinations", Font::Strong, Role::Text);
     o.label(id::DESTINATIONS_COUNT, [x + cw - 16 - count_w, y + 4, count_w, 32], count, Font::Caption, Role::Text2);
-    o.fill([x + 12, y + 36, cw - 24, 1], 0, Role::Divider, Role::None);
+    let intro_y = y + 36;
+    let intro = "Copilot follows the type switches below.";
+    let divider_y = intro_y + o.para(id::DESTINATIONS_TEXT, [x + 16, intro_y, cw - 32], intro, Font::Caption, Role::Text2) + 8;
+    o.fill([x + 12, divider_y, cw - 24, 1], 0, Role::Divider, Role::None);
     let rows = view.catalogue.iter().take(MAX_DESTINATIONS).map(|view| {
         let (description, status) = source_line(view);
         ListRow { dest: view.dest, description, status, overridden: view.override_count > 0, interactive: view.dest.kind != DestKind::Copilot }
     });
-    let end = list_rows(o, [x, y + 37, cw], rows, source_destination_row_id, false) + 1;
+    let end = list_rows(o, [x, divider_y + 1, cw], rows, source_destination_row_id, false) + 1;
     o.card(mark, [x, y, cw, end - y]);
     end
 }
+
+const TYPE_LABEL_INSET: i32 = 36;
 
 fn source_detail(o: &mut Out, view: &SourceDestinationView, [x, top, cw]: [i32; 3], editable: bool) -> i32 {
     let mark = o.s.decos.len();
@@ -378,9 +383,12 @@ fn source_detail(o: &mut Out, view: &SourceDestinationView, [x, top, cw]: [i32; 
             Some(ty) => {
                 let route = view.route(kind);
                 let current = (route.from == RouteFrom::Source).then_some(route.on);
-                source_combo(o, [x1, y, tw], n, kind.heading(), &route_note(ty, route), (current, ty.default.on), editable)
+                source_combo(o, [x1, y, tw], n, kind, &route_note(ty, route), (current, ty.default.on), editable)
             }
-            None => unavailable(o, n, [x1, y, tw], view.dest, kind),
+            None => {
+                o.glyph([x1, y + 12, 20, line_height(Font::Body)], kind_glyph(kind), 16, Role::Text);
+                unavailable(o, n, [x1 + TYPE_LABEL_INSET, y, tw - TYPE_LABEL_INSET], view.dest, kind)
+            }
         };
     }
     let end = y + 8;
@@ -388,21 +396,25 @@ fn source_detail(o: &mut Out, view: &SourceDestinationView, [x, top, cw]: [i32; 
     end
 }
 
-fn source_combo(o: &mut Out, [x, y, w]: [i32; 3], n: i32, label: &str, note: &str, (current, default): (Option<bool>, bool), enabled: bool) -> i32 {
-    let cw = 160.min(w);
-    let side = w - cw - 12;
+fn source_combo(o: &mut Out, [x, y, w]: [i32; 3], n: i32, kind: SourceKind, note: &str, (current, default): (Option<bool>, bool), enabled: bool) -> i32 {
+    let label = kind.heading();
+    let tx = x + TYPE_LABEL_INSET;
+    let room = w - TYPE_LABEL_INSET;
+    let cw = 160.min(room);
+    let side = room - cw - 12;
     let stacked = side < 86;
-    let tw = if stacked { w } else { side };
+    let tw = if stacked { room } else { side };
     let title_h = (o.fit)(label, Font::Body, tw.max(1)).1.max(20);
     let note_h = (o.fit)(note, Font::Caption, tw.max(1)).1.max(16);
     let th = title_h + note_h;
     let h = if stacked { th + 48 } else { th.max(32) + 12 };
     let ty = if stacked { y + 4 } else { y + (h - th) / 2 };
-    o.text([x, ty, tw, title_h], label, Font::Body, Role::Text, WRAP);
-    o.text([x, ty + title_h, tw, note_h], note, Font::Caption, Role::Text2, WRAP);
+    o.glyph([x, ty, 20, line_height(Font::Body)], kind_glyph(kind), 16, Role::Text);
+    o.text([tx, ty, tw, title_h], label, Font::Body, Role::Text, WRAP);
+    o.text([tx, ty + title_h, tw, note_h], note, Font::Caption, Role::Text2, WRAP);
     let (items, shown) = type_choices(current, default);
     let text = format!("{label}. {note}");
-    let at = if stacked { [x, ty + th + 4, cw, 32] } else { [x + w - cw, y + (h - 32) / 2, cw, 32] };
+    let at = if stacked { [tx, ty + th + 4, cw, 32] } else { [x + w - cw, y + (h - 32) / 2, cw, 32] };
     o.item(n, at, two_lines(&text, &shown), Look::Combo { items }, enabled);
     h
 }

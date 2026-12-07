@@ -1157,10 +1157,14 @@ fn back_destination(hwnd: HWND) -> bool {
             render(hwnd);
         }
     }
-    if let Some(n) = with_state(|st| back.row_id(&st.snap.as_ref()?.cfg.destination_list())).flatten() {
+    focus_destination_row(back);
+    true
+}
+
+fn focus_destination_row(target: DestinationBack) {
+    if let Some(n) = with_state(|st| target.row_id(&st.snap.as_ref()?.cfg.destination_list())).flatten() {
         focus_page_control(n);
     }
-    true
 }
 
 fn destination_default(hwnd: HWND, n: i32, toggle: HWND) {
@@ -1223,15 +1227,29 @@ fn edit_custom_destination(hwnd: HWND, mode: Mode) {
     .flatten() else {
         return;
     };
+    let mut saved_id = None;
     loop {
         let outcome = destination_dialog::run(hwnd, request.clone());
         if !same_modal_page(hwnd, revision) {
             return;
         }
-        let Some(retry) = request.retry(outcome, |form| shell::edit_destinations(|cfg| form.apply(cfg, original.as_ref())).map(drop)) else { break };
+        let Some(retry) = request.retry(outcome, |form| {
+            shell::edit_destinations_quiet(|cfg| {
+                saved_id = Some(form.apply(cfg, original.as_ref())?);
+                Ok(())
+            })
+            .map(drop)
+        }) else {
+            break;
+        };
         request = retry;
     }
     update(hwnd);
+    if mode == Mode::Add
+        && let Some(id) = saved_id
+    {
+        focus_destination_row(DestinationBack::ToSettings(id));
+    }
 }
 
 fn remove_destination(hwnd: HWND) {

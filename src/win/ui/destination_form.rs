@@ -6,11 +6,12 @@ use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_END_ELLIPSIS, DT_PATH_ELLI
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK};
 
 use super::control::{Deco, Item, Kind, Look, Surface};
-use super::page::ASK_W;
+use super::page::{ASK_W, Fit, WRAP, wrap_report};
 use super::paint::{Font, Rect, glyph};
 use super::theme::{self, Role};
 use crate::config::Config;
 use crate::destination::{DestKind, DestinationInfo, ROUTED};
+use crate::pathsafe::printable;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Form {
@@ -33,7 +34,7 @@ impl Form {
         form
     }
 
-    pub(super) fn apply(&self, cfg: &mut Config, dest: Option<&DestinationInfo>) -> Result<(), String> {
+    pub(super) fn apply(&self, cfg: &mut Config, dest: Option<&DestinationInfo>) -> Result<String, String> {
         let id = match dest {
             Some(dest) => {
                 check_original(cfg, dest)?;
@@ -52,7 +53,7 @@ impl Form {
                 }
             }
         }
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -259,8 +260,8 @@ impl Editor {
         Some(form)
     }
 
-    pub(super) fn surface(&self, name_focused: bool) -> Surface {
-        surface(self, name_focused)
+    pub(super) fn surface(&self, name_focused: bool, fit: Fit) -> Surface {
+        surface(self, name_focused, fit)
     }
 }
 
@@ -298,7 +299,7 @@ fn fill(surface: &mut Surface, at: Rect, radius: i32, fill: Role, border: Role) 
     surface.decos.push(Deco::Fill { at, radius, fill, border });
 }
 
-fn surface(editor: &Editor, name_focused: bool) -> Surface {
+fn surface(editor: &Editor, name_focused: bool, fit: Fit) -> Surface {
     let mut s = Surface::default();
     let form = &editor.form;
     let (heading, ok) = match editor.mode {
@@ -344,7 +345,7 @@ fn surface(editor: &Editor, name_focused: bool) -> Surface {
                     &mut s,
                     ids[1],
                     [FOLDER_X, y, path_w, ROW_H],
-                    path.to_string_lossy(),
+                    printable(&path.to_string_lossy()),
                     Font::Body,
                     Role::Text,
                     DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
@@ -362,10 +363,15 @@ fn surface(editor: &Editor, name_focused: bool) -> Surface {
     }
 
     let y = card_y + card_h + 16;
-    if let Some(error) = editor.notice() {
-        text(&mut s, id::STATUS, [PAD, y, WIDTH, 20], error, Font::Caption, Role::Err, LINE);
-    }
-    let foot = y + 28;
+    let status_h = if let Some(error) = editor.notice() {
+        let error = wrap_report(error.to_owned(), WIDTH, Font::Caption, fit);
+        let h = fit(&error, Font::Caption, WIDTH).1.max(20);
+        text(&mut s, id::STATUS, [PAD, y, WIDTH, h], error, Font::Caption, Role::Err, WRAP);
+        h
+    } else {
+        20
+    };
+    let foot = y + status_h + 8;
     s.height = foot + 56;
     s.decos.insert(0, Deco::Fill { at: [0, 0, ASK_W, foot], radius: 0, fill: Role::Bg, border: Role::None });
     fill(&mut s, [0, foot, ASK_W, 56], 0, Role::DialogFoot, Role::None);
@@ -388,6 +394,7 @@ fn picker_button(surface: &mut Surface, id: i32, at: Rect, row: usize, change: b
 mod tests {
     use std::collections::HashSet;
 
+    use super::super::page::tests::fit;
     use super::super::scale;
     use super::*;
 
@@ -408,7 +415,7 @@ mod tests {
     fn rows_are_compact_and_all_cells_center_at_both_dpis() {
         let mut editor = add();
         choose(&mut editor, 0, r"C:\chosen\skills");
-        let surface = editor.surface(false);
+        let surface = editor.surface(false, &fit);
         let [_, top, _, height] = surface
             .decos
             .iter()
@@ -452,7 +459,7 @@ mod tests {
 
     #[test]
     fn name_label_sits_above_the_native_edit() {
-        let surface = add().surface(true);
+        let surface = add().surface(true, &fit);
         let label = item_of(&surface, id::NAME_LABEL);
         let edit = item_of(&surface, id::NAME);
         assert_eq!(label.text, "Name");
@@ -465,7 +472,7 @@ mod tests {
     fn picking_replaces_the_button_label_with_a_path_and_a_named_ellipsis() {
         let mut editor = add();
         let [_, path, pick, dash, toggle] = id::row(0);
-        let empty = editor.surface(false);
+        let empty = editor.surface(false, &fit);
         let button = item_of(&empty, pick);
         assert_eq!(button.text, "Choose folder for Skills");
         assert!(matches!(button.look, Look::Button { glyph: None, .. }));
@@ -474,7 +481,7 @@ mod tests {
         assert!(!empty.items.iter().any(|i| i.id == path || i.id == toggle));
 
         choose(&mut editor, 0, r"C:\chosen\a very long directory name\skills");
-        let chosen = editor.surface(false);
+        let chosen = editor.surface(false, &fit);
         let path = item_of(&chosen, path);
         let button = item_of(&chosen, pick);
         assert_eq!(path.text, r"C:\chosen\a very long directory name\skills");
@@ -487,12 +494,40 @@ mod tests {
     }
 
     #[test]
+    fn custom_destination_escapes_direction_controls_in_displayed_paths_only() {
+        let mut editor = add();
+        editor.set_name("Tools".into());
+        let original = "C:\\chosen\\folder\u{202e}name";
+        choose(&mut editor, 0, original);
+        let s = editor.surface(false, &fit);
+        assert_eq!(item_of(&s, id::row(0)[1]).text, r"C:\chosen\folder\u{202e}name");
+        assert_eq!(editor.saved().unwrap().folders[0], Some(original.into()));
+    }
+
+    #[test]
+    fn custom_destination_wraps_long_errors_without_truncating_them() {
+        let mut editor = add();
+        let short = editor.surface(false, &fit);
+        let failure = "The selected destination folder overlaps another folder. ".repeat(5);
+        let (pick, _) = editor.begin_pick(0).unwrap();
+        assert!(editor.complete_pick(pick, Err(failure.clone())));
+        let long = editor.surface(false, &fit);
+        let status = item_of(&long, id::STATUS);
+        assert_eq!(status.text, failure);
+        assert!(status.at[3] > item_of(&short, id::STATUS).at[3], "the error must have room for more than one line");
+        assert!(status.at[3] >= fit(&failure, Font::Caption, status.at[2]).1);
+        assert!(matches!(status.look, Look::Text { flags, .. } if flags & (DT_SINGLELINE | DT_END_ELLIPSIS) == 0));
+        assert!(long.height > short.height);
+        assert!(item_of(&long, id::OK).at[1] >= status.at[1] + status.at[3]);
+    }
+
+    #[test]
     fn plugins_never_get_a_folder_button_or_a_switch() {
         let mut editor = add();
         choose(&mut editor, 0, r"C:\chosen\skills");
         choose(&mut editor, 1, r"C:\chosen\agents");
         choose(&mut editor, 2, r"C:\chosen\instructions");
-        let surface = editor.surface(false);
+        let surface = editor.surface(false, &fit);
         let [kind, path, pick, dash, toggle] = id::row(3);
         let label = item_of(&surface, kind);
         assert_eq!(label.text, "Plugins");
@@ -513,14 +548,14 @@ mod tests {
             ("  A new destination  ", "Choose at least one destination folder."),
         ] {
             editor.set_name(name.into());
-            let s = editor.surface(false);
+            let s = editor.surface(false, &fit);
             assert_eq!(item_of(&s, id::HEADING).text, "Add custom destination");
             assert_eq!(item_of(&s, id::STATUS).text, reason);
             assert!(!item_of(&s, id::OK).enabled);
             assert!(editor.saved().is_none());
         }
         choose(&mut editor, 2, r"C:\chosen\instructions");
-        let s = editor.surface(false);
+        let s = editor.surface(false, &fit);
         let ok = item_of(&s, id::OK);
         assert_eq!(ok.text, "Add destination");
         assert!(ok.enabled && matches!(ok.look, Look::Button { kind: Kind::Accent, .. }));
@@ -533,13 +568,13 @@ mod tests {
         let initial = Form { name: "Research tools".into(), folders: [Some(r"C:\chosen\skills".into()), None, None], ..Form::default() };
         let mut editor = Editor::new(Request { mode: Mode::Edit, initial, existing_names: vec!["Copilot".into()], error: None });
         editor.set_name("Research Tools".into());
-        let s = editor.surface(false);
+        let s = editor.surface(false, &fit);
         assert_eq!(item_of(&s, id::HEADING).text, "Edit custom destination");
         assert_eq!(item_of(&s, id::OK).text, "Save");
         assert!(item_of(&s, id::OK).enabled);
         assert_eq!(editor.saved().unwrap().name, "Research Tools");
         editor.set_name("COPILOT".into());
-        assert!(!item_of(&editor.surface(false), id::OK).enabled);
+        assert!(!item_of(&editor.surface(false, &fit), id::OK).enabled);
         assert!(editor.saved().is_none());
     }
 
@@ -549,7 +584,7 @@ mod tests {
         editor.set_name("Tools".into());
         assert!(!editor.toggle_kind(1));
         choose(&mut editor, 1, r"C:\chosen\agents");
-        let s = editor.surface(false);
+        let s = editor.surface(false, &fit);
         assert!(s.items.iter().all(|item| !(630..=633).contains(&item.id)));
         assert_eq!(item_of(&s, id::row(1)[4]).look, Look::Toggle { on: false });
         assert_eq!(editor.saved().unwrap().kind_on, [false; 3], "choosing a folder must not opt in");
@@ -600,9 +635,9 @@ mod tests {
         let (pick, _) = editor.begin_pick(0).unwrap();
         assert!(!editor.complete_pick(pick, Ok(None)));
         assert!(!editor.set_name("Tools".into()));
-        assert_eq!(item_of(&editor.surface(false), id::STATUS).text, refusal);
+        assert_eq!(item_of(&editor.surface(false, &fit), id::STATUS).text, refusal);
         assert!(editor.set_name("My tools".into()));
-        assert!(!editor.surface(false).items.iter().any(|item| item.id == id::STATUS));
+        assert!(!editor.surface(false, &fit).items.iter().any(|item| item.id == id::STATUS));
     }
 
     #[test]
@@ -616,10 +651,17 @@ mod tests {
         assert!(request.clone().retry(Outcome::Cancelled, |_| panic!("cancel must not write")).is_none());
         let form =
             Form { name: "Tool share".into(), folders: [Some(r"D:\chosen\skills".into()), Some("not-absolute".into()), None], kind_on: [true, false, false] };
-        let saved = |app: &mut App, request: Request, form: Form| {
-            request.retry(Outcome::Saved(form), |form| app.edit_destinations(|cfg| form.apply(cfg, None)).map(drop))
+        let mut saved_id = None;
+        let mut save_form = |app: &mut App, request: Request, form: Form| {
+            request.retry(Outcome::Saved(form), |form| {
+                app.edit_destinations(|cfg| {
+                    saved_id = Some(form.apply(cfg, None)?);
+                    Ok(())
+                })
+                .map(drop)
+            })
         };
-        let retry = saved(&mut app, request, form.clone()).expect("reopen after a refused folder");
+        let retry = save_form(&mut app, request, form.clone()).expect("reopen after a refused folder");
         assert_eq!(retry.mode, Mode::Add);
         assert_eq!(retry.initial, form);
         assert!(retry.error.as_deref().unwrap().contains("full drive or network share path"));
@@ -627,11 +669,11 @@ mod tests {
 
         let mut fixed = form;
         fixed.folders[1] = Some(r"D:\chosen\agents".into());
-        assert!(saved(&mut app, retry, fixed.clone()).is_none());
+        assert!(save_form(&mut app, retry, fixed.clone()).is_none());
         let order = app.next_order().unwrap();
         let [save] = order.config_saves.as_slice() else { panic!("one edit for the whole form") };
         assert_eq!(save.before, cfg);
-        let custom = save.after.destinations.custom("custom-1").unwrap();
+        let custom = save.after.destinations.custom(&saved_id.unwrap()).unwrap();
         assert_eq!(custom.name, fixed.name);
         assert_eq!(custom.folder(Skills), Some(r"D:\chosen\skills"));
         assert_eq!(custom.folder(Agents), Some(r"D:\chosen\agents"));
@@ -653,7 +695,7 @@ mod tests {
         form.folders[0] = Some(r"D:\new\skills".into());
         form.folders[1] = Some(r"D:\new\agents".into());
         form.kind_on[0] = false;
-        form.apply(&mut cfg, Some(&original)).unwrap();
+        assert_eq!(form.apply(&mut cfg, Some(&original)), Ok(id.clone()));
         let changed = cfg.destinations.custom(&id).unwrap();
         assert_eq!(changed.name, "New name");
         assert_eq!(changed.folder(Skills), Some(r"D:\new\skills"));
@@ -672,7 +714,7 @@ mod tests {
         let (pick, _) = editor.begin_pick(0).unwrap();
         let failure = "Windows could not open the folder picker.";
         assert!(editor.complete_pick(pick, Err(failure.into())));
-        assert_eq!(item_of(&editor.surface(false), id::STATUS).text, failure);
+        assert_eq!(item_of(&editor.surface(false, &fit), id::STATUS).text, failure);
         assert_eq!(editor.saved(), Some(before));
     }
 
@@ -684,7 +726,7 @@ mod tests {
             if chosen {
                 choose(&mut editor, 0, r"C:\chosen\skills");
             }
-            let s = editor.surface(false);
+            let s = editor.surface(false, &fit);
             let ids: HashSet<_> = s.items.iter().map(|item| item.id).collect();
             assert_eq!(ids.len(), s.items.len());
             let tabs: Vec<_> = s.items.iter().filter(|item| item.focusable()).collect();

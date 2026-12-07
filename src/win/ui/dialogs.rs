@@ -120,6 +120,11 @@ pub(super) fn set_active(hwnd: HWND) {
     OPEN.with(|o| o.set(hwnd));
 }
 
+/// The frame and edits use the default action; focused controls keep their own Enter action.
+pub(super) fn default_enter_from(focused_id: Option<i32>, edit_ids: &[i32]) -> bool {
+    focused_id.is_none_or(|n| edit_ids.contains(&n))
+}
+
 pub(super) fn dpi_of(hwnd: HWND) -> u32 {
     match if hwnd.is_null() { 0 } else { unsafe { GetDpiForWindow(hwnd) } } {
         0 => unsafe { GetDpiForSystem() },

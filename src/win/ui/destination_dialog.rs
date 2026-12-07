@@ -8,18 +8,20 @@ use windows_sys::Win32::Graphics::Gdi::{HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_INV
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, DestroyWindow, GetDlgCtrlID, GetDlgItem, HC_ACTION, IsChild, IsWindow, MSG, PM_REMOVE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    CallNextHookEx, DefWindowProcW, DestroyWindow, GetDlgCtrlID, GetDlgItem, HC_ACTION, IsChild, IsWindow, MSG, PM_REMOVE, PostMessageW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_THEMECHANGED,
 };
 
 use super::control::{self, BN_CLICKED};
 use super::destination_form::{Editor, id};
 use super::dialogs::{self, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS};
+use super::paint::{self, Font};
 use super::{shell, text_of, theme};
 use crate::win::folder_pick;
 
-pub use super::destination_form::{Form, Mode, Outcome, Request};
+pub(super) use super::destination_form::{Form, Mode, Outcome, Request};
 
 const CLASS: &str = "TinySkillSyncDestinationDialog";
 
@@ -28,6 +30,7 @@ struct State {
     panel: HWND,
     editor: Editor,
     saved: Option<Form>,
+    quit_tray: Option<HWND>,
 }
 
 thread_local! {
@@ -39,21 +42,28 @@ fn state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|slot| Some(f(slot.try_borrow_mut().ok()?.as_mut().filter(|s| s.hwnd == hwnd)?)))
 }
 
+/// A folder picker can keep this modal open after Cancel. Resume Quit once the modal has closed.
+pub(super) fn defer_quit(hwnd: HWND, tray: HWND) -> bool {
+    state(hwnd, |s| s.quit_tray = Some(tray)).is_some()
+}
+
 /// Run on the UI thread outside any window or shell state borrow. An already open modal is brought forward instead.
-pub fn run(owner: HWND, request: Request) -> Outcome {
+pub(super) fn run(owner: HWND, request: Request) -> Outcome {
     let active = dialogs::active();
     if !active.is_null() {
         unsafe { SetForegroundWindow(active) };
         return Outcome::Cancelled;
     }
     let editor = Editor::new(request);
-    let Some((hwnd, panel)) = dialogs::make_frame(owner, CLASS, Some(window_proc), editor.surface(false).height) else { return Outcome::Cancelled };
+    let dpi = dialogs::dpi_of(owner);
+    let height = editor.surface(false, &|t, f, w| paint::measure(t, f, w, dpi)).height;
+    let Some((hwnd, panel)) = dialogs::make_frame(owner, CLASS, Some(window_proc), height) else { return Outcome::Cancelled };
     let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(default_enter), null_mut(), GetCurrentThreadId()) };
     if hook.is_null() {
         unsafe { DestroyWindow(hwnd) };
         return Outcome::Cancelled;
     }
-    STATE.with(|slot| *slot.borrow_mut() = Some(State { hwnd, panel, editor, saved: None }));
+    STATE.with(|slot| *slot.borrow_mut() = Some(State { hwnd, panel, editor, saved: None, quit_tray: None }));
     dialogs::set_active(hwnd);
     draw(hwnd);
     let name = control::child(panel, id::NAME);
@@ -81,9 +91,13 @@ pub fn run(owner: HWND, request: Request) -> Outcome {
     }
     dialogs::set_active(null_mut());
     dialogs::release_edit_brush();
-    let saved = STATE.with(|slot| slot.borrow_mut().take().and_then(|s| s.saved));
+    let state = STATE.with(|slot| slot.borrow_mut().take());
     if let Some(owner) = disabled_owner {
         owner.foreground();
+    }
+    let Some(State { saved, quit_tray, .. }) = state else { return Outcome::Cancelled };
+    if let Some(tray) = quit_tray {
+        unsafe { PostMessageW(tray, WM_COMMAND, shell::CMD_QUIT, 0) };
     }
     saved.map_or(Outcome::Cancelled, Outcome::Saved)
 }
@@ -112,8 +126,11 @@ impl DisabledOwner {
     }
 }
 
-// Existing custom buttons handle Enter themselves. In this modal Enter is always the default action;
-// Space still activates the focused button. The native folder picker's window is not a child of this frame.
+fn enter_command(focused_id: Option<i32>) -> Option<i32> {
+    dialogs::default_enter_from(focused_id, &[id::NAME]).then_some(id::OK)
+}
+
+// Buttons and switches handle their own Enter. The native folder picker's window is not a child of this frame.
 unsafe extern "system" fn default_enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wp == PM_REMOVE as usize {
         let msg = unsafe { &mut *(lp as *mut MSG) };
@@ -123,10 +140,11 @@ unsafe extern "system" fn default_enter(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             && !hwnd.is_null()
             && unsafe { GetFocus() } == msg.hwnd
             && (msg.hwnd == hwnd || unsafe { IsChild(hwnd, msg.hwnd) } != 0)
+            && let Some(command) = enter_command((msg.hwnd != hwnd).then(|| unsafe { GetDlgCtrlID(msg.hwnd) }))
         {
             msg.hwnd = hwnd;
             msg.message = WM_COMMAND;
-            msg.wParam = id::OK as WPARAM;
+            msg.wParam = command as WPARAM;
             msg.lParam = 0;
         }
     }
@@ -138,12 +156,14 @@ fn draw(hwnd: HWND) {
         return;
     }
     let focus = unsafe { GetFocus() };
+    let dpi = dialogs::dpi_of(hwnd);
+    let fit = |t: &str, f: Font, w: i32| paint::measure(t, f, w, dpi);
     if let Some((panel, Some(surface))) = state(hwnd, |s| {
         let name_focused = !focus.is_null() && unsafe { GetDlgItem(s.panel, id::NAME) } == focus;
-        let surface = (s.saved.is_none() && !s.editor.cancelled()).then(|| s.editor.surface(name_focused));
+        let surface = (s.saved.is_none() && !s.editor.cancelled()).then(|| s.editor.surface(name_focused, &fit));
         (s.panel, surface)
     }) {
-        dialogs::fit_frame(hwnd, surface.height, dialogs::dpi_of(hwnd));
+        dialogs::fit_frame(hwnd, surface.height, dpi);
         control::set(panel, surface);
         control::reveal(panel, unsafe { GetFocus() });
     }
@@ -232,4 +252,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         _ => return unsafe { DefWindowProcW(hwnd, message, wp, lp) },
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_enter_defaults_only_from_frame_or_name() {
+        assert_eq!(enter_command(None), Some(id::OK));
+        assert_eq!(enter_command(Some(id::NAME)), Some(id::OK));
+        let [_, _, picker, _, switch] = id::row(0);
+        for focused in [id::CANCEL, picker, switch, id::OK] {
+            assert_eq!(enter_command(Some(focused)), None, "control {focused} handles Enter itself");
+        }
+    }
 }

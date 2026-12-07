@@ -291,11 +291,7 @@ pub(super) fn close_active() {
     }
 }
 
-/// Choose a folder on the calling UI thread. Cancel is distinct from a Windows error.
-pub fn choose(owner: HWND, title: &str) -> Result<Option<PathBuf>, String> {
-    choose_while(owner, title, || true)
-}
-
+/// Choose a folder on the UI thread, keeping Cancel distinct from a Windows error.
 /// The owner may have been cancelled if COM pumped messages during setup, before Close was available.
 pub(super) fn choose_while(owner: HWND, title: &str, still_open: impl FnOnce() -> bool) -> Result<Option<PathBuf>, String> {
     if ACTIVE.with(Cell::get).is_some() {

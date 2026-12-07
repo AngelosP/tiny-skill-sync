@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::page::{self, Note};
-use super::{bench, dialogs, github_auth_wizard, register_class, sentence, tray, trim_memory, window};
+use super::{bench, destination_dialog, dialogs, github_auth_wizard, register_class, sentence, tray, trim_memory, window};
 use crate::app::{
     App, Done, Job, Order, SettingsSource, Shown, SignInCandidate, SignInCompletion, SignInRecheck, SignInTarget, SignInUi, SignInUiFacts, SourceDraft,
     UpdateState, after_sign_in, perform_with_updates, shown_sign_in_key,
@@ -748,11 +748,20 @@ pub fn edit_destinations(change: impl FnOnce(&mut Config) -> Result<(), String>)
     settings_edit(|s| s.app.edit_destinations(change))
 }
 
+/// The modal keeps and shows refusals itself; do not also leave them on the main window.
+pub(super) fn edit_destinations_quiet(change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<bool, String> {
+    settings_edit_quiet(|s| s.app.edit_destinations(change))
+}
+
 pub fn edit_source_destination(source: &str, dest: &str, edit: crate::app::SourceRouteEdit) -> Result<bool, String> {
     settings_edit(|s| s.app.edit_source_destination(source, dest, edit))
 }
 
 fn settings_edit(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Result<bool, String> {
+    settings_edit_quiet(edit).inspect_err(|why| tell(sentence(why)))
+}
+
+fn settings_edit_quiet(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Result<bool, String> {
     let result = with_shell(|s| {
         if s.cfg_error || !s.app.settings_initialized() || s.app.portable_probe_pending() {
             return Err("Settings are unavailable or still being checked. Try again after they load.".to_string());
@@ -768,9 +777,8 @@ fn settings_edit(edit: impl FnOnce(&mut Shell) -> Result<bool, String>) -> Resul
         Ok(changed)
     })
     .unwrap_or_else(|| Err("The app is busy. Try again.".into()));
-    match &result {
-        Err(why) => tell(sentence(why)),
-        Ok(_) => kick(),
+    if result.is_ok() {
+        kick();
     }
     result
 }
@@ -1388,11 +1396,16 @@ fn on_command(hwnd: HWND, id: usize) {
         CMD_CHECK => {
             want(Job::Check(None), ActionOrigin::TraySyncNow);
         }
-        // The question is answered "cancel" first; then quitting is asked for again.
-        CMD_QUIT if !ask.is_null() => unsafe {
-            PostMessageW(ask, WM_COMMAND, IDCANCEL as usize, 0);
-            PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0);
-        },
+        // Let the destination dialog resume Quit after its native picker returns, even if Close fails.
+        CMD_QUIT if !ask.is_null() => {
+            let deferred = destination_dialog::defer_quit(ask, hwnd);
+            unsafe {
+                PostMessageW(ask, WM_COMMAND, IDCANCEL as usize, 0);
+                if !deferred {
+                    PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0);
+                }
+            }
+        }
         CMD_QUIT if shutdown(true) => unsafe {
             DestroyWindow(hwnd);
         },

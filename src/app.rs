@@ -2758,6 +2758,30 @@ mod tests {
     }
 
     #[test]
+    fn destination_route_on_and_custom_add_save_without_a_check() {
+        use crate::destination::CODEX;
+        let cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        let mut app = App::new(cfg, "unused".into());
+        app.queue.clear();
+        let finish_save = |app: &mut App| {
+            let order = app.next_order().unwrap();
+            let [save] = order.config_saves.as_slice() else { panic!("one settings save") };
+            let mut done = app_update_done(order.job, app.update_generation, Ok(Answer::Planned));
+            done.config_saves.push(save.clone().outcome(Ok(())));
+            app.finish(done, 10);
+            assert!(app.queued().is_empty(), "saving a destination edit must not start a check");
+        };
+
+        assert_eq!(app.edit_source_destination("s", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
+        finish_save(&mut app);
+        assert_eq!(app.cfg().find_source("s").unwrap().destinations[CODEX].skills, Some(true));
+
+        assert_eq!(app.edit_destinations(|cfg| cfg.add_custom_destination("Team").map(drop)), Ok(true));
+        finish_save(&mut app);
+        assert!(app.cfg().destination_list().iter().any(|dest| dest.name == "Team"));
+    }
+
+    #[test]
     fn queued_and_running_checks_refuse_destination_edits() {
         let cfg = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
         let mut app = App::new(cfg.clone(), "unused".into());

@@ -731,6 +731,28 @@ fn a_location_already_set_up_is_refused_without_saving() {
 }
 
 #[test]
+fn destination_edit_saves_settings_file_without_renaming_lanes() {
+    use tiny_skill_sync::app::SourceRouteEdit;
+    use tiny_skill_sync::destination::CODEX;
+    let mut s = Setup::fresh("app-destination-save");
+    let initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+
+    assert_eq!(app.edit_source_destination("fx", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
+    assert_eq!(run_next(&mut app, &mut s.engine, T0).0, Job::Plan);
+    let saved = Config::load_sources(&file).unwrap();
+    let source = saved.find_source("fx").unwrap();
+    assert_eq!(source.destinations[CODEX].skills, Some(true));
+    assert_eq!(source.lanes, initial.find_source("fx").unwrap().lanes);
+    assert_eq!(&saved, app.cfg());
+    assert!(app.queued().is_empty());
+}
+
+#[test]
 fn draft_destination_choice_is_kept_through_repreview_and_saved_only_on_add() {
     use tiny_skill_sync::app::SourceRouteEdit;
     use tiny_skill_sync::destination::CODEX;

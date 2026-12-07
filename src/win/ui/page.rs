@@ -52,7 +52,7 @@ const PAD_TOP: i32 = 18;
 const GAP: i32 = 12;
 const CARD_ROW_H: i32 = 56;
 const ONE_LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
+pub(super) const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
 const COMBO_W: i32 = 180;
 const TOGGLE_W: i32 = 92;
 /// A row of a list, the height between the lines that separate it from its neighbours: what it shows is centred in it.
@@ -2048,7 +2048,7 @@ fn app_report(o: &mut Out, p: &SettingsPage, x: i32, top: i32, cw: i32) -> i32 {
 
 /// DrawText with word wrapping can ask for more width than the card if, for example, an error names a long path.
 /// Only break such words; keep the worker's line breaks and every character of its message.
-fn wrap_report(text: String, width: i32, font: Font, fit: Fit) -> String {
+pub(super) fn wrap_report(text: String, width: i32, font: Font, fit: Fit) -> String {
     if fit(&text, font, width).0 <= width {
         return text;
     }
@@ -3229,9 +3229,10 @@ pub(super) mod tests {
             assert_unique_ids(&s);
             assert!(s.items.iter().all(|i| ![438, id::DEST_FOLDERS, id::REMOVE_DESTINATION].contains(&i.id)));
             assert!(matches!(item(&s, id::DEST_KIND).look, Look::Toggle { on: false }));
+            assert_eq!(item(&s, id::DEST_KIND).text, "Default sync for Skills: Off");
             for (i, name) in ["Agents", "Instructions", "Plugins"].into_iter().enumerate() {
                 let plain = item(&s, id::DEST_KIND + 1 + i as i32);
-                assert_eq!(plain.text, format!("{name} — Not available"));
+                assert_eq!(plain.text, format!("{name} — not available"));
                 assert!(!plain.focusable());
                 assert_eq!(destination_default_edit(plain.id, true, codex), None);
             }
@@ -3244,7 +3245,7 @@ pub(super) mod tests {
             assert_eq!(item(&s, id::DEST_FOLDERS).text, "Folders…");
             assert_eq!(item(&s, id::REMOVE_DESTINATION).text, "Remove destination");
             let plugin = item(&s, id::DEST_KIND + 3);
-            assert_eq!(plugin.text, "Plugins — Requires an app installer");
+            assert_eq!(plugin.text, "Plugins — requires an app installer");
             assert!(!plugin.focusable());
             assert_eq!(destination_default_edit(plugin.id, true, custom), None);
         }
@@ -3325,7 +3326,18 @@ pub(super) mod tests {
             assert_unique_ids(&open);
             assert_eq!(item(&open, id::DESTINATIONS_COUNT).text, "2 destinations in use");
             let copilot = item(&open, id::SOURCE_DEST_ROW);
-            assert!(copilot.text.contains("Follows the type switches"));
+            let intro = item(&open, id::DESTINATIONS_TEXT);
+            assert_eq!(intro.text, "Copilot follows the type switches below.");
+            assert!(intro.at[1] + intro.at[3] < copilot.at[1]);
+            let heading_y = item(&open, id::DESTINATIONS_CARD).at[1];
+            let row_end = copilot.at[1] + copilot.at[3];
+            assert!(
+                open.decos.iter().any(|deco| matches!(deco,
+                    Deco::Fill { at: [_, top, _, h], border: Role::CardBorder, .. } if *top <= heading_y && *top + *h >= row_end
+                )),
+                "the intro and rows share one card"
+            );
+            assert!(!copilot.text.contains("Follows the type switches"));
             assert!(!copilot.focusable());
             let codex = item(&open, id::SOURCE_DEST_ROW + 2);
             assert_eq!(codex.text, "Codex\nNot used for this source\nFollows Settings");
@@ -3357,6 +3369,18 @@ pub(super) mod tests {
         assert_unique_ids(&off);
         assert_eq!(item(&off, id::SOURCE_DEST_HEADING).text, "Codex");
         assert!(off.items.iter().all(|i| i.id != 451));
+        let intro = item(&off, id::SOURCE_DEST_TEXT);
+        let last = item(&off, id::SOURCE_DEST_KIND + 3);
+        let rows = intro.at[1] + intro.at[3]..last.at[1] + last.at[3];
+        let icons = off
+            .decos
+            .iter()
+            .filter_map(|deco| match deco {
+                Deco::Glyph { at, ch, .. } if rows.contains(&at[1]) => Some(*ch),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(icons, KINDS.map(kind_glyph));
         assert!(item(&off, id::SOURCE_DEST_KIND).enabled, "no master switch gates the choice");
         let n = id::SOURCE_DEST_RESET;
         assert!(!item(&off, n).enabled);
