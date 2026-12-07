@@ -243,6 +243,22 @@ fn resolving_one_copy_of_a_file_changes_only_that_copy() {
 }
 
 #[test]
+fn a_name_that_cannot_be_a_file_is_not_called_a_skill_name() {
+    let r = rig("files-bad-name", &[Agents, Skills], &[Agents]);
+    let (agents, skills) = (r.lane(Agents), r.lane(Skills));
+    let mut engine = r.engine;
+    let cancel = cancel_flag();
+
+    for (lane, noun) in [(&agents, "file"), (&skills, "skill")] {
+        let diff = engine.diff_at(&r.cfg, &r.team, lane, "a/b", &cancel).unwrap_err().to_string();
+        let preview = engine.preview_at(&r.cfg, &r.team, lane, "a/b", &cancel).unwrap_err().to_string();
+        for said in [diff, preview] {
+            assert!(said.starts_with(&format!("'a/b' is not a {noun} name")), "{lane}: {said}");
+        }
+    }
+}
+
+#[test]
 fn keeping_one_copy_of_a_file_as_mine_does_not_make_the_other_mine() {
     let mut r = rig("files-keep", &[Agents], &[Agents]);
     r.sync();

@@ -382,7 +382,8 @@ old problem never blocks an unrelated edit. `set_custom_folder` already refuses 
 on its own; the clashes need the call. Every text starts with a word, never a path, because the window and `tss`
 capitalise the first letter, and names its type (`The Agents folder overlaps the Copilot agents folder.`, `The Skills
 folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the one that holds the files already
-delivered from source 'x' (they are in ...): choose that folder again`).
+delivered from source 'x'. Choose the folder they are in: PATH`). A full path always comes last, because the window
+cuts a long sentence at its end.
 
 In the app, the worker makes this list when the app starts, when the window shows Settings or a destination page
 (`App::list_destinations`), after a settings save is answered (saved, failed or refused), and after a settings reload

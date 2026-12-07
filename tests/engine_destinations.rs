@@ -587,9 +587,21 @@ fn a_link_to_another_destinations_folder_is_the_same_folder() {
 fn a_path_too_long_for_one_destination_rejects_the_skill_only_there() {
     let mut s = Setup::fresh("long-path");
     s.cfg = with_destinations(&["claude", "codex"]);
-    let long_name = format!("references/{}.md", "x".repeat(110));
+    // Sized from where this run's folders are, so the test holds however long the test folder's own path is: the
+    // file fits the longest of Copilot's and Claude Code's by a few characters, and Codex's folder is deeper than that.
+    let chars = |p: &Path| p.to_string_lossy().chars().count();
+    let claude = s.w.claude_skills();
+    let widest =
+        [(chars(&s.w.skills), chars(&s.w.paths().work_dir())), (chars(&claude), chars(&tiny_skill_sync::destination::skill_work_dir(&claude, "claude")))]
+            .iter()
+            .map(|(root, work)| (*root).max(work + 30))
+            .max()
+            .unwrap();
+    assert!(widest < 215, "the test folder's path is too long for this test ({widest})");
+    let long_name = format!("references/{}.md", "x".repeat(230 - widest));
     s.remote.put(REPO, &format!("skills/alpha/{long_name}"), "deep\n");
-    let deep = s.w.codex_skills().join("d".repeat(70)).join("skills");
+    let codex = s.w.codex_skills();
+    let deep = codex.join("d".repeat((widest + 25).saturating_sub(chars(&codex) + 47).max(1))).join("skills");
     let mut engine = engine_with_roots(&s, s.w.claude_skills(), deep.clone());
 
     let report = sync_all(&mut engine, &s.cfg);
