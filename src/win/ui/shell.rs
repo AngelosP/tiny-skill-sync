@@ -459,6 +459,7 @@ impl Shell {
                     settings_checked: false,
                     update: None,
                     seen: None,
+                    destinations: None,
                 };
                 self.on_done(failed);
             }
@@ -662,6 +663,8 @@ const CFG_UNREADABLE: &str = "Settings cannot be read; see Activity";
 pub struct Snapshot {
     pub now: UnixSecs,
     pub cfg: Config,
+    /// The destinations as Settings shows them, with the folders and problems the worker found last.
+    pub destinations: Vec<crate::destination::DestinationInfo>,
     /// One per source, as the list and a source's page show it.
     pub sources: Vec<SourceView>,
     pub draft: Option<SourceDraft>,
@@ -682,6 +685,7 @@ pub fn snapshot() -> Option<Snapshot> {
         Snapshot {
             now,
             cfg: s.app.cfg().clone(),
+            destinations: s.app.destination_list(),
             sources,
             draft: s.app.draft().cloned(),
             skills_dir: s.app.skills_dir().clone(),
@@ -754,9 +758,14 @@ pub fn edit_destinations(change: impl FnOnce(&mut Config) -> Result<(), String>)
     settings_edit(|s| s.app.edit_destinations(change))
 }
 
+/// An edit of the destination `change` returns; the worker refuses it when it gives that destination a problem.
+pub fn edit_destination(change: impl FnOnce(&mut Config) -> Result<String, String>) -> Result<bool, String> {
+    settings_edit(|s| s.app.edit_destination(change))
+}
+
 /// The modal keeps and shows refusals itself; do not also leave them on the main window.
-pub(super) fn edit_destinations_quiet(change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<bool, String> {
-    settings_edit_quiet(|s| s.app.edit_destinations(change))
+pub(super) fn edit_destination_quiet(change: impl FnOnce(&mut Config) -> Result<String, String>) -> Result<bool, String> {
+    settings_edit_quiet(|s| s.app.edit_destination(change))
 }
 
 pub fn edit_source_destination(source: &str, dest: &str, edit: crate::app::SourceRouteEdit) -> Result<bool, String> {
@@ -963,6 +972,12 @@ pub fn reload_settings() {
         s.feedback = None;
         s.app.request_settings_reload();
     });
+    kick();
+}
+
+/// Settings or a destination's page is shown: the worker lists the destinations' folders and problems again.
+pub fn list_destinations() {
+    with_shell(|s| s.app.list_destinations());
     kick();
 }
 

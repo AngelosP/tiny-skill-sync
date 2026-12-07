@@ -59,8 +59,8 @@ pub struct DestinationDefaultEdit {
 }
 
 impl DestinationDefaultEdit {
-    pub fn apply(self, cfg: &mut Config) -> Result<(), String> {
-        cfg.set_destination_default(&self.dest, self.kind, Some(self.on))
+    pub fn apply(self, cfg: &mut Config) -> Result<String, String> {
+        cfg.set_destination_default(&self.dest, self.kind, Some(self.on)).map(|()| self.dest)
     }
 }
 
@@ -214,8 +214,10 @@ fn list_rows<'a>(o: &mut Out, [x, mut y, cw]: [i32; 3], rows: impl Iterator<Item
         let name = printable(&row.dest.name);
         let custom = row.dest.kind == DestKind::Custom;
         let chip = if custom { " (Custom)" } else { "" };
-        let text = format!("{name}{chip}\n{}\n{}", row.description, row.status);
-        let look = Look::DestinationRow { destination_id: row.dest.id.clone(), custom, overridden: row.overridden };
+        // A problem takes the caption's place; the row keeps the height of the caption it replaces.
+        let caption = row.dest.problem.as_deref().map_or(Cow::Borrowed(row.description.as_str()), printable);
+        let text = format!("{name}{chip}\n{caption}\n{}", row.status);
+        let look = Look::DestinationRow { destination_id: row.dest.id.clone(), custom, overridden: row.overridden, problem: row.dest.problem.is_some() };
         o.item(n, at, text, look, row.interactive);
         if row.interactive {
             o.s.row_bands.push(RowBand { at, round: (if i == 0 && round_top { 5 } else { 0 }, if rows.peek().is_none() { 5 } else { 0 }) });
@@ -280,7 +282,14 @@ pub fn destination_page(dest: &DestinationInfo, w: i32, fit: Fit) -> Surface {
     o.button(back(id::DEST_BACK), x, y, 28);
     let y = y + 32;
     o.label(id::DEST_HEADING, [x, y, cw, 28], printable(&dest.name), Font::Title, Role::Text);
-    let y = y + 28;
+    let mut y = y + 28;
+    if let Some(why) = &dest.problem {
+        let mark = o.s.decos.len();
+        o.glyph([x + 16, y + 12, 16, 20], glyph::WARN, 16, Role::Warn);
+        let bottom = y + 12 + o.para(id::DEST_PROBLEM, [x + 44, y + 12, cw - 60], printable(why), Font::Body, Role::Text) + 12;
+        o.s.decos.insert(mark, Deco::Fill { at: [x, y, cw, bottom - y], radius: 6, fill: Role::WarnBg, border: Role::CardBorder });
+        y = bottom + GAP;
+    }
     if dest.kind == DestKind::Copilot {
         let h = o.para(id::DEST_TEXT, [x, y, cw], "Copilot receives every type turned on under What to sync.", Font::Body, Role::Text2);
         return o.done(y + h + 16);
@@ -298,6 +307,13 @@ pub fn destination_page(dest: &DestinationInfo, w: i32, fit: Fit) -> Surface {
         };
     }
     if dest.kind != DestKind::Custom {
+        let folders = dest.types.iter().filter(|ty| ty.supported).filter_map(|ty| Some(format!("{}: {}", ty.kind.heading(), printable(ty.folder.as_deref()?))));
+        let folders = folders.collect::<Vec<_>>().join("\n");
+        if !folders.is_empty() {
+            o.fill([tx, y, tw, 1], 0, Role::Divider, Role::None);
+            let folders = wrap_report(folders, tw, Font::Caption, o.fit);
+            y += 12 + o.para(id::DEST_FOLDERS_TEXT, [tx, y + 12, tw], folders, Font::Caption, Role::Text2) + 4;
+        }
         o.card(mark, [x, top, cw, y + 8 - top]);
         return o.done(y + 24);
     }

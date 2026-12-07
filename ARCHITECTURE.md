@@ -384,6 +384,21 @@ capitalise the first letter, and names its type (`The Agents folder overlaps the
 folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the one that holds the files already
 delivered from source 'x' (they are in ...): choose that folder again`).
 
+In the app, the worker makes this list when the settings load, after it performs a settings save, and when the window
+opens Settings or a destination page (`App::list_destinations`), never in a poll or a scheduled update: `next_order`
+sets `Order::list_destinations` only for other jobs, and a request that waits behind a poll gets a `Plan` of its own.
+The list comes back in `Done::destinations`; `App::destination_list` lays its problems and resolved folders over
+`Config::destination_list` only while the destination IDs are the same, and otherwise shows the plain list. A row with a
+problem shows the sentence on its second line in the warning ink (the row keeps its height), and the destination's page
+heads it with a notice; the pages of Claude Code and Codex show their resolved Skills folder. A destination edit
+carries the ID it changes (`ConfigSave::dest`), and the worker calls `check_destination_change` before it saves: a
+refusal saves nothing and goes back through the usual failed-save path (the settings are reverted and the user reads
+"Settings could not be saved: ..."). Removing a destination carries no ID and is never checked. After any settings save
+lands, every enabled lane (Plugins aside) that now reaches a non-Copilot destination it did not reach before is checked
+(`Job::check_lane`), so turning a destination on, a per-source On or a Reset to a default that is on delivers at once;
+adding, renaming, removing, moving a folder and turning off check nothing. Giving a type its first folder on a
+destination that is already on counts as reaching it.
+
 **Per-copy addressing.** Each lane report and each look at the disk has one entry per destination copy
 (`RepoReport::copies` holds `CopyReport`s, `VerifyReport::copies` holds `CopyVerify`s: destination ID, name and
 outcome or rows). Choosing on a copy is addressed by

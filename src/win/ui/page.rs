@@ -152,6 +152,8 @@ pub mod id {
     pub const SOURCE_DEST_KIND: i32 = 452;
     pub const DESTINATIONS_COUNT: i32 = 456;
     pub const REMOVE_DESTINATION: i32 = 457;
+    /// Why a destination cannot be used, on its page.
+    pub const DEST_PROBLEM: i32 = 458;
     pub const SECTION_WHAT: i32 = 470;
     pub const SECTION_KIND: i32 = 471;
     pub const SECTION_NEVER: i32 = 475;
@@ -3338,11 +3340,58 @@ pub(super) mod tests {
         expected.set_destination_default("codex", SourceKind::Skills, Some(true)).unwrap();
         let mut app = App::new(cfg.clone(), "unused".into());
         let edit = destination_default_edit(id::DEST_KIND, true, codex).unwrap();
-        assert_eq!(app.edit_destinations(|cfg| edit.apply(cfg)), Ok(true));
+        assert_eq!(app.edit_destination(|cfg| edit.apply(cfg)), Ok(true));
         let order = app.next_order().unwrap();
         let [saved] = order.config_saves.as_slice() else { panic!("one settings edit") };
         assert_eq!(saved.before, cfg);
         assert_eq!(saved.after, expected);
+    }
+
+    #[test]
+    fn a_destination_problem_takes_the_second_line_of_its_row_and_heads_its_page() {
+        use crate::config::Paths;
+        let base = std::env::var_os("TSS_TEST_ROOT").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = base.join(format!("tss-page-problem-{}", crate::fsx::unique_suffix()));
+        let skills = base.join("skills");
+        for dir in [base.join("home"), skills.join("codex"), base.join("claude"), base.join("agents"), base.join("instructions")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let paths = Paths::new(base.join("home"), skills.clone())
+            .with_file_roots(base.join("agents"), base.join("instructions"))
+            .with_skill_roots(base.join("claude"), skills.join("codex"));
+        let cfg = Config::default();
+        let found = crate::engine::destination_list(&paths, &cfg);
+        std::fs::remove_dir_all(&base).unwrap();
+        let n = found.iter().position(|d| d.id == crate::destination::CODEX).unwrap();
+        let why = found[n].problem.clone().expect("a Codex folder inside the Copilot skills folder is a problem");
+        assert!(why.starts_with("The ") && why.contains("overlaps"), "{why}");
+        assert_eq!(found.iter().filter(|d| d.problem.is_some()).count(), 1, "{found:?}");
+        let claude = found.iter().find(|d| d.id == crate::destination::CLAUDE).unwrap();
+        let claude_folder = base.join("claude").display().to_string();
+        assert_eq!(claude.types[0].folder.as_deref(), Some(claude_folder.as_str()));
+
+        let input = settings(Ok(&Startup::Off));
+        for w in [344, 900] {
+            let plain = settings_page_with_destinations(&input, &cfg.destination_list(), w, &fit);
+            let s = settings_page_with_destinations(&input, &found, w, &fit);
+            fits_in(&s, w);
+            let (row, before) = (item(&s, destination_row_id(n).unwrap()), item(&plain, destination_row_id(n).unwrap()));
+            assert_eq!(row.text, format!("Codex\n{why}\nOff by default"));
+            assert!(matches!(row.look, Look::DestinationRow { problem: true, .. }));
+            assert_eq!(row.at, before.at, "the problem keeps the row's place and height");
+            assert_eq!(s.height, plain.height);
+            assert!(matches!(item(&s, destination_row_id(0).unwrap()).look, Look::DestinationRow { problem: false, .. }));
+
+            let page = destination_page(&found[n], w, &fit);
+            fits_in(&page, w);
+            assert_unique_ids(&page);
+            assert_eq!(item(&page, id::DEST_PROBLEM).text, why);
+            assert!(item(&page, id::DEST_PROBLEM).at[1] < item(&page, id::DEST_TEXT).at[1]);
+            let page = destination_page(claude, w, &fit);
+            fits_in(&page, w);
+            assert!(page.items.iter().all(|i| i.id != id::DEST_PROBLEM));
+            assert!(item(&page, id::DEST_FOLDERS_TEXT).text.replace('\n', "").contains(&format!("Skills: {claude_folder}")));
+        }
     }
 
     #[test]
