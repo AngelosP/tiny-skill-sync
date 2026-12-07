@@ -763,6 +763,129 @@ fn portable_settings_keep_destination_choices_in_the_companions_only() {
     assert_eq!(sources["sources"][0]["destinations"]["claude"]["skills"], true);
 }
 
+fn read_in(root: &Path, file: &str) -> String {
+    std::fs::read_to_string(root.join(file)).unwrap()
+}
+
+#[test]
+fn a_check_fills_each_destination_and_one_edited_copy_is_settled_on_its_own() {
+    let host = TestHost::new("cli-fan-out");
+    let (claude, codex) = (host.world.claude_skills(), host.world.codex_skills());
+    expect(&tss(&host, "destination claude default skills=on"), 0, &["Saved."]);
+    expect(&tss(&host, "destination codex default skills=on"), 0, &["Saved."]);
+
+    let ran = tss(&host, "check");
+    expect(&ran, 0, &["[fx]: Up to date", "[fx] in Claude Code [claude]: Up to date", "[fx] in Codex [codex]: Up to date", "Installed alpha"]);
+    for root in [&host.world.skills, &claude, &codex] {
+        assert_eq!(read_in(root, "alpha/SKILL.md"), read_in(&host.world.skills, "alpha/SKILL.md"), "{}", root.display());
+    }
+
+    // Codex alone is edited, and upstream then changes the same skill.
+    std::fs::write(codex.join("alpha").join("SKILL.md"), "mine, in Codex\n").unwrap();
+    host.remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V2);
+    let ran = tss(&host, "check");
+    expect(
+        &ran,
+        1,
+        &[
+            "[fx] in Codex [codex]: Needs attention (1)",
+            "! alpha: Update held: edited locally",
+            "tss resolve fx alpha replace --destination codex",
+            "tss resolve fx alpha keep --destination codex",
+        ],
+    );
+    assert!(!ran.out.contains("in Claude Code [claude]: Needs"), "the Claude Code copy is healthy:\n{ran:?}");
+    assert_eq!(read_in(&host.world.skills, "alpha/SKILL.md"), ALPHA_V2);
+    assert_eq!(read_in(&claude, "alpha/SKILL.md"), ALPHA_V2);
+    assert_eq!(read_in(&codex, "alpha/SKILL.md"), "mine, in Codex\n");
+
+    // Status reads only the disk, and says the same about the same copy.
+    host.remote.reset();
+    let ran = tss(&host, "status");
+    expect(&ran, 1, &["[fx] in Codex [codex]: Needs attention (1)", "tss resolve fx alpha replace --destination codex"]);
+    assert!(!ran.out.contains("in Claude Code [claude]: Needs"), "{ran:?}");
+    assert!(host.remote.log().is_empty(), "status asked GitHub: {:?}", host.remote.log());
+
+    // Settling Codex's copy replaces Codex's copy only; the others are not touched.
+    let (copilot_before, claude_before) = (host.world.skills_snapshot(), std::fs::read(claude.join("alpha").join("SKILL.md")).unwrap());
+    expect(&tss(&host, "resolve fx alpha replace --destination codex"), 0, &["Backup: "]);
+    assert_eq!(read_in(&codex, "alpha/SKILL.md"), ALPHA_V2);
+    assert_eq!(host.world.skills_snapshot(), copilot_before, "the Copilot copy is not touched");
+    assert_eq!(std::fs::read(claude.join("alpha").join("SKILL.md")).unwrap(), claude_before, "the Claude Code copy is not touched");
+    expect(&tss(&host, "check"), 0, &["in Codex [codex]: Up to date"]);
+}
+
+#[test]
+fn keeping_a_skill_in_one_destination_leaves_the_other_copies_managed() {
+    let host = TestHost::new("cli-keep-one-copy");
+    let (claude, codex) = (host.world.claude_skills(), host.world.codex_skills());
+    expect(&tss(&host, "destination claude default skills=on"), 0, &[]);
+    expect(&tss(&host, "destination codex default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &[]);
+
+    expect(&tss(&host, "resolve fx alpha keep --destination codex"), 0, &[]);
+    host.remote.put(REPO, "skills/alpha/SKILL.md", ALPHA_V2);
+    expect(&tss(&host, "check"), 0, &[]);
+    assert_eq!(read_in(&host.world.skills, "alpha/SKILL.md"), ALPHA_V2);
+    assert_eq!(read_in(&claude, "alpha/SKILL.md"), ALPHA_V2);
+    assert_ne!(read_in(&codex, "alpha/SKILL.md"), ALPHA_V2, "the copy kept as yours is never updated");
+
+    // A name is checked against the destination it is meant for.
+    expect(&tss(&host, "resolve fx alpha manage --destination claude"), 3, &["not kept as yours"]);
+    expect(&tss(&host, "resolve fx alpha manage"), 3, &["not kept as yours"]);
+    expect(&tss(&host, "resolve fx alpha manage --destination codex"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &[]);
+    assert_eq!(read_in(&codex, "alpha/SKILL.md"), ALPHA_V2);
+}
+
+#[test]
+fn an_empty_listing_is_confirmed_for_one_destination_at_a_time() {
+    let host = TestHost::new("cli-delete-all-per-destination");
+    let codex = host.world.codex_skills();
+    expect(&tss(&host, "destination codex default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &["Installed alpha"]);
+    for skill in ["alpha", "beta", "gamma"] {
+        host.remote.remove(REPO, &format!("skills/{skill}"));
+    }
+    let ran = tss(&host, "check");
+    expect(&ran, 1, &["tss check fx --delete-all   (Delete them)", "tss check fx --delete-all --destination codex"]);
+    assert_eq!(host.world.skill_names(), ["alpha", "beta", "gamma"]);
+    assert!(codex.join("alpha").exists());
+
+    // Confirming Copilot's copy removes nothing from Codex.
+    let ran = tss(&host, "check fx --delete-all");
+    expect(&ran, 1, &["Removed alpha (gone upstream)", "in Codex [codex]", "tss check fx --delete-all --destination codex"]);
+    assert!(host.world.skill_names().is_empty(), "{ran:?}");
+    assert!(codex.join("alpha").exists() && codex.join("gamma").exists(), "Codex was not confirmed:\n{ran:?}");
+
+    let ran = tss(&host, "check fx --delete-all --destination codex");
+    assert!(!codex.join("alpha").exists() && !codex.join("beta").exists(), "{ran:?}");
+}
+
+#[test]
+fn destination_options_are_refused_where_they_mean_nothing() {
+    let host = TestHost::new("cli-destination-options");
+    expect(&tss(&host, "destination codex default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &[]);
+    let before = host.world.snapshot();
+    for (line, why) in [
+        ("check fx --destination codex", "--destination only says where --delete-all confirms"),
+        ("check fx --delete-all --destination nowhere", "there is no destination 'nowhere'"),
+        ("check --delete-all --destination codex", "one repository"),
+        ("check fx --delete-all --destination", "needs a destination ID"),
+        ("resolve fx alpha replace --destination nowhere", "there is no destination 'nowhere'"),
+        ("resolve fx alpha replace --destination", "needs a destination ID"),
+        ("resolve fx alpha replace --destination codex --destination claude", "given twice"),
+        ("resolve fx plug approve --destination codex", "plugin"),
+        ("status --destination codex", "has no option --destination"),
+    ] {
+        let ran = tss(&host, line);
+        assert_eq!(ran.code, 3, "{line}: {ran:?}");
+        assert!(format!("{}{}", ran.out, ran.err).contains(why), "{line}: '{why}' is missing from {ran:?}");
+    }
+    assert_eq!(host.world.snapshot(), before, "a refused command changes nothing");
+}
+
 #[test]
 fn status_shows_one_entry_per_source_grouped_by_type_from_what_was_seen() {
     use tiny_skill_sync::inventory::{Summary, SummaryNote};

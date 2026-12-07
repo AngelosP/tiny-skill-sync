@@ -43,6 +43,24 @@ pub(super) struct RootListing {
     /// The folder, pin and tree ID `github::confirm_source_at` last proved for a lane view of this listing, so the
     /// next lane of the same location reuses that one request instead of asking GitHub again.
     pub(super) confirmed: RefCell<Option<String>>,
+    /// The folder lengths the inventory was judged by (Copilot's). Another destination's skills folder may be longer.
+    pub(super) roots: InstallRoots,
+    /// The policy the inventory was built under, to judge it again for another destination's folder.
+    pub(super) policy: Policy,
+}
+
+impl RootListing {
+    /// The inventory as it stands for a skills folder of `skills_len` characters: the one already built when that is the
+    /// length it was judged by, otherwise one judged by the folder's own length, so a skill whose path is too long for
+    /// one destination is rejected there and only there.
+    pub(super) fn inventory_for(&self, lane: &RepoConfig, skills_len: usize) -> Result<Option<Inventory>, RemoteError> {
+        if skills_len == self.roots.skills {
+            return Ok(None);
+        }
+        let name = lane.owner_and_name().map(|(_, n)| n.to_owned()).unwrap_or_default();
+        let roots = InstallRoots { skills: skills_len, ..self.roots };
+        inventory::inventory(&self.snapshot, &name, &lane.path, &self.manifests, self.marketplace.as_deref(), &self.policy, roots).map(Some).map_err(protocol)
+    }
 }
 
 const TRUNCATED: &str = "GitHub could not list the repository in one piece; nothing was changed";
@@ -123,10 +141,53 @@ fn rules_key(policy: &Policy) -> String {
 }
 
 fn lane_failure(report: &RepoReport) -> Option<&Failure> {
-    match &report.outcome {
+    remote_failure(&report.outcome)
+}
+
+/// A failure that ends the whole source (the network, GitHub or the token), as opposed to one on this PC.
+fn remote_failure(outcome: &Outcome) -> Option<&Failure> {
+    match outcome {
         Outcome::Failed(f) if f.kind != FailureKind::Local => Some(f),
         _ => None,
     }
+}
+
+/// Whether every other destination that receives `lane`'s skills records exactly the listing `tag`, so none of them has
+/// anything new to install. A destination that cannot be used in this call is skipped: a listing would not help it.
+fn copies_stand(s: &Session, lane: &RepoConfig, tag: &str) -> bool {
+    s.config
+        .extra_destinations(&lane.id, SourceKind::Skills)
+        .iter()
+        .all(|dest| s.blocked_reason(dest).is_some() || slot_tag(s, dest, lane).as_deref() == Some(tag))
+}
+
+/// The ETag a destination keeps for a skills lane, when that destination's copy could skip an unchanged listing: its
+/// record is for this source and holds no earlier-version search to carry on.
+fn slot_tag(s: &Session, dest: &str, lane: &RepoConfig) -> Option<String> {
+    let r = s.state_of(dest)?.repo(&lane.id)?;
+    if !(r.source.is_empty() || r.source == source_key(lane)) || !r.searches.is_empty() {
+        return None;
+    }
+    r.etag.clone()
+}
+
+/// What stopped a check of `lane`, as one entry per other destination that receives its skills: the same `outcome`
+/// for each, and a destination that cannot be used in this call says why.
+fn mirrored_copies(s: &Session, lane: &RepoConfig, outcome: &Outcome) -> Vec<CopyReport> {
+    if !lane.kind.is_skills() {
+        return Vec::new();
+    }
+    s.config
+        .extra_destinations(&lane.id, SourceKind::Skills)
+        .into_iter()
+        .map(|dest| {
+            let name = s.config.destinations.name_of(&dest).unwrap_or_else(|| dest.clone());
+            match s.blocked_reason(&dest) {
+                Some(why) => CopyReport::local_failure(&dest, &name, why),
+                None => CopyReport::new(&dest, &name, outcome.clone()),
+            }
+        })
+        .collect()
 }
 
 impl Engine {
@@ -144,7 +205,13 @@ impl Engine {
                     if !(r.source.is_empty() || r.source == source_key(lane)) {
                         return None;
                     }
-                    r.etag.clone()?
+                    let tag = r.etag.clone()?;
+                    // Every other destination that receives this lane must stand on the same listing. A destination
+                    // that was just turned on has no record, so it forces a full listing and gets its copies.
+                    if !copies_stand(s, lane, &tag) {
+                        return None;
+                    }
+                    tag
                 }
                 SourceKind::Plugins => {
                     // A retry, or saved attention whose rows this process no longer holds, needs a listing. An explicit
@@ -192,6 +259,14 @@ impl Engine {
                 if !opts.dry_run {
                     s.touch_check(&lane.id, self.now());
                 }
+                report.copies = mirrored_copies(s, lane, &Outcome::Unchanged);
+                for copy in report.copies.iter_mut().filter(|c| !matches!(c.outcome, Outcome::Failed(_))) {
+                    copy.lists_nothing = s.state_of(&copy.destination).and_then(|st| st.repo(&lane.id)).is_some_and(|r| r.lists_nothing);
+                    if !opts.dry_run {
+                        let now = self.now();
+                        s.at(&copy.destination, |s| s.touch_check(&lane.id, now));
+                    }
+                }
                 report
             })
             .collect()
@@ -219,15 +294,17 @@ impl Engine {
         request: CheckRequest<'_>,
         cancel: &AtomicBool,
     ) -> Vec<RepoReport> {
-        let fail_all = |e: RemoteError| -> Vec<RepoReport> {
+        let fail_all = |s: &Session, e: RemoteError| -> Vec<RepoReport> {
             lanes
                 .iter()
                 .map(|l| {
-                    if e.kind == FailureKind::Cancelled {
+                    let mut report = if e.kind == FailureKind::Cancelled {
                         RepoReport { outcome: Outcome::Cancelled, ..RepoReport::new(l) }
                     } else {
                         RepoReport::new(l).fail(e.clone())
-                    }
+                    };
+                    report.copies = mirrored_copies(s, l, &report.outcome);
+                    report
                 })
                 .collect()
         };
@@ -235,7 +312,7 @@ impl Engine {
         // A file lane that cannot be placed fails before anything is asked of GitHub.
         for lane in lanes.iter().filter(|l| matches!(l.kind, SourceKind::Agents | SourceKind::Instructions)) {
             if let Err(why) = s.state.binding_for(lane).and(s.roots.path(lane.kind).map(|_| ())) {
-                return fail_all(RemoteError::new(FailureKind::Local, why));
+                return fail_all(&*s, RemoteError::new(FailureKind::Local, why));
             }
         }
         let skills = lanes.iter().find(|l| l.kind.is_skills()).copied();
@@ -244,7 +321,7 @@ impl Engine {
         if let Some(repo) = skills {
             let problems = repo.problems();
             if !problems.is_empty() {
-                return fail_all(RemoteError::new(FailureKind::Local, problems.join("; ")));
+                return fail_all(&*s, RemoteError::new(FailureKind::Local, problems.join("; ")));
             }
             let searches = s.state.repo(&repo.id).map(|r| r.searches.clone()).unwrap_or_default();
             has_searches = !searches.is_empty();
@@ -254,22 +331,25 @@ impl Engine {
                 let same_source = s.state.repo(&repo.id).is_none_or(|r| r.source.is_empty() || r.source == source);
                 let reference = match RepoRef::of(repo) {
                     Ok(r) => r,
-                    Err(why) => return fail_all(RemoteError::new(FailureKind::Local, why)),
+                    Err(why) => return fail_all(&*s, RemoteError::new(FailureKind::Local, why)),
                 };
                 match self.history_head(s, repo, &reference, cancel) {
                     Ok(h) => head = Some(h),
-                    Err(e) => return fail_all(e),
+                    Err(e) => return fail_all(&*s, e),
                 }
                 // A tree can return to exactly the same bytes after new history was added. A cached comparison
                 // therefore polls the branch commit, not the tree ETag; it still costs just one request when unchanged.
                 // An unchanged commit is an unchanged tree, so the other lanes of the source stand as they were too,
-                // provided each of them could have skipped the listing on its own.
+                // provided each of them could have skipped the listing on its own. So does every other destination's
+                // copy of this lane, provided it records the very listing this one does.
                 if cache_valid
                     && same_source
                     && !opts.ignore_etag
                     && policy_of(s, repo).is_ok_and(|p| {
                         let rules = rules_key(&p);
-                        s.state.repo(&repo.id).is_some_and(|r| r.etag.as_deref().is_some_and(|t| untagged(t, &rules).is_some()) && r.history_head == head)
+                        s.state.repo(&repo.id).is_some_and(|r| {
+                            r.etag.as_deref().is_some_and(|t| untagged(t, &rules).is_some() && copies_stand(s, repo, t)) && r.history_head == head
+                        })
                     })
                     && (lanes.len() == 1 || self.shared_etag(s, lanes, opts, request).is_some())
                 {
@@ -291,7 +371,7 @@ impl Engine {
                 }
                 return self.unchanged_reports(s, lanes, opts);
             }
-            Err(e) => return fail_all(e),
+            Err(e) => return fail_all(&*s, e),
         };
         if let Some(repo) = skills.filter(|_| !opts.dry_run) {
             Self::remember_private(s, &[repo], root.private);
@@ -301,23 +381,34 @@ impl Engine {
         let mut resolved = None;
         for lane in lanes {
             if let Some(stop) = &stop {
-                reports.push(match stop {
+                let mut report = match stop {
                     Ok(f) => RepoReport::new(lane).fail(f.clone()),
                     Err(()) => RepoReport { outcome: Outcome::Cancelled, ..RepoReport::new(lane) },
-                });
+                };
+                report.copies = mirrored_copies(s, lane, &report.outcome);
+                reports.push(report);
                 continue;
             }
-            // A confirmed mass deletion covers only the lane it was confirmed for.
-            let lane_opts = SyncOptions { confirm_mass_delete: opts.confirm_mass_delete && confirmed.is_none_or(|id| id == lane.id), ..opts.clone() };
-            let opts = &lane_opts;
-            let report = match lane.kind {
-                SourceKind::Skills => self.sync_skills_lane(s, lane, opts, cancel, &root, head.clone()),
-                SourceKind::Plugins => self.sync_plugin_lane(s, lane, opts, request, &root, &mut resolved, cancel),
-                _ => self.sync_files(s, lane, opts, cancel, &root),
+            // A confirmed mass deletion covers only the lane it was confirmed for, and only the destination it was
+            // confirmed for: Copilot's copy unless the confirmation names another.
+            let for_lane = opts.confirm_mass_delete && confirmed.is_none_or(|id| id == lane.id);
+            let lane_opts = SyncOptions {
+                confirm_mass_delete: for_lane && opts.confirm_destination.as_deref().is_none_or(|d| d == crate::destination::COPILOT),
+                ..opts.clone()
             };
-            if matches!(report.outcome, Outcome::Cancelled) {
+            let report = match lane.kind {
+                SourceKind::Skills => {
+                    let mut report = self.sync_skills_lane(s, lane, &lane_opts, cancel, &root, head.clone());
+                    report.copies = self.sync_copies(s, lane, opts, for_lane, cancel, &root, head.clone(), &report.outcome);
+                    report
+                }
+                SourceKind::Plugins => self.sync_plugin_lane(s, lane, &lane_opts, request, &root, &mut resolved, cancel),
+                _ => self.sync_files(s, lane, &lane_opts, cancel, &root),
+            };
+            let copy_outcomes = report.copies.iter().map(|c| &c.outcome);
+            if matches!(report.outcome, Outcome::Cancelled) || copy_outcomes.clone().any(|o| matches!(o, Outcome::Cancelled)) {
                 stop = Some(Err(()));
-            } else if let Some(f) = lane_failure(&report) {
+            } else if let Some(f) = lane_failure(&report).or_else(|| copy_outcomes.filter_map(remote_failure).next()) {
                 stop = Some(Ok(f.clone()));
             }
             reports.push(report);
@@ -325,6 +416,51 @@ impl Engine {
         let branch = resolved.unwrap_or_else(|| root.branch.clone());
         s.seen.push((first.source.clone(), crate::seen::Seen { at: self.now(), branch, summary: root.inventory.summary() }));
         reports
+    }
+
+    /// The other destinations' copies of one skills lane, each decided and applied from the source's one listing against
+    /// that destination's own record and folder. A remote failure or a stop ends the source, as it does for Copilot's
+    /// copy; a local one ends only its own copy. `primary` is how Copilot's copy ended: when that stopped the source,
+    /// the copies say the same and nothing is run for them.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_copies(
+        &self,
+        s: &mut Session,
+        lane: &RepoConfig,
+        opts: &SyncOptions,
+        confirmed_here: bool,
+        cancel: &AtomicBool,
+        root: &RootListing,
+        head: Option<String>,
+        primary: &Outcome,
+    ) -> Vec<CopyReport> {
+        let mut stopped = match primary {
+            Outcome::Cancelled => Some(Outcome::Cancelled),
+            other => remote_failure(other).map(|f| Outcome::Failed(f.clone())),
+        };
+        let mut copies = Vec::new();
+        for dest in s.config.extra_destinations(&lane.id, SourceKind::Skills) {
+            let name = s.config.destinations.name_of(&dest).unwrap_or_else(|| dest.clone());
+            if let Some(why) = s.blocked_reason(&dest) {
+                copies.push(CopyReport::local_failure(&dest, &name, why));
+                continue;
+            }
+            if let Some(outcome) = &stopped {
+                copies.push(CopyReport::new(&dest, &name, outcome.clone()));
+                continue;
+            }
+            let copy_opts = SyncOptions { confirm_mass_delete: confirmed_here && opts.confirm_destination.as_deref() == Some(dest.as_str()), ..opts.clone() };
+            let Some(report) = s.at(&dest, |s| self.sync_skills_lane(s, lane, &copy_opts, cancel, root, head.clone())) else {
+                copies.push(CopyReport::local_failure(&dest, &name, "its record could not be used"));
+                continue;
+            };
+            stopped = match &report.outcome {
+                Outcome::Cancelled => Some(Outcome::Cancelled),
+                other => remote_failure(other).map(|f| Outcome::Failed(f.clone())),
+            };
+            copies.push(CopyReport::of(&dest, &name, report));
+        }
+        copies
     }
 
     /// One conditional, recursive listing of the branch root of `lane`'s repository, then every plugin manifest and
@@ -413,7 +549,7 @@ impl Engine {
         let roots = InstallRoots { skills: root_len(&s.applier), agents: utf16(SourceKind::Agents), instructions: utf16(SourceKind::Instructions) };
         let name = lane.owner_and_name().map(|(_, n)| n.to_owned()).unwrap_or_default();
         let inventory = inventory::inventory(&snapshot, &name, &lane.path, &manifests, marketplace.as_deref(), &policy, roots).map_err(protocol)?;
-        Ok(Ok(RootListing { snapshot, inventory, etag, token, private, pin, branch, manifests, marketplace, confirmed: RefCell::new(None) }))
+        Ok(Ok(RootListing { snapshot, inventory, etag, token, private, pin, branch, manifests, marketplace, confirmed: RefCell::new(None), roots, policy }))
     }
 
     /// A fresh, unconditional listing for a choice the user made about one item.

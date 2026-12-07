@@ -2416,6 +2416,7 @@ mod tests {
             downloaded: 0,
             finished_at: 0,
             lists_nothing: false,
+            copies: Vec::new(),
         }
     }
 
@@ -2882,6 +2883,7 @@ mod tests {
                 tracking,
                 notes: vec![],
                 warnings: vec![],
+                copies: vec![],
             };
             let report = crate::engine::StartupReport { verify, problem: None };
             Done { update: None, ..app_update_done(Job::Startup, 0, Ok(Answer::Started(report))) }

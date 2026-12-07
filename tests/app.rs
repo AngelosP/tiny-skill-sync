@@ -1752,6 +1752,7 @@ fn signin_report(id: &str, outcome: Outcome) -> RepoReport {
         downloaded: 0,
         finished_at: T0,
         lists_nothing: false,
+        copies: vec![],
     }
 }
 

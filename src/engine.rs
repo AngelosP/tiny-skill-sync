@@ -122,12 +122,15 @@ pub struct SyncOptions {
     pub ignore_etag: bool,
     /// The user has confirmed that removing every skill of a repository whose listing is empty is intended.
     pub confirm_mass_delete: bool,
+    /// The destination that confirmation was given for. It covers that destination's copy only: `None` means Copilot,
+    /// the one that has always been there. An empty listing is judged for each destination on its own.
+    pub confirm_destination: Option<String>,
     pub max_download_bytes: u64,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        SyncOptions { dry_run: false, ignore_etag: false, confirm_mass_delete: false, max_download_bytes: DEFAULT_MAX_DOWNLOAD }
+        SyncOptions { dry_run: false, ignore_etag: false, confirm_mass_delete: false, confirm_destination: None, max_download_bytes: DEFAULT_MAX_DOWNLOAD }
     }
 }
 
@@ -283,6 +286,7 @@ impl PluginReport {
 pub struct RepoReport {
     pub repo_id: String,
     pub label: String,
+    /// What this check did for the Copilot copy of the lane (the destination that has always been there).
     pub outcome: Outcome,
     pub skills: Vec<SkillReport>,
     pub plugins: Vec<PluginReport>,
@@ -294,6 +298,74 @@ pub struct RepoReport {
     /// The listing this check read had no skills in it at all. False when no listing was read: the check failed, or
     /// GitHub said nothing changed.
     pub lists_nothing: bool,
+    /// What this check did for each other destination that receives this lane's skills, one entry per destination, in
+    /// the order of the settings. Empty for a lane that goes to Copilot alone. Each copy has its own outcome: one
+    /// destination holding or failing never changes what another one shows.
+    pub copies: Vec<CopyReport>,
+}
+
+/// The report of one lane for one destination other than Copilot (see `RepoReport::copies`).
+#[derive(Clone, Debug)]
+pub struct CopyReport {
+    /// The destination's ID (`claude`, `codex` or `custom-N`).
+    pub destination: String,
+    pub destination_name: String,
+    pub outcome: Outcome,
+    pub skills: Vec<SkillReport>,
+    pub rejected: Vec<Rejected>,
+    /// Whether the listing this copy was decided from had no skills in it at all.
+    pub lists_nothing: bool,
+}
+
+impl CopyReport {
+    fn new(destination: &str, name: &str, outcome: Outcome) -> CopyReport {
+        CopyReport {
+            destination: destination.to_owned(),
+            destination_name: name.to_owned(),
+            outcome,
+            skills: Vec::new(),
+            rejected: Vec::new(),
+            lists_nothing: false,
+        }
+    }
+
+    fn local_failure(destination: &str, name: &str, why: &str) -> CopyReport {
+        CopyReport::new(destination, name, Outcome::Failed(Failure { kind: FailureKind::Local, message: format!("{name}: {why}"), retry_at: None, need: None }))
+    }
+
+    fn of(destination: &str, name: &str, report: RepoReport) -> CopyReport {
+        CopyReport {
+            destination: destination.to_owned(),
+            destination_name: name.to_owned(),
+            outcome: report.outcome,
+            skills: report.skills,
+            rejected: report.rejected,
+            lists_nothing: report.lists_nothing,
+        }
+    }
+
+    /// Whether this copy has something the user must look at.
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.outcome, Outcome::NeedsAttention | Outcome::Failed(_))
+    }
+
+    /// This copy in the shape of a Copilot report of the same lane, so the board that shows Copilot's rows shows this
+    /// destination's too (one board for each destination).
+    pub fn as_repo_report(&self, lane: &RepoReport) -> RepoReport {
+        RepoReport {
+            repo_id: lane.repo_id.clone(),
+            label: lane.label.clone(),
+            outcome: self.outcome.clone(),
+            skills: self.skills.clone(),
+            plugins: Vec::new(),
+            rejected: self.rejected.clone(),
+            stats: Stats::default(),
+            downloaded: 0,
+            finished_at: lane.finished_at,
+            lists_nothing: self.lists_nothing,
+            copies: Vec::new(),
+        }
+    }
 }
 
 impl RepoReport {
@@ -309,6 +381,7 @@ impl RepoReport {
             downloaded: 0,
             finished_at: 0,
             lists_nothing: false,
+            copies: Vec::new(),
         }
     }
 
@@ -327,6 +400,15 @@ pub struct SyncReport {
     /// For display only: what each source whose complete listing this check read held, by source ID. A source that
     /// failed or was unchanged is not here; keep showing what was seen before.
     pub seen: Vec<(String, crate::seen::Seen)>,
+}
+
+impl SyncReport {
+    /// What this check did for one destination other than Copilot: each lane's copy there, in the shape of a Copilot
+    /// report. A lane that does not go to the destination is not in it.
+    pub fn of_destination(&self, dest: &str) -> SyncReport {
+        let repos = self.repos.iter().filter_map(|lane| lane.copies.iter().find(|c| c.destination == dest).map(|c| c.as_repo_report(lane))).collect();
+        SyncReport { repos, notes: Vec::new(), warnings: Vec::new(), seen: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,6 +456,37 @@ pub struct VerifyReport {
     pub tracking: Tracking,
     pub notes: Vec<Note>,
     pub warnings: Vec<String>,
+    /// What each other destination that receives skills holds, looked at the same way (`skills` is Copilot's).
+    pub copies: Vec<CopyVerify>,
+}
+
+impl VerifyReport {
+    /// The local look at one destination other than Copilot, in the shape of Copilot's. `None` when the destination is
+    /// not in this report or could not be looked at (see `CopyVerify::unavailable`).
+    pub fn of_destination(&self, dest: &str) -> Option<VerifyReport> {
+        let copy = self.copies.iter().find(|c| c.destination == dest && c.unavailable.is_none())?;
+        Some(VerifyReport {
+            skills: copy.skills.clone(),
+            lanes: self.lanes.clone(),
+            orphans: Vec::new(),
+            stats: Stats::default(),
+            tracking: self.tracking,
+            notes: Vec::new(),
+            warnings: Vec::new(),
+            copies: Vec::new(),
+        })
+    }
+}
+
+/// The local look at one destination other than Copilot. Its rows are independent of Copilot's: the same skill can be
+/// healthy in one and edited in another.
+#[derive(Debug)]
+pub struct CopyVerify {
+    pub destination: String,
+    pub destination_name: String,
+    /// Why this destination could not be looked at (its folder cannot be used). Then `skills` is empty.
+    pub unavailable: Option<String>,
+    pub skills: Vec<LocalReport>,
 }
 
 #[derive(Debug)]
@@ -428,6 +541,8 @@ type StepHook = Box<dyn FnMut(Step) -> Result<(), RemoteError> + Send>;
 type VolumeProbe = fn(&Path) -> io::Result<VolumeId>;
 
 struct SkillComparison {
+    /// The destination whose copy was compared: a witness for one destination never stands for another.
+    dest: String,
     source: RepoConfig,
     dir: PathBuf,
     name: String,
@@ -449,6 +564,8 @@ pub struct Engine {
     clock: Box<dyn Fn() -> UnixSecs + Send + Sync>,
     lock_wait: Duration,
     cache: Cache,
+    /// The other destinations' records as the last call left them, for as long as their files are unchanged.
+    parked: HashMap<String, Cache>,
     skill_review: Option<SkillComparison>,
     /// The loose file shown by the worker's last comparison, never persisted or refreshed by a poll.
     file_review: Option<loose::FileReview>,
@@ -490,6 +607,22 @@ struct Volume {
     folder_missing: bool,
 }
 
+/// One extra destination's skills folder and its own records. Held beside the session's active ones, and swapped in by
+/// `Session::at` while that destination is worked on: nothing in it is shared with another destination.
+struct Slot {
+    id: String,
+    name: String,
+    state: State,
+    applier: Applier,
+    vol: Option<Volume>,
+    preflight: Option<Result<(), String>>,
+    must_save: bool,
+    suspect: bool,
+    lazy: HashMap<String, UnixSecs>,
+    /// This call found the records made for another folder, and said so. A call that changes records leaves it alone.
+    moved: bool,
+}
+
 /// Everything one call works on. Created by `begin`, returned by `end`.
 struct Session {
     _lock: Option<File>,
@@ -499,6 +632,9 @@ struct Session {
     settings: Option<(PathBuf, bool, Config)>,
     writer: Option<File>,
     access: Access,
+    /// The destination that `state`, `applier`, `vol`, `preflight`, `must_save`, `suspect` and `lazy` belong to.
+    dest: String,
+    dest_name: String,
     state: State,
     applier: Applier,
     vol: Option<Volume>,
@@ -512,6 +648,10 @@ struct Session {
     /// The state in memory may differ from the file (a failed write, or a read-only change), so it must be read again.
     suspect: bool,
     lazy: HashMap<String, UnixSecs>,
+    /// The other destinations (never the active one).
+    slots: Vec<Slot>,
+    /// Destinations that cannot be used in this call, and why. Their record files are never read or written.
+    blocked: Vec<(String, String)>,
     /// Sources whose complete listing was read in this call, for `SyncReport::seen`.
     seen: Vec<(String, crate::seen::Seen)>,
     notes: Vec<Note>,
@@ -519,6 +659,83 @@ struct Session {
 }
 
 impl Session {
+    fn swap_slot(&mut self, i: usize) {
+        let hook = self.applier.hook.take();
+        let slot = &mut self.slots[i];
+        std::mem::swap(&mut self.dest, &mut slot.id);
+        std::mem::swap(&mut self.dest_name, &mut slot.name);
+        std::mem::swap(&mut self.state, &mut slot.state);
+        std::mem::swap(&mut self.applier, &mut slot.applier);
+        std::mem::swap(&mut self.vol, &mut slot.vol);
+        std::mem::swap(&mut self.preflight, &mut slot.preflight);
+        std::mem::swap(&mut self.must_save, &mut slot.must_save);
+        std::mem::swap(&mut self.suspect, &mut slot.suspect);
+        std::mem::swap(&mut self.lazy, &mut slot.lazy);
+        // The step hook belongs to whatever is being worked on, so a test that interrupts a change can aim at any copy.
+        self.applier.hook = hook;
+    }
+
+    /// Runs `f` with the records and folders of destination `dest` in place of the active ones, then puts them back.
+    /// `None` when this call has no such destination.
+    fn at<T>(&mut self, dest: &str, f: impl FnOnce(&mut Session) -> T) -> Option<T> {
+        if self.dest == dest {
+            return Some(f(self));
+        }
+        let i = self.slots.iter().position(|s| s.id == dest)?;
+        self.swap_slot(i);
+        let out = f(self);
+        self.swap_slot(i);
+        Some(out)
+    }
+
+    /// The records of a destination, whether or not it is the active one.
+    fn state_of(&self, dest: &str) -> Option<&State> {
+        if self.dest == dest { Some(&self.state) } else { self.slots.iter().find(|s| s.id == dest).map(|s| &s.state) }
+    }
+
+    /// The destinations a source's skills go to besides Copilot, in the order of the settings, that this call can use.
+    fn slot_ids(&self) -> Vec<String> {
+        self.slots.iter().map(|s| s.id.clone()).collect()
+    }
+
+    fn blocked_reason(&self, dest: &str) -> Option<&str> {
+        self.blocked.iter().find(|(id, _)| id == dest).map(|(_, why)| why.as_str())
+    }
+
+    /// Runs `f` on one destination's copy. A destination this call cannot use (its folder is refused, or it is not
+    /// set up at all) is an error that says why, and nothing is run. A call that changes records also refuses a
+    /// destination whose records were made for another folder: only a check tells the user about that.
+    fn within<T>(&mut self, dest: &str, changing: bool, f: impl FnOnce(&mut Session) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        if dest != self.dest {
+            match self.slots.iter().find(|slot| slot.id == dest) {
+                Some(slot) if changing && slot.moved => {
+                    return Err(failed(format!("{}: its folder changed. Run a check first; nothing was changed there.", slot.name)));
+                }
+                Some(_) => {}
+                None => {
+                    let why = self.blocked_reason(dest).map(str::to_string).unwrap_or_else(|| format!("'{dest}' is not a destination in use"));
+                    return Err(failed(why));
+                }
+            }
+        }
+        self.at(dest, f).unwrap_or_else(|| Err(failed(format!("'{dest}' is not a destination in use"))))
+    }
+
+    /// Writes every other destination's records that need it. Each failure is for that destination alone.
+    fn save_slots(&mut self) -> Vec<(String, String)> {
+        let mut failed = Vec::new();
+        if self.access == Access::ReadOnly {
+            return failed;
+        }
+        for id in self.slot_ids() {
+            let result = self.at(&id, |s| if s.must_save { Some(s.save()) } else { None }).flatten();
+            if let Some(Err(why)) = result {
+                failed.push((id, why));
+            }
+        }
+        failed
+    }
+
     /// Under engine.lock, re-read the active store before a mutation and exclude cooperating settings writers.
     /// Never acquire this guard just to handle a conditional 304.
     fn authorize(&mut self) -> Result<(), RemoteError> {
@@ -545,6 +762,7 @@ impl Session {
     fn needs_global_recovery(&self, cfg: &Config, target: &CheckTarget) -> bool {
         // A Skills marker does not record where the interrupted change came from; the lane's last listing is not proof.
         self.state.has_pending()
+            || self.slots.iter().any(|slot| slot.state.has_pending())
             || self.state.loose_sources().iter().any(|(id, record)| {
                 let Some(lane) = cfg.find(id).filter(|lane| !target.includes(lane)) else { return false };
                 record.leaves().iter().any(|l| l.interrupted()) && record.recorded_source(id).is_some_and(|old| tree::same_source_scope(lane, &old))
@@ -564,6 +782,26 @@ impl Session {
             }
         }
         if self.access == Access::Write {
+            // Each destination sorts out only its own interrupted changes, in its own folder and its own work folder.
+            for id in self.slot_ids() {
+                let outcome = self.at(&id, |s| -> Result<Option<Result<Vec<Note>, RemoteError>>, RemoteError> {
+                    if !s.state.has_pending() {
+                        return Ok(None);
+                    }
+                    s.authorize()?;
+                    Ok(Some(s.applier.recover(&mut s.state)))
+                });
+                match outcome {
+                    Some(Ok(Some(Ok(notes)))) => self.notes.extend(notes),
+                    Some(Ok(Some(Err(e)))) => {
+                        let name = self.slots.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default();
+                        let _ = self.at(&id, |s| s.suspect = true);
+                        self.warnings.push(format!("{name}: could not sort out interrupted changes: {e}"));
+                    }
+                    Some(Err(e)) => return Err(e.into()),
+                    _ => {}
+                }
+            }
             self.recover_files(cfg)?;
         }
         Ok(())
@@ -582,7 +820,11 @@ impl Session {
             }
             Err(e) => {
                 self.suspect = true;
-                let why = format!("could not save the list of managed skills: {e}");
+                let why = if self.dest == crate::destination::COPILOT {
+                    format!("could not save the list of managed skills: {e}")
+                } else {
+                    format!("{}: could not save the list of managed skills: {e}", self.dest_name)
+                };
                 self.warnings.push(why.clone());
                 Err(why)
             }
@@ -912,6 +1154,7 @@ impl Engine {
             clock: Box::new(now_secs),
             lock_wait: DEFAULT_LOCK_WAIT,
             cache: Cache::default(),
+            parked: HashMap::new(),
             skill_review: None,
             file_review: None,
             lazy: HashMap::new(),
@@ -987,29 +1230,46 @@ impl Engine {
     }
 
     pub fn last_check(&self, repo_id: &str) -> Option<UnixSecs> {
-        self.cache
-            .state
+        self.last_check_at(crate::destination::COPILOT, repo_id)
+    }
+
+    /// The records of a destination as the last call left them. `None` for one this process has not loaded.
+    fn records_of(&self, dest: &str) -> Option<&State> {
+        if dest == crate::destination::COPILOT { Some(&self.cache.state) } else { self.parked.get(dest).map(|c| &c.state) }
+    }
+
+    /// When the destination's copy of a source was last checked, as of the last call.
+    pub fn last_check_at(&self, dest: &str, repo_id: &str) -> Option<UnixSecs> {
+        let state = self.records_of(dest)?;
+        state
             .repo(repo_id)
             .and_then(|r| r.last_check)
-            .or_else(|| self.cache.state.loose_sources().get(repo_id)?.poll.last_check)
-            .or_else(|| self.cache.state.plugin_sources().get(repo_id)?.poll.last_check)
-            .or_else(|| self.cache.state.lane_polls().get(repo_id)?.last_check)
+            .or_else(|| state.loose_sources().get(repo_id)?.poll.last_check)
+            .or_else(|| state.plugin_sources().get(repo_id)?.poll.last_check)
+            .or_else(|| state.lane_polls().get(repo_id)?.last_check)
     }
 
     /// The skills of a repository the user keeps as their own, as of the last call.
     pub fn kept(&self, repo_id: &str) -> Vec<String> {
-        self.cache
-            .state
-            .repo(repo_id)
-            .map(|r| r.ignored.clone())
-            .or_else(|| Some(self.cache.state.loose_sources().get(repo_id)?.poll.ignored.clone()))
-            .unwrap_or_default()
+        self.kept_at(crate::destination::COPILOT, repo_id)
+    }
+
+    /// The skills the user keeps as their own in one destination, as of the last call.
+    pub fn kept_at(&self, dest: &str, repo_id: &str) -> Vec<String> {
+        let Some(state) = self.records_of(dest) else { return Vec::new() };
+        state.repo(repo_id).map(|r| r.ignored.clone()).or_else(|| Some(state.loose_sources().get(repo_id)?.poll.ignored.clone())).unwrap_or_default()
     }
 
     /// What the record says about each skill of a repository the app put in place, as of the last call. A skill whose
     /// last change was interrupted has nothing to tell until recovery sorts it out.
     pub fn facts(&self, repo_id: &str) -> Vec<SkillFacts> {
-        if let Some(files) = self.cache.state.loose_sources().get(repo_id) {
+        self.facts_at(crate::destination::COPILOT, repo_id)
+    }
+
+    /// The same, for the copy in one destination.
+    pub fn facts_at(&self, dest: &str, repo_id: &str) -> Vec<SkillFacts> {
+        let Some(state) = self.records_of(dest) else { return Vec::new() };
+        if let Some(files) = state.loose_sources().get(repo_id) {
             return files
                 .leaves()
                 .iter()
@@ -1020,7 +1280,7 @@ impl Engine {
                 })
                 .collect();
         }
-        let Some(repo) = self.cache.state.repo(repo_id) else { return Vec::new() };
+        let Some(repo) = state.repo(repo_id) else { return Vec::new() };
         repo.skills
             .iter()
             .filter(|k| k.pending.is_none())
@@ -1111,7 +1371,7 @@ impl Engine {
         if cfg.repos().iter().any(|r| r.id.trim().is_empty() || !ids.insert(&r.id)) {
             return Err(failed("each source needs a distinct, nonempty ID"));
         }
-        let roots = roots::check(&self.paths, cfg, None).map_err(failed)?;
+        let mut roots = roots::check(&self.paths, cfg, None).map_err(failed)?;
         let lock = self.acquire(access)?;
         let path = self.paths.state_file();
         let mut warnings = Vec::new();
@@ -1180,6 +1440,7 @@ impl Engine {
             }
         }
 
+        let (slots, blocked) = self.load_slots(cfg, access, &mut roots, &state, &mut warnings);
         let mut applier = Applier::new(self.paths.skills.clone(), self.paths.work_dir(), path, self.now());
         applier.hook = self.step_hook.take();
         let s = Session {
@@ -1189,6 +1450,8 @@ impl Engine {
             settings: self.settings.as_ref().map(|(dir, portable)| (dir.clone(), *portable, cfg.clone())),
             writer: None,
             access,
+            dest: crate::destination::COPILOT.to_string(),
+            dest_name: crate::destination::builtin_name(crate::destination::COPILOT).unwrap_or("GitHub Copilot").to_string(),
             state,
             applier,
             vol: None,
@@ -1200,11 +1463,144 @@ impl Engine {
             must_save,
             suspect,
             lazy: std::mem::take(&mut self.lazy),
+            slots,
+            blocked,
             seen: Vec::new(),
             notes: Vec::new(),
             warnings,
         };
         Ok((s, moved))
+    }
+
+    /// Loads the records and folders of the destinations other than Copilot that this call may need: those that
+    /// receive some source's skills, and those that already have a record file. Each one is set up on its own. One that
+    /// cannot be (its folder is missing from an isolated copy, overlaps another destination's, or its record file
+    /// cannot be read) is left out with the reason, and its record file is never written.
+    fn load_slots(
+        &mut self,
+        cfg: &Config,
+        access: Access,
+        roots: &mut roots::Roots,
+        primary: &State,
+        warnings: &mut Vec<String>,
+    ) -> (Vec<Slot>, Vec<(String, String)>) {
+        use crate::destination::{COPILOT, skill_work_dir};
+        let mut slots = Vec::new();
+        let mut blocked = Vec::new();
+        if !cfg.uses_destinations() {
+            self.parked.clear();
+            return (slots, blocked);
+        }
+        struct Loaded {
+            id: String,
+            name: String,
+            root: PathBuf,
+            state: State,
+            must_save: bool,
+            suspect: bool,
+            moved: bool,
+        }
+        let mut loaded = Vec::new();
+        for id in cfg.destinations.ids().into_iter().filter(|d| d != COPILOT) {
+            let wanted = cfg.repos().iter().any(|r| r.kind.is_skills() && cfg.delivers(&r.id, &id, SourceKind::Skills));
+            let path = self.paths.state_file_for(&id);
+            let stamp = stamp_of(&path);
+            if !wanted && stamp == Some(Stamp(None)) {
+                self.parked.remove(&id);
+                continue;
+            }
+            let name = cfg.destinations.name_of(&id).unwrap_or_else(|| id.clone());
+            let root = match self.paths.destination_root(cfg, &id, SourceKind::Skills) {
+                Ok(root) => root,
+                Err(why) => {
+                    self.parked.remove(&id);
+                    blocked.push((id, why));
+                    continue;
+                }
+            };
+            let (mut state, mut must_save, mut suspect) = match self.parked.remove(&id).filter(|c| c.stamp.is_some() && c.stamp == stamp) {
+                Some(cache) => (cache.state, false, false),
+                None => match State::load_sources_with(&path, access == Access::Write) {
+                    Ok(read) => {
+                        let mut state = read.state;
+                        let suspect = read.warning.is_some() && access == Access::ReadOnly;
+                        warnings.extend(read.warning.map(|w| format!("{name}: {w}")));
+                        let dropped = state.sanitize();
+                        let must_save = !dropped.is_empty();
+                        warnings.extend(dropped.into_iter().map(|w| format!("{name}: {w}")));
+                        (state, must_save, suspect)
+                    }
+                    Err(e) => {
+                        blocked.push((id, format!("cannot read {}: {e}", path.display())));
+                        continue;
+                    }
+                },
+            };
+            // Records made for another folder are set aside, as for Copilot; this one is only told about it.
+            let here = root.display().to_string();
+            let mut moved = false;
+            match state.follow_folder(&here) {
+                Folder::Same => {}
+                Folder::Recorded => must_save |= !state.repos.is_empty(),
+                Folder::Moved { from, managed, unfinished, back } => {
+                    must_save = true;
+                    moved = true;
+                    suspect |= access == Access::ReadOnly;
+                    let mut text = if back {
+                        format!("{name}: the folder changed from {from} back to {here}, which was used before: the skills there are managed as they were")
+                    } else if managed {
+                        format!(
+                            "{name}: the folder changed from {from} to {here}: the skills installed in the old folder were left there as they are and are no longer kept up to date, and the new folder gets its own copies"
+                        )
+                    } else {
+                        format!("{name}: the folder changed from {from} to {here}")
+                    };
+                    if !unfinished.is_empty() {
+                        text.push_str(&format!(
+                            "; a change to {} was interrupted in the old folder and will be finished if that folder is used again, and until then what it set aside is in {}",
+                            unfinished.join(", "),
+                            skill_work_dir(Path::new(&from), &id).display()
+                        ));
+                    }
+                    warnings.push(text);
+                }
+            }
+            loaded.push(Loaded { id, name, root, state, must_save, suspect, moved });
+        }
+        // A folder that still holds an interrupted change of some destination stays that destination's: nobody else may
+        // be set up there until it is finished.
+        let held = |state: &State| -> Vec<String> {
+            state.set_aside.iter().filter(|a| a.repos.values().any(|r| r.has_pending())).map(|a| a.skills_dir.clone()).collect()
+        };
+        let mut claims: Vec<(String, Vec<String>)> = vec![(COPILOT.to_string(), held(primary))];
+        claims.extend(loaded.iter().map(|l| (l.id.clone(), held(&l.state))));
+        for (owner, dirs) in claims {
+            for dir in dirs {
+                let _ = roots.reserve_recorded(&owner, Path::new(&dir));
+                let _ = roots.reserve_recorded(&owner, &skill_work_dir(Path::new(&dir), &owner));
+            }
+        }
+        for l in loaded {
+            let work = skill_work_dir(&l.root, &l.id);
+            if let Err(why) = roots.add_destination(&l.id, l.root.clone(), work.clone()) {
+                blocked.push((l.id, why));
+                continue;
+            }
+            let path = self.paths.state_file_for(&l.id);
+            slots.push(Slot {
+                applier: Applier::new(l.root, work, path, self.now()),
+                id: l.id,
+                name: l.name,
+                state: l.state,
+                vol: None,
+                preflight: None,
+                must_save: l.must_save,
+                suspect: l.suspect,
+                lazy: HashMap::new(),
+                moved: l.moved,
+            });
+        }
+        (slots, blocked)
     }
 
     /// Starts a call that reports warnings, so it may also take in a change of skills folder.
@@ -1235,8 +1631,17 @@ impl Engine {
         if moved {
             s.must_save = false;
             s.suspect = true;
+            for slot in &mut s.slots {
+                slot.must_save = false;
+                slot.suspect = true;
+            }
             self.finish(s);
             return Ok(None);
+        }
+        // A destination that moved is only told about it by a check: what this call changes is not on that destination.
+        for slot in s.slots.iter_mut().filter(|slot| slot.moved) {
+            slot.must_save = false;
+            slot.suspect = true;
         }
         Ok(Some(s))
     }
@@ -1250,8 +1655,16 @@ impl Engine {
                 s.suspect = true;
             }
         }
+        for slot in s.slots.iter_mut().filter(|slot| slot.must_save && s.access != Access::Write) {
+            slot.suspect = true;
+        }
+        let _ = s.save_slots();
         self.step_hook = s.applier.hook.take();
         self.lazy = std::mem::take(&mut s.lazy);
+        for slot in s.slots.drain(..) {
+            let stamp = if slot.suspect { None } else { stamp_of(&self.paths.state_file_for(&slot.id)) };
+            self.parked.insert(slot.id, Cache { state: slot.state, stamp });
+        }
         let stamp = if s.suspect { None } else { stamp_of(&self.paths.state_file()) };
         self.cache = Cache { state: s.state, stamp };
         s.warnings
@@ -1261,9 +1674,13 @@ impl Engine {
     /// pretending it worked.
     fn conclude<T>(&mut self, mut s: Session, result: Result<T, EngineError>) -> Result<T, EngineError> {
         let saved = if result.is_ok() && s.must_save { s.save() } else { Ok(()) };
+        let slot_failures = if result.is_ok() { s.save_slots() } else { Vec::new() };
         self.finish(s);
         let value = result?;
         saved.map_err(failed)?;
+        if let Some((_, why)) = slot_failures.into_iter().next() {
+            return Err(failed(why));
+        }
         Ok(value)
     }
 
@@ -1286,6 +1703,10 @@ impl Engine {
         let problem = if s.applier.skills_dir.is_dir() { apply::preflight(&s.applier.skills_dir, &s.applier.work_dir).err() } else { None };
         if cfg.repos().iter().all(|r| r.kind.is_skills()) {
             s.applier.sweep(&s.state);
+            // Each destination clears only its own work folder, and only while none of its own changes is unsettled.
+            for id in s.slot_ids() {
+                s.at(&id, |slot| slot.applier.sweep(&slot.state));
+            }
         }
         let mut verify = self.verify_in(&mut s, cfg, None);
         verify.warnings.extend(self.finish(s));
@@ -1331,6 +1752,33 @@ impl Engine {
             .chain(s.state.plugin_sources().keys().filter(|id| !known(id)).cloned())
             .collect();
         let tracking = s.tracking();
+        let mut copies = Vec::new();
+        for dest in cfg.destinations.ids().into_iter().filter(|d| d != crate::destination::COPILOT) {
+            let walked: Vec<&RepoConfig> = cfg
+                .repos()
+                .iter()
+                .filter(|r| r.kind.is_skills() && target.is_none_or(|t| t.includes(r)) && cfg.delivers(&r.id, &dest, SourceKind::Skills))
+                .collect();
+            if walked.is_empty() {
+                continue;
+            }
+            let destination_name = cfg.destinations.name_of(&dest).unwrap_or_else(|| dest.clone());
+            let mut copy =
+                CopyVerify { destination: dest.clone(), destination_name, unavailable: s.blocked_reason(&dest).map(str::to_owned), skills: Vec::new() };
+            if copy.unavailable.is_none() {
+                let rows = s.at(&dest, |s| {
+                    let mut rows = Vec::new();
+                    for repo in &walked {
+                        for (name, status) in verify_repo(s, &repo.id) {
+                            rows.push(LocalReport { repo_id: repo.id.clone(), name, status });
+                        }
+                    }
+                    rows
+                });
+                copy.skills = rows.unwrap_or_default();
+            }
+            copies.push(copy);
+        }
         VerifyReport {
             skills,
             lanes,
@@ -1339,6 +1787,7 @@ impl Engine {
             tracking,
             notes: std::mem::take(&mut s.notes),
             warnings: std::mem::take(&mut s.warnings),
+            copies,
         }
     }
 
@@ -1443,7 +1892,8 @@ impl Engine {
         Ok(reports)
     }
 
-    /// Schedules the lane's next check from how this one ended, and saves what changed.
+    /// Schedules the lane's next check from how this one ended, and saves what changed. The lane is scheduled by its
+    /// worst copy: one destination that failed keeps the lane due again soon even when another one was fine.
     fn record_outcome(&mut self, s: &mut Session, cfg: &Config, repo: &RepoConfig, mut report: RepoReport, opts: &SyncOptions) -> RepoReport {
         report.finished_at = self.now();
         if opts.dry_run {
@@ -1451,21 +1901,36 @@ impl Engine {
         }
         let id = &repo.id;
         let interval = repo.effective_interval(cfg.default_interval);
-        match &report.outcome {
-            Outcome::Failed(f) => {
-                let at = self.schedule.on_failure(id, f.kind, f.retry_at, interval, self.now());
-                if let Some(rs) = s.state.repos.get_mut(id).filter(|r| r.searches.values().any(|h| !h.paused && !h.complete)) {
+        let failure = match &report.outcome {
+            Outcome::Failed(f) => Some(f.clone()),
+            Outcome::Cancelled => None,
+            _ => report.copies.iter().find_map(|c| if let Outcome::Failed(f) = &c.outcome { Some(f.clone()) } else { None }),
+        };
+        let cancelled = matches!(report.outcome, Outcome::Cancelled) || report.copies.iter().any(|c| matches!(c.outcome, Outcome::Cancelled));
+        let each_record = |s: &mut Session, change: &dyn Fn(&mut State) -> bool| {
+            if change(&mut s.state) {
+                s.must_save = true;
+            }
+            for dest in s.slot_ids() {
+                s.at(&dest, |s| {
+                    if change(&mut s.state) {
+                        s.must_save = true;
+                    }
+                });
+            }
+        };
+        if let Some(f) = failure {
+            let at = self.schedule.on_failure(id, f.kind, f.retry_at, interval, self.now());
+            each_record(s, &|state| match state.repos.get_mut(id).filter(|r| r.searches.values().any(|h| !h.paused && !h.complete)) {
+                Some(rs) => {
                     rs.history_retry_at = Some(at);
-                    s.must_save = true;
+                    true
                 }
-            }
-            Outcome::Cancelled => {}
-            _ => {
-                self.schedule.on_success(id);
-                if let Some(rs) = s.state.repos.get_mut(id) {
-                    s.must_save |= rs.history_retry_at.take().is_some();
-                }
-            }
+                None => false,
+            });
+        } else if !cancelled {
+            self.schedule.on_success(id);
+            each_record(s, &|state| state.repos.get_mut(id).is_some_and(|rs| rs.history_retry_at.take().is_some()));
         }
         if s.must_save {
             // A failed save is recorded as a warning and reported with the rest.
@@ -1473,6 +1938,12 @@ impl Engine {
                 if repo.kind == SourceKind::Plugins && !matches!(report.outcome, Outcome::Failed(_)) {
                     report = report.fail(RemoteError::new(FailureKind::Local, why));
                 }
+            }
+        }
+        // Another destination's records that could not be saved fail that destination's copy and no other.
+        for (dest, why) in s.save_slots() {
+            if let Some(copy) = report.copies.iter_mut().find(|c| c.destination == dest && !matches!(c.outcome, Outcome::Failed(_))) {
+                copy.outcome = Outcome::Failed(Failure { kind: FailureKind::Local, message: why, retry_at: None, need: None });
             }
         }
         report
@@ -1551,7 +2022,9 @@ impl Engine {
         cancel: &AtomicBool,
     ) -> Result<(tree::SourceDiscovery<'a>, Option<Arc<Secret>>), RemoteError> {
         let root = self.fresh_root(s, repo, cancel)?;
-        let found = tree::lane_discovery(repo, &root.snapshot, &root.inventory).map_err(|why| RemoteError::new(FailureKind::Protocol, why))?;
+        let own = root.inventory_for(repo, root_len(&s.applier))?;
+        let found =
+            tree::lane_discovery(repo, &root.snapshot, own.as_ref().unwrap_or(&root.inventory)).map_err(|why| RemoteError::new(FailureKind::Protocol, why))?;
         Ok((found, root.token))
     }
 
@@ -1592,7 +2065,11 @@ impl Engine {
         let new_etag = root.etag.clone();
         let token = root.token.clone();
         let before_state = s.state.repo(&repo.id).cloned().unwrap_or_default();
-        let found = match tree::lane_discovery(repo, &root.snapshot, &root.inventory) {
+        let own = match root.inventory_for(repo, root_len(&s.applier)) {
+            Ok(own) => own,
+            Err(e) => return report.fail(e),
+        };
+        let found = match tree::lane_discovery(repo, &root.snapshot, own.as_ref().unwrap_or(&root.inventory)) {
             Ok(found) => found,
             Err(e) => return report.fail(RemoteError::new(FailureKind::Protocol, e)),
         };
@@ -2109,18 +2586,35 @@ impl Engine {
 
     /// Settles one skill that needs the user's decision.
     pub fn resolve(&mut self, cfg: &Config, repo_id: &str, skill: &str, how: Resolution, cancel: &AtomicBool) -> Result<ResolveReport, EngineError> {
+        self.resolve_at(cfg, crate::destination::COPILOT, repo_id, skill, how, cancel)
+    }
+
+    /// Settles one skill's copy in one destination. Nothing is changed in any other destination.
+    pub fn resolve_at(
+        &mut self,
+        cfg: &Config,
+        dest: &str,
+        repo_id: &str,
+        skill: &str,
+        how: Resolution,
+        cancel: &AtomicBool,
+    ) -> Result<ResolveReport, EngineError> {
         let repo = cfg.find(repo_id).ok_or_else(|| failed(format!("no repository '{repo_id}' is set up")))?;
         if repo.kind == SourceKind::Plugins {
             return Err(failed("Use a plugin choice to resolve a Copilot plugin."));
         }
         pathsafe::check_component(skill).map_err(|why| failed(why.to_string()))?;
+        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
+            return Err(failed("Only a Skills source has a copy in this destination."));
+        }
         let mut s = self.begin_settled(cfg)?.ok_or_else(folder_changed)?;
         let result = if repo.kind.is_skills() {
-            s.authorize().map_err(EngineError::from).and_then(|()| {
+            s.within(dest, true, |s| {
+                s.authorize().map_err(EngineError::from)?;
                 if s.state.repo(repo_id).and_then(|r| r.skill(skill)).is_some_and(|k| k.pending.is_some()) {
                     return Err(failed("finish the interrupted change before resolving this skill"));
                 }
-                self.resolve_in(&mut s, repo, skill, how, cancel)
+                self.resolve_in(s, repo, skill, how, cancel)
             })
         } else {
             self.resolve_file(&mut s, repo, skill, how, cancel).map_err(EngineError::from)
@@ -2167,6 +2661,10 @@ impl Engine {
             }
             Resolution::Overwrite => {
                 let review = self.skill_review.as_ref().filter(|r| r.source.id == repo.id && fold(&r.name) == key);
+                // A comparison made of another destination's copy says nothing about this one.
+                if review.is_some_and(|r| r.dest != s.dest) {
+                    return Err(failed(apply::STALE_REVIEW));
+                }
                 if review.is_none() {
                     if let Some(search) = s.state.repo_mut(&repo.id).searches.get_mut(&key) {
                         search.paused = true;
@@ -2245,14 +2743,22 @@ impl Engine {
     /// What is different between GitHub and the copy on this PC. Writes nothing, but retains
     /// enough evidence in memory to check a later overwrite choice.
     pub fn diff(&mut self, cfg: &Config, repo_id: &str, skill: &str, cancel: &AtomicBool) -> Result<DiffReport, EngineError> {
+        self.diff_at(cfg, crate::destination::COPILOT, repo_id, skill, cancel)
+    }
+
+    /// The same, for the copy in one destination. A later overwrite of that copy is checked against this comparison.
+    pub fn diff_at(&mut self, cfg: &Config, dest: &str, repo_id: &str, skill: &str, cancel: &AtomicBool) -> Result<DiffReport, EngineError> {
         let repo = cfg.find(repo_id).ok_or_else(|| failed(format!("no repository '{repo_id}' is set up")))?;
         if repo.kind == SourceKind::Plugins {
             return Err(failed("Copilot plugins cannot be compared as local files."));
         }
         pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
+        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
+            return Err(failed("Only a Skills source has a copy in this destination."));
+        }
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
-            self.diff_in(&mut s, repo, skill, cancel).map(|(report, review)| {
+            s.within(dest, false, |s| self.diff_in(s, repo, skill, cancel)).map(|(report, review)| {
                 self.skill_review = Some(review);
                 report
             })
@@ -2317,6 +2823,7 @@ impl Engine {
             theirs.push((file.path.clone(), content));
         }
         let review = SkillComparison {
+            dest: s.dest.clone(),
             source: repo.clone(),
             dir,
             name: skill.into(),
@@ -2330,14 +2837,22 @@ impl Engine {
     /// Preview: the files GitHub put in a skill, as they are on this PC. Only the files the record lists are read, so a
     /// file the user added is never opened. Asks GitHub nothing and changes nothing.
     pub fn preview(&mut self, cfg: &Config, repo_id: &str, skill: &str, cancel: &AtomicBool) -> Result<DiffReport, EngineError> {
+        self.preview_at(cfg, crate::destination::COPILOT, repo_id, skill, cancel)
+    }
+
+    /// The same, for the copy in one destination.
+    pub fn preview_at(&mut self, cfg: &Config, dest: &str, repo_id: &str, skill: &str, cancel: &AtomicBool) -> Result<DiffReport, EngineError> {
         let repo = cfg.find(repo_id).ok_or_else(|| failed(format!("no repository '{repo_id}' is set up")))?;
         if repo.kind == SourceKind::Plugins {
             return Err(failed("Copilot plugins cannot be opened as local files."));
         }
         pathsafe::check_component(skill).map_err(|e| failed(format!("'{skill}' is not a skill name ({e})")))?;
+        if dest != crate::destination::COPILOT && !repo.kind.is_skills() {
+            return Err(failed("Only a Skills source has a copy in this destination."));
+        }
         let mut s = self.begin(cfg, Access::ReadOnly)?;
         let result = if repo.kind.is_skills() {
-            preview_in(&s, repo_id, skill, cancel)
+            s.within(dest, false, |s| preview_in(s, repo_id, skill, cancel))
         } else {
             self.view_file(&mut s, repo, skill, true, cancel).map(|(report, _)| report).map_err(EngineError::from)
         };
@@ -2391,24 +2906,39 @@ impl Engine {
             }
             // A saved source can legitimately have no binding before its first check.
         } else {
-            let names: Vec<String> = s.state.repo(repo_id).map(|r| r.skills.iter().map(|k| k.name.clone()).collect()).unwrap_or_default();
-            for name in names {
-                if !delete_skills {
-                    report.kept.push((name, "kept as you asked".to_string()));
-                    continue;
-                }
-                let outcome = s.ensure_preflight().and_then(|()| s.applier.delete(&mut s.state, repo_id, &name));
-                match outcome {
-                    Ok(Applied::Done | Applied::Displaced { .. }) => report.deleted.push(name),
-                    Ok(Applied::Held(why)) => report.kept.push((name, why)),
-                    Err(e) => {
-                        s.suspect = true;
-                        report.kept.push((name, e.message));
+            // Every destination that has records of this source is cleaned on its own, with its own folder and rules.
+            let ids: Vec<String> = std::iter::once(s.dest.clone()).chain(s.slot_ids()).collect();
+            for id in ids {
+                s.at(&id, |s| {
+                    let prefix = if s.dest == crate::destination::COPILOT { String::new() } else { format!("{}: ", s.dest_name) };
+                    let names: Vec<String> = s.state.repo(repo_id).map(|r| r.skills.iter().map(|k| k.name.clone()).collect()).unwrap_or_default();
+                    for name in names {
+                        let label = format!("{prefix}{name}");
+                        if !delete_skills {
+                            report.kept.push((label, "kept as you asked".to_string()));
+                            continue;
+                        }
+                        let outcome = s.ensure_preflight().and_then(|()| s.applier.delete(&mut s.state, repo_id, &name));
+                        match outcome {
+                            Ok(Applied::Done | Applied::Displaced { .. }) => report.deleted.push(label),
+                            Ok(Applied::Held(why)) => report.kept.push((label, why)),
+                            Err(e) => {
+                                s.suspect = true;
+                                report.kept.push((label, e.message));
+                            }
+                        }
                     }
-                }
+                    if s.state.drop_repo(repo_id) {
+                        s.must_save = true;
+                    }
+                    s.lazy.remove(repo_id);
+                    s.must_save |= s.state.forget_lane_poll(repo_id);
+                });
             }
-            if s.state.drop_repo(repo_id) {
-                s.must_save = true;
+            for (id, why) in &s.blocked {
+                if delete_skills && cfg.delivers(repo_id, id, SourceKind::Skills) {
+                    report.kept.push((cfg.destinations.name_of(id).unwrap_or_else(|| id.clone()), format!("not changed: {why}")));
+                }
             }
         }
         self.schedule.forget(repo_id);

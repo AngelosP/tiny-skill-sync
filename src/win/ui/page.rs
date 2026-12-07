@@ -3659,6 +3659,7 @@ pub(super) mod tests {
             downloaded: 0,
             finished_at: NOW - 120,
             lists_nothing: answered && names.is_empty(),
+            copies: Vec::new(),
         };
         let repos = vec![lane("fixtures", skills), lane("fixtures-agents", agents), lane("fixtures-instructions", &[]), lane("fixtures-plugins", &[])];
         let found = [skills.len() as u32, agents.len() as u32, 0, 0];
