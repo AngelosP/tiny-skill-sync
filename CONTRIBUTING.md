@@ -254,7 +254,8 @@ disposable `USERPROFILE`, `LOCALAPPDATA`, `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGE
 values. Their sibling work folders must also be separate and disposable. The harness disables saved-token reads and
 app updates and never places test files in the real Copilot folders. Run the normal test and benchmark gates too.
 
-For destination work, run `scripts\dev.ps1 e2e -Only destinations` and compare its `destinations-*` screenshots with the
+For destination work, run `scripts\dev.ps1 test -Quick -Filter destination` and, for a window change, also
+`-Filter win::ui`; then run `scripts\dev.ps1 e2e -Only destinations` and compare its `destinations-*` screenshots with the
 approved designs. Each live profile has its own `claude-skills` and `codex-skills` folders; a test must never resolve
 `~\.claude\skills` or `~\.agents\skills`.
 
