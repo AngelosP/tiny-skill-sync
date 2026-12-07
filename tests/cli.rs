@@ -721,6 +721,24 @@ fn destination_choices_are_checked_with_plain_words_and_save_nothing_when_refuse
 }
 
 #[test]
+fn a_folder_that_overlaps_another_destination_is_refused_by_name_and_saves_nothing() {
+    let host = TestHost::new("cli-destinations-overlap");
+    let original = std::fs::read(host.config_file()).unwrap();
+    let inside_copilot = host.world.root.join("agents").join("team").display().to_string();
+    let inside_codex = host.world.codex_skills().join("team").display().to_string();
+    expect(&tss_words(&host, &["destination", "add", "Team", "--agents", &inside_copilot]), 3, &["The Agents folder overlaps the Copilot agents folder."]);
+    expect(&tss_words(&host, &["destination", "add", "Team", "--skills", &inside_codex]), 3, &["The Skills folder overlaps the Codex skills folder."]);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), original, "refused: nothing saved");
+
+    let apart = host.world.root.join("share").join("agents").display().to_string();
+    let ran = tss_words(&host, &["destination", "add", "Team", "--agents", &apart]);
+    assert!(ran.code == 0 && !ran.out.contains("Problem:"), "{ran:?}");
+    let saved = std::fs::read(host.config_file()).unwrap();
+    expect(&tss_words(&host, &["destination", "custom-1", "folder", "agents", &inside_copilot]), 3, &["The Agents folder overlaps the Copilot agents folder."]);
+    assert_eq!(std::fs::read(host.config_file()).unwrap(), saved, "the folder it had stays");
+}
+
+#[test]
 fn a_custom_destination_takes_only_the_types_it_has_a_folder_for() {
     let host = TestHost::new("cli-destinations-custom");
     let share = host.world.root.join("share");

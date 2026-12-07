@@ -1112,7 +1112,7 @@ impl Paths {
             Some(DestKind::Claude | DestKind::Codex) if kind == SourceKind::Skills => destination::builtin_root(dest, &env),
             Some(DestKind::Claude | DestKind::Codex) => Err(format!("{dest} only takes skills")),
             Some(DestKind::Custom) => match cfg.destinations.custom(dest).and_then(|c| c.folder(kind)) {
-                Some(folder) => destination::custom_root(folder, &env),
+                Some(folder) => destination::custom_root(kind, folder, &env),
                 None => Err(format!("{dest} has no folder for {}", destination::kind_word(kind))),
             },
             None => Err(format!("there is no destination '{}'", pathsafe::printable(dest))),

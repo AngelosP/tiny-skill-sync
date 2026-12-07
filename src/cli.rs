@@ -2155,31 +2155,31 @@ fn delivery_text(info: &DestinationInfo, type_info: &TypeInfo) -> String {
     format!("{} by default", on_off(type_info.default.on))
 }
 
-fn show_destination(out: &mut String, cfg: &Config, paths: Option<&Paths>, info: &DestinationInfo) {
+fn show_destination(out: &mut String, info: &DestinationInfo) {
     say!(out, "{} [{}]", printable(&info.name), info.id);
     for type_info in &info.types {
         let takes = info.kind == DestKind::Copilot || type_info.supported || (info.kind == DestKind::Custom && type_info.kind != SourceKind::Plugins);
         if !takes {
             continue;
         }
-        let folder = match paths.filter(|_| type_info.kind != SourceKind::Plugins).map(|p| p.destination_root(cfg, &info.id, type_info.kind)) {
-            Some(Ok(root)) => format!(" Folder: {}", root.display()),
-            Some(Err(_)) if info.kind == DestKind::Custom => String::new(),
-            Some(Err(why)) => format!(" Folder: not available ({})", printable(&why)),
-            None => String::new(),
-        };
+        let folder = type_info.folder.as_deref().map_or_else(String::new, |f| format!(" Folder: {}", printable(f)));
         say!(out, "  {}: {}.{folder}", type_info.kind.heading(), delivery_text(info, type_info));
+    }
+    if let Some(why) = &info.problem {
+        say!(out, "  Problem: {}", printable(why));
     }
 }
 
 fn show_destinations(host: &dyn Host, out: &mut String, cfg: &Config, portable: bool, only: Option<&str>) {
-    let paths = paths(host, cfg, portable).ok();
-    let list = cfg.destination_list();
+    let list = match paths(host, cfg, portable) {
+        Ok(paths) => crate::engine::destination_list(&paths, cfg),
+        Err(_) => cfg.destination_list(),
+    };
     if only.is_none() {
         say!(out, "Destinations (where a source's items are delivered; Copilot always is):");
     }
     for info in list.iter().filter(|d| only.is_none_or(|id| d.id == id)) {
-        show_destination(out, cfg, paths.as_ref(), info);
+        show_destination(out, info);
     }
 }
 
@@ -2233,6 +2233,9 @@ fn destination_command(host: &dyn Host, out: &mut String, command: DestinationCo
             return Ok(EXIT_OK);
         }
     };
+    if let Ok(p) = paths(host, &cfg, portable) {
+        crate::engine::check_destination_change(&p, &before, &cfg, &id).map_err(usage)?;
+    }
     cfg.check_destinations().map_err(usage)?;
     if cfg == before {
         say!(out, "Nothing changed: that is already the setting.");

@@ -316,7 +316,7 @@ fn moving_a_custom_folder_that_holds_files_is_refused_for_that_copy_only() {
 
     let repo = lane_report(&report, &agents);
     match &copy(repo, &r.team).outcome {
-        Outcome::Failed(f) => assert!(f.message.contains("another destination root"), "{f:?}"),
+        Outcome::Failed(f) => assert!(f.message.contains("is not the one that holds the files already delivered"), "{f:?}"),
         other => panic!("expected Team's copy to be refused, got {other:?}"),
     }
     assert!(!moved.exists(), "nothing was written to the new folder");

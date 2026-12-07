@@ -368,6 +368,22 @@ and work folder (`recover` runs per slot), never from today's settings; a destin
 records, which stay dormant and are neither updated nor deleted. Start-up sweeps only a destination's own work folder
 names, and only when every lane is skills.
 
+**Problems and the folders Settings shows.** `engine::destination_list(paths, cfg)` is `Config::destination_list`
+plus what only the disk can tell: for each destination, `DestinationInfo::problem` (`None`, or why the destination
+cannot be used, in the words a check gives) and, for a built-in destination, the resolved folder in
+`TypeInfo::folder` (a custom destination keeps the text its owner typed; Plugins never have one). It places the
+folders exactly as a check does (`judge` in `engine\roots.rs`), but reads each record without writing and never
+quarantines one. A destination nobody uses (nothing delivers to it and it has no record) is placed alone and released,
+so it never blocks one that is in use. It reads the disk: call it where a check would run (opening a page), not on
+every paint. `engine::check_destination_change(paths, before, after, dest)` is for a save: it places `dest` after every
+other destination, in use or not, and refuses with that problem only when `after` gives `dest` a problem `before` did
+not, so a clash with a destination that is switched off is refused now rather than on the day it is turned on, and an
+old problem never blocks an unrelated edit. `set_custom_folder` already refuses a folder that is empty or not usable
+on its own; the clashes need the call. Every text starts with a word, never a path, because the window and `tss`
+capitalise the first letter, and names its type (`The Agents folder overlaps the Copilot agents folder.`, `The Skills
+folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the one that holds the files already
+delivered from source 'x' (they are in ...): choose that folder again`).
+
 **Per-copy addressing.** Each lane report and each look at the disk has one entry per destination copy
 (`RepoReport::copies` holds `CopyReport`s, `VerifyReport::copies` holds `CopyVerify`s: destination ID, name and
 outcome or rows). Choosing on a copy is addressed by
@@ -379,9 +395,11 @@ keeping or managing it again changes no other copy. `remove_source` forgets the 
 files stay unless `--delete-skills` deletes the skills of a Skills source, each by its own destination's rules.
 A copy of an Agents or Instructions file that fails midway reports only a copy-level failure (no per-file row).
 
-**`tss`.** `tss destination` lists the destinations, `tss destination ID default KIND=on|off|default`,
+**`tss`.** `tss destinations` lists the destinations with the folder of each type and, when there is one, a `Problem:`
+line. `tss destination ID default KIND=on|off|default`,
 `add NAME [--skills DIR] [--agents DIR] [--instructions DIR]`, `ID folder KIND DIR|none`, `ID rename NAME` and
-`remove ID` change them. `tss source REPO destination DEST KIND=on|off|default` is the per-source override.
+`remove ID` change them; `add` and `folder` are refused (exit 3, nothing saved) when they would give the destination a
+problem. `tss source REPO destination DEST KIND=on|off|default` is the per-source override.
 `tss check` and `tss status` show a section per destination copy, `tss check REPO --delete-all --destination DEST`
 confirms one copy's empty listing, and `tss resolve REPO ITEM ACTION --destination DEST` settles one copy. A row of
 another destination's copy carries that destination's name after the item (`! alpha (Codex): Update held: edited
