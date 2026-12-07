@@ -148,7 +148,7 @@ function Get-E2eAppEnv($c, [hashtable]$More = @{}) {
         if ($envForApp.USERPROFILE -ne (Join-Path $c.Root 'user') -or $envForApp.LOCALAPPDATA -ne (Join-Path $c.Root 'local')) {
             throw 'Places requires its own profile folders.'
         }
-        foreach ($key in 'TSS_HOME', 'TSS_SKILLS_DIR', 'TSS_AGENTS_DIR', 'TSS_INSTRUCTIONS_DIR', 'TSS_TEST_ROOT') { $envForApp[$key] = $null }
+        foreach ($key in 'TSS_HOME', 'TSS_SKILLS_DIR', 'TSS_AGENTS_DIR', 'TSS_INSTRUCTIONS_DIR', 'TSS_CLAUDE_SKILLS_DIR', 'TSS_CODEX_SKILLS_DIR', 'TSS_TEST_ROOT') { $envForApp[$key] = $null }
         $envForApp.PATH = $bin
         $envForApp.TSS_LIVE_GH_EXE = $null
         $envForApp.TSS_COPILOT_CLI = Join-Path $bin 'no-copilot.exe'
@@ -320,7 +320,7 @@ function Test-Places {
         $copilot = Join-Path $user '.copilot'
         $skills = Join-Path $copilot 'skills'
         $appDir = Join-Path $local 'tiny-skill-sync'
-        $real = @{ TSS_HOME = $null; TSS_SKILLS_DIR = $null; TSS_AGENTS_DIR = $null; TSS_INSTRUCTIONS_DIR = $null; USERPROFILE = $user; LOCALAPPDATA = $local }
+        $real = @{ TSS_HOME = $null; TSS_SKILLS_DIR = $null; TSS_AGENTS_DIR = $null; TSS_INSTRUCTIONS_DIR = $null; TSS_CLAUDE_SKILLS_DIR = $null; TSS_CODEX_SKILLS_DIR = $null; USERPROFILE = $user; LOCALAPPDATA = $local }
 
         # What a computer that uses Copilot already has: a skill written by hand, and Copilot's own files.
         New-Item -ItemType Directory -Force (Join-Path $skills 'my-own'), $local | Out-Null
@@ -332,6 +332,7 @@ function Test-Places {
         $seen = (New-LiveStartInfo $c.Root 'tss.exe' @() (Get-EnvOf $c $real)).EnvironmentVariables
         $safe = $seen['USERPROFILE'] -eq $user -and $seen['LOCALAPPDATA'] -eq $local -and -not $seen.ContainsKey('TSS_HOME') -and -not $seen.ContainsKey('TSS_SKILLS_DIR') -and
             -not $seen.ContainsKey('TSS_AGENTS_DIR') -and -not $seen.ContainsKey('TSS_INSTRUCTIONS_DIR') -and -not $seen.ContainsKey('TSS_TEST_ROOT') -and
+            -not $seen.ContainsKey('TSS_CLAUDE_SKILLS_DIR') -and -not $seen.ContainsKey('TSS_CODEX_SKILLS_DIR') -and
             $seen['PATH'] -eq (Join-Path $c.Root 'bin') -and $seen['TSS_NO_SAVED_TOKEN'] -eq '1'
         Check 'a program started this way sees the throwaway profile and no TSS_ folders' $safe "USERPROFILE=$($seen['USERPROFILE']); LOCALAPPDATA=$($seen['LOCALAPPDATA'])"
         if (-not $safe) { throw 'refusing to start the app: it could use the real folders' }
@@ -4423,6 +4424,102 @@ function Test-TokenWizard {
     } finally { Close-Env $tools }
 }
 
+# ---------------------------------------------------------------- destinations
+
+# One source delivered to Copilot, Claude Code, Codex and a custom folder. Each copy is owned and held on its own: an
+# edit to the Codex copy holds only that copy while the others update, a decision about it touches nothing else, and
+# turning a destination off deletes nothing there.
+function Test-Destinations {
+    $c = New-Env 'destinations'
+    try {
+        $claude = Join-Path $c.Root 'claude-skills'
+        $codex = Join-Path $c.Root 'codex-skills'
+        $team = Join-Path $c.Root 'team-skills'
+        New-Item -ItemType Directory -Force $team | Out-Null
+        $same = { param([string]$Dir) @(Compare-WithUpstream $Dir $c.Repo $c.Ref 'skills') }
+
+        $r = Tss $c @('destination', 'add', 'Team library', '--skills', $team)
+        $teamId = if ($r.Text -match '(custom-\d+)') { $Matches[1] } else { $null }
+        Check 'a custom destination is added with its own ID' ($r.Code -eq 0 -and $teamId) "exit $($r.Code)"
+        if (-not $teamId) { throw 'no custom destination ID' }
+        $r = Tss $c @('destination', 'claude', 'default', 'skills=on')
+        Check 'Claude Code skills can be turned on in Settings' ($r.Code -eq 0) ''
+        $r = Tss $c @('destination', $teamId, 'default', 'skills=on')
+        Check 'the custom destination can be turned on in Settings' ($r.Code -eq 0) ''
+        $r = Tss $c @('destination')
+        Check 'tss destination lists Copilot, Claude Code, Codex and Team library' ($r.Code -eq 0 -and $r.Text -match 'Copilot' -and $r.Text -match 'Claude Code' -and $r.Text -match 'Codex' -and $r.Text -match 'Team library') ''
+
+        Start-Installed $c
+        foreach ($d in @(@{ Name = 'Claude Code'; Dir = $claude }, @{ Name = 'Team library'; Dir = $team })) {
+            [void](Wait-Live { Test-Path -LiteralPath (Join-Path $d.Dir 'alpha\scripts\hello.ps1') } "the first install into $($d.Name)" 60)
+        }
+        Wait-Settled $c
+        foreach ($d in @(@{ Name = 'Copilot'; Dir = $c.Skills }, @{ Name = 'Claude Code'; Dir = $claude }, @{ Name = 'Team library'; Dir = $team })) {
+            $diff = & $same $d.Dir
+            Check "$($d.Name) received exactly the skills on GitHub" ($diff.Count -eq 0) ($diff -join '; ')
+        }
+        Check 'Codex is off by default and received nothing' ((Get-Entries $codex) -eq '') (Get-Entries $codex)
+        Check 'no work folder or record lands inside a destination folder' ((Get-Entries $claude) -eq 'alpha,beta,gamma' -and (Get-Entries $team) -eq 'alpha,beta,gamma') "claude: $(Get-Entries $claude); team: $(Get-Entries $team)"
+
+        $r = Tss $c @('source', $c.Id, 'destination', 'codex', 'skills=on')
+        Check 'one source can turn Codex on for itself' ($r.Code -eq 0) ''
+        $tries = 0
+        do { $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report); $there = Test-Path -LiteralPath (Join-Path $codex 'alpha\scripts\hello.ps1'); if (-not $there) { Start-Sleep 3 } } while (-not $there -and $tries -lt 4)
+        Wait-Settled $c
+        $diff = & $same $codex
+        Check 'the next check delivers to Codex as well' ($there -and $diff.Count -eq 0) ($diff -join '; ')
+
+        $codexMd = Join-Path $codex 'alpha\SKILL.md'
+        $codexGuide = Join-Path $codex 'alpha\references\guide.md'
+        $guideBefore = Get-BlobId $codexGuide
+        [IO.File]::AppendAllText($codexMd, "`nmy Codex line`n")
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/alpha/references/guide.md'; Text = "# Guide`n`nupstream moved on`n" }) 'live: alpha changes')
+        $tries = 0
+        do {
+            $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report)
+            $moved = @($c.Skills, $claude, $team | Where-Object { [IO.File]::ReadAllText((Join-Path $_ 'alpha\references\guide.md')) -match 'moved on' }).Count -eq 3
+            if (-not $moved) { Start-Sleep 5 }
+        } while (-not $moved -and $tries -lt 4)
+        Check 'Copilot, Claude Code and Team library took the update' $moved "$tries check(s)"
+        Check 'the edited Codex copy kept the edit and was not half updated' ([IO.File]::ReadAllText($codexMd) -match 'my Codex line' -and (Get-BlobId $codexGuide) -eq $guideBefore) ''
+        $r = Tss $c @('status')
+        $at = $r.Text.IndexOf(' in Codex [codex]:')
+        $copilotPart = if ($at -ge 0) { $r.Text.Substring(0, $at) } else { $r.Text }
+        $codexPart = if ($at -ge 0) { $r.Text.Substring($at) } else { '' }
+        $named = $codexPart -match 'alpha: Edited locally' -and $codexPart -match "tss resolve $($c.Id) alpha replace --destination codex"
+        Check 'status names only the Codex copy of alpha and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
+
+        $r = Tss $c @('resolve', $c.Id, 'alpha', 'keep', '--destination', 'codex')
+        Check 'keep the Codex copy as mine: ok' ($r.Code -eq 0) ''
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/alpha/references/guide.md'; Text = "# Guide`n`nupstream again`n" }) 'live: alpha changes again')
+        $tries = 0
+        do { $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report); $moved = [IO.File]::ReadAllText((Join-Path $c.Skills 'alpha\references\guide.md')) -match 'again'; if (-not $moved) { Start-Sleep 5 } } while (-not $moved -and $tries -lt 4)
+        Check 'keeping the Codex copy does not stop the Copilot copy updating' $moved "$tries check(s)"
+        Check 'the kept Codex copy is never touched' ([IO.File]::ReadAllText($codexMd) -match 'my Codex line' -and (Get-BlobId $codexGuide) -eq $guideBefore) ''
+
+        $r = Tss $c @('resolve', $c.Id, 'alpha', 'manage', '--destination', 'codex')
+        Check 'hand the Codex copy back: ok' ($r.Code -eq 0) ''
+        $r = Tss $c @('resolve', $c.Id, 'alpha', 'replace', '--destination', 'codex')
+        Check 'replace the Codex copy with GitHub''s: ok' ($r.Code -eq 0) ''
+        $diff = & $same $codex
+        Check 'the Codex copy now equals GitHub' ($diff.Count -eq 0) ($diff -join '; ')
+        $saved = @(Get-ChildItem -LiteralPath $c.Root -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$codex\*" -and $_.FullName -notlike "$($c.Root)\bin\*" -and $_.FullName -notlike "$($c.Root)\out\*" -and $_.Name -ne 'engine.lock' } | Select-String -SimpleMatch 'my Codex line' -List)
+        Check 'the replaced Codex edit was saved in a backup' ($saved.Count -ge 1) (($saved | ForEach-Object { $_.Path.Substring($c.Root.Length) }) -join ', ')
+
+        $r = Tss $c @('resolve', $c.Id, 'alpha', 'keep', '--destination', 'nowhere')
+        Check 'an unknown destination is refused and names the real ones' ($r.Code -eq 2 -and $r.Text -match 'codex') "exit $($r.Code)"
+
+        $codexStamp = Get-DiskStamp $codex
+        $r = Tss $c @('source', $c.Id, 'destination', 'codex', 'skills=off')
+        Check 'Codex can be turned off for this source' ($r.Code -eq 0 -and $r.Text -match 'deletes nothing') ''
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/beta/SKILL.md'; Text = "---`nname: beta`ndescription: beta moved on`n---`n" }) 'live: beta changes')
+        $tries = 0
+        do { $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report); $moved = (Read-Skill $c 'beta\SKILL.md') -match 'moved on'; if (-not $moved) { Start-Sleep 5 } } while (-not $moved -and $tries -lt 4)
+        Check 'after Codex is turned off, the other copies still update' $moved "$tries check(s)"
+        Check 'turning Codex off deleted and changed nothing there' ((Get-DiskStamp $codex) -eq $codexStamp) ''
+    } finally { Close-Env $c }
+}
+
 # ---- more scenarios go above this line
 
 # ---------------------------------------------------------------- run
@@ -4436,6 +4533,7 @@ $scenarios = [ordered]@{
     'autodetect'   = 'Test-Autodetect'
     'changes'      = 'Test-Changes'
     'local-edit'   = 'Test-LocalEdit'
+    'destinations' = 'Test-Destinations'
     'converged'    = 'Test-Converged'
     'edit-stopped' = 'Test-EditStopped'
     'holds'        = 'Test-Holds'

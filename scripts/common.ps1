@@ -169,7 +169,7 @@ function New-LiveRoot([string]$Prefix, [string]$Build = 'release') {
     $root = Join-Path $TempRoot ("tss-$Prefix-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
     try {
-        foreach ($d in 'home', 'skills', 'agents', 'instructions', 'bin', 'out') { New-Item -ItemType Directory -Path (Join-Path $root $d) | Out-Null }
+        foreach ($d in 'home', 'skills', 'agents', 'instructions', 'claude-skills', 'codex-skills', 'bin', 'out') { New-Item -ItemType Directory -Path (Join-Path $root $d) | Out-Null }
         $from = Get-ExeDir $Build
         foreach ($exe in 'tiny-skill-sync.exe', 'tss.exe') {
             $built = Join-Path $from $exe
@@ -214,6 +214,8 @@ function New-LiveStartInfo($Root, [string]$Exe, [string[]]$AppArgs, [hashtable]$
     $psi.EnvironmentVariables['TSS_SKILLS_DIR'] = Join-Path $Root 'skills'
     $psi.EnvironmentVariables['TSS_AGENTS_DIR'] = Join-Path $Root 'agents'
     $psi.EnvironmentVariables['TSS_INSTRUCTIONS_DIR'] = Join-Path $Root 'instructions'
+    $psi.EnvironmentVariables['TSS_CLAUDE_SKILLS_DIR'] = Join-Path $Root 'claude-skills'
+    $psi.EnvironmentVariables['TSS_CODEX_SKILLS_DIR'] = Join-Path $Root 'codex-skills'
     foreach ($key in @($Env.Keys)) {
         if ($null -eq $Env[$key]) { $psi.EnvironmentVariables.Remove($key) } else { $psi.EnvironmentVariables[$key] = [string]$Env[$key] }
     }
@@ -269,12 +271,15 @@ function Invoke-InSandbox {
         }
     }
     $savedDirs = $env:TSS_HOME, $env:TSS_SKILLS_DIR, $env:TSS_AGENTS_DIR, $env:TSS_INSTRUCTIONS_DIR, $env:TSS_NO_APP_UPDATES
+    $savedAssistants = $env:TSS_CLAUDE_SKILLS_DIR, $env:TSS_CODEX_SKILLS_DIR
     $savedTools = $env:TSS_GH_EXE, $env:TSS_GIT_EXE, $env:TSS_LIVE_GH_EXE, $env:TSS_NO_SAVED_TOKEN
     try {
         $env:TSS_HOME = Join-Path $Root 'home'
         $env:TSS_SKILLS_DIR = Join-Path $Root 'skills'
         $env:TSS_AGENTS_DIR = Join-Path $Root 'agents'
         $env:TSS_INSTRUCTIONS_DIR = Join-Path $Root 'instructions'
+        $env:TSS_CLAUDE_SKILLS_DIR = Join-Path $Root 'claude-skills'
+        $env:TSS_CODEX_SKILLS_DIR = Join-Path $Root 'codex-skills'
         $env:TSS_NO_APP_UPDATES = '1'
         $env:TSS_GH_EXE = $env:TSS_GIT_EXE = $disabledTool
         if ($ReadOnlyTools) {
@@ -287,6 +292,7 @@ function Invoke-InSandbox {
         & $Body
     } finally {
         $env:TSS_HOME, $env:TSS_SKILLS_DIR, $env:TSS_AGENTS_DIR, $env:TSS_INSTRUCTIONS_DIR, $env:TSS_NO_APP_UPDATES = $savedDirs
+        $env:TSS_CLAUDE_SKILLS_DIR, $env:TSS_CODEX_SKILLS_DIR = $savedAssistants
         $env:TSS_GH_EXE, $env:TSS_GIT_EXE, $env:TSS_LIVE_GH_EXE, $env:TSS_NO_SAVED_TOKEN = $savedTools
     }
 }
