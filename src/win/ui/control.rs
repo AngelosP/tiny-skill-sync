@@ -17,8 +17,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, MapWindowPoints, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
+    BeginPaint, DC_BRUSH, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetStockObject, HDC,
+    MapWindowPoints, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetDCBrushColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -48,6 +48,7 @@ use super::page::{self, Hit, SplitKey};
 use super::paint::{self, Font, Rect, Tone, glyph};
 use super::theme::{self, Role};
 use super::{register_class, scale, text_of};
+use crate::board::CopyWitness;
 use crate::win::wide;
 
 pub const CTL_CLASS: &str = "TinySkillSyncCtl";
@@ -167,6 +168,15 @@ pub enum Mark {
     Glyph(char, Role),
 }
 
+/// A copy chooser entry. Labels may match; its destination, lane and witness identify the copy.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CopyChoice {
+    pub label: String,
+    pub destination_id: String,
+    pub lane: String,
+    pub witness: CopyWitness,
+}
+
 /// What a control is and how it is drawn. Its text is the window text.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Look {
@@ -194,6 +204,13 @@ pub enum Look {
         open: bool,
         marks: Vec<(char, Role)>,
         warn: bool,
+        summary: Option<String>,
+    },
+    /// A destination name and caption, with status at the right. The ID distinguishes reused row controls.
+    DestinationRow {
+        destination_id: String,
+        custom: bool,
+        overridden: bool,
     },
     /// A skill header. `disclosure` is its expanded state, or None for a flat row.
     Row {
@@ -220,6 +237,8 @@ pub enum Look {
     },
     /// A read-only box for a one-time sign-in code, not a credential edit.
     Code,
+    /// Native Static immediately before an Edit so Windows associates its accessible name.
+    EditLabel,
     /// A native edit. Its id stays with this field. Text is used only to initialize a plain edit;
     /// it is never read back into a surface and a secret edit always starts blank.
     Edit {
@@ -228,6 +247,11 @@ pub enum Look {
     /// A button that offers a list. Its window text is the entry, optionally preceded by its purpose and a newline.
     Combo {
         items: Vec<String>,
+    },
+    CopyCombo {
+        row_key: String,
+        choices: Vec<CopyChoice>,
+        selected: usize,
     },
     Splitter,
     /// A source in the list: a mark, then lines and type icons laid out by the page, at places relative to the
@@ -241,7 +265,7 @@ pub enum Look {
 
 impl Look {
     fn interactive(&self) -> bool {
-        !matches!(self, Look::Text { .. } | Look::Pill { .. } | Look::Code)
+        !matches!(self, Look::Text { .. } | Look::Pill { .. } | Look::Code | Look::EditLabel)
     }
 }
 
@@ -330,6 +354,12 @@ fn ctl_of(hwnd: HWND) -> Option<&'static RefCell<Ctl>> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Ctl>;
     // Only ours: the pointer was put there in WM_NCCREATE and lives until WM_NCDESTROY.
     (!ptr.is_null() && class_is(hwnd, CTL_CLASS)).then(|| unsafe { &*ptr })
+}
+
+pub(super) fn destination_id(hwnd: HWND) -> Option<String> {
+    let control = ctl_of(hwnd)?.try_borrow().ok()?;
+    let Look::DestinationRow { destination_id, .. } = &control.look else { return None };
+    Some(destination_id.clone())
 }
 
 fn panel_of(hwnd: HWND) -> Option<&'static RefCell<Panel>> {
@@ -465,18 +495,38 @@ fn activate(hwnd: HWND) {
         }
         Err(_) => return,
     };
-    match look {
-        Look::Splitter | Look::Code | Look::Edit { .. } => {}
+    match &look {
+        Look::Splitter | Look::Code | Look::EditLabel | Look::Edit { .. } => {}
         Look::Row { disclosure: None, commands, .. } => {
             if !commands.is_empty() {
                 notify(hwnd, ROW_MENU);
             }
         }
         Look::Combo { items } => {
-            let Some(text) = choose_combo(&text_of(hwnd), &items, |entries, checked| menu(hwnd, entries, checked, false)) else { return };
+            let Some(text) = choose_combo(&text_of(hwnd), items, |entries, checked| menu(hwnd, entries, checked, false)) else { return };
             if unsafe { IsWindow(hwnd) } == 0 {
                 return;
             }
+            unsafe { SetWindowTextW(hwnd, wide(&text).as_ptr()) };
+            notify(hwnd, CBN_SELENDOK);
+        }
+        Look::CopyCombo { choices, selected, .. } => {
+            let labels: Vec<_> = choices.iter().map(|c| c.label.as_str()).collect();
+            let Some(next) = menu(hwnd, &labels, Some(*selected), false) else { return };
+            let Some(value) = labels.get(next) else { return };
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return;
+            }
+            let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) else { return };
+            // A refresh while the menu is open may replace the row or its copies.
+            if c.look != look {
+                return;
+            }
+            if let Look::CopyCombo { selected, .. } = &mut c.look {
+                *selected = next;
+            }
+            drop(c);
+            let text = two_lines("Copy to repair", value);
             unsafe { SetWindowTextW(hwnd, wide(&text).as_ptr()) };
             notify(hwnd, CBN_SELENDOK);
         }
@@ -485,6 +535,14 @@ fn activate(hwnd: HWND) {
             notify(hwnd, BN_CLICKED);
         }
     }
+}
+
+/// Read the choice by identity, not by the combo's window text.
+#[allow(dead_code, reason = "the window dispatches this choice in the wiring leg")]
+pub fn selected_copy(hwnd: HWND) -> Option<CopyChoice> {
+    let c = ctl_of(hwnd)?.try_borrow().ok()?;
+    let Look::CopyCombo { choices, selected, .. } = &c.look else { return None };
+    choices.get(*selected).cloned()
 }
 
 /// The two lines of a list entry: its window text is both, so a screen reader reads the status with the name.
@@ -630,27 +688,46 @@ struct SectionParts {
     title: Rect,
     warn: Option<Rect>,
     marks: Vec<Rect>,
+    summary: Option<Rect>,
+}
+
+fn section_marks_width(n_marks: usize) -> i32 {
+    // A mark's ink starts 4 inside its cell; with 12 more it ends level with the other controls in the card.
+    if n_marks > 0 { 12 + 22 * n_marks as i32 } else { 0 }
+}
+
+pub(super) fn section_summary_fits(w: i32, title_w: i32, summary_w: i32, warn: bool, n_marks: usize) -> bool {
+    w - section_marks_width(n_marks) - 52 - 8 >= title_w + 2 + if warn { 22 } else { 0 } + summary_w + 8
 }
 
 /// Where a section header draws its parts. The title is cut before the warning after it or the marks at the right
 /// move; without a warning the title takes all the room there is. A warning that cannot fit is left out.
-fn section_parts([x, y, w, h]: Rect, title_w: i32, warn: bool, n_marks: usize) -> SectionParts {
+fn section_parts([x, y, w, h]: Rect, title_w: i32, warn: bool, n_marks: usize, summary_w: i32) -> SectionParts {
     const MARK: i32 = 22;
     const WARN: i32 = 16;
     const LEFT: i32 = 52;
-    // A mark's ink is 4 inside its cell; the extra 12 puts it where a switch or a list ends, 16 inside the card.
-    const EDGE: i32 = 12;
-    let marks_left = x + w - if n_marks > 0 { EDGE } else { 0 } - MARK * n_marks as i32;
-    let room = marks_left - 8 - (x + LEFT);
+    let marks_left = x + w - section_marks_width(n_marks);
+    let inline = summary_w > 0 && section_summary_fits(w, title_w, summary_w, warn, n_marks);
+    let stacked = summary_w > 0 && !inline;
+    let row_h = if stacked { h - 16 } else { h };
+    let summary = if inline {
+        Some([marks_left - 8 - summary_w, y, summary_w, row_h])
+    } else if stacked {
+        Some([x + LEFT, y + row_h - 2, (w - LEFT - 8).max(0), 16])
+    } else {
+        None
+    };
+    let room = marks_left - 8 - (x + LEFT) - if inline { summary_w + 8 } else { 0 };
     let warn = warn && room >= 6 + WARN;
     let tw = if warn { (title_w + 2).min(room - 6 - WARN) } else { room.max(0) };
-    let title = [x + LEFT, y, tw, h];
+    let title = [x + LEFT, y, tw, row_h];
     SectionParts {
-        chevron: [x + 4, y, 20, h],
-        icon: [x + 28, y, 20, h],
+        chevron: [x + 4, y, 20, row_h],
+        icon: [x + 28, y, 20, row_h],
         title,
-        warn: warn.then_some([x + LEFT + tw + 6, y, WARN, h]),
-        marks: (0..n_marks).map(|i| [marks_left + MARK * i as i32, y, MARK, h]).collect(),
+        warn: warn.then_some([x + LEFT + tw + 6, y, WARN, row_h]),
+        marks: (0..n_marks).map(|i| [marks_left + MARK * i as i32, y, MARK, row_h]).collect(),
+        summary,
     }
 }
 
@@ -762,6 +839,53 @@ fn draw_nav(at: Rect, mark: &Mark, ink: Role, selected: bool, tint: Role, text: 
     }
 }
 
+const DEST_TEXT_INSET: i32 = 16;
+const DEST_STATUS_INSET: i32 = 36;
+
+fn destination_status_width(w: i32, status_w: i32) -> i32 {
+    (status_w + 4).min(w.saturating_sub(DEST_TEXT_INSET + DEST_STATUS_INSET).max(0) / 2)
+}
+
+pub(super) fn destination_caption_width(w: i32, status_w: i32) -> i32 {
+    (w - DEST_TEXT_INSET - DEST_STATUS_INSET - destination_status_width(w, status_w) - 8).max(0)
+}
+
+fn draw_destination([x, y, w, h]: Rect, text: &str, custom: bool, overridden: bool, interactive: bool, dpi: u32) {
+    let mut fields = text.splitn(3, '\n');
+    let title = fields.next().unwrap_or_default();
+    let caption = fields.next().unwrap_or_default();
+    let status = fields.next().unwrap_or_default();
+    let left = x + DEST_TEXT_INSET;
+    let status_w = paint::measure(status, Font::Caption, 0, dpi).0;
+    let tw = destination_caption_width(w, status_w);
+    let top = y + 8;
+    if custom {
+        let label = "Custom";
+        let name = title.strip_suffix(" (Custom)").unwrap_or(title);
+        let chip_w = paint::measure(label, Font::Caption, 0, dpi).0 + 12;
+        let name_w = (paint::measure(name, Font::Body, 0, dpi).0 + 2).min((tw - chip_w - 8).max(0));
+        paint::line([left, top, name_w, 20], name, Font::Body, Role::Text);
+        let chip = [left + name_w + 8, top + 2, chip_w, 16];
+        if chip[0] + chip_w <= left + tw {
+            paint::fill(chip, 8, Role::Ctl, Role::CtlBorder);
+            paint::text(chip, label, Font::Caption, Role::Text2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
+    } else {
+        paint::line([left, top, tw, 20], title, Font::Body, Role::Text);
+    }
+    paint::text([left, top + 20, tw, h - 36], caption, Font::Caption, Role::Text2, DT_WORDBREAK | DT_EDITCONTROL);
+    let sw = destination_status_width(w, status_w);
+    let right = x + w - DEST_STATUS_INSET;
+    let ink = if overridden { Role::AccentText } else { Role::Text2 };
+    paint::text([right - sw, y, sw, h], status, Font::Caption, ink, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    if interactive {
+        paint::glyph([right + 6, y, 18, h], glyph::CHEVRON_RIGHT, 12, Role::Text2);
+    }
+    if overridden {
+        paint::fill([x, y + 5, 3, h - 10], 2, Role::Accent, Role::None);
+    }
+}
+
 pub(super) fn draw_splitter([x, y, w, h]: Rect, active: bool, focused: bool) {
     let stripe = |width: i32| {
         let width = width.min(w);
@@ -851,15 +975,25 @@ fn draw_ctl(hwnd: HWND) {
         }
         Look::Source { mark, selected, parts } => draw_source(c.at, mark, *selected, tint, parts),
         Look::Nav { mark, ink, selected } => draw_nav(c.at, mark, *ink, *selected, tint, &text),
-        Look::Section { title, icon, open, marks, warn } => {
+        Look::DestinationRow { custom, overridden, .. } => {
+            if tint == Role::Sel {
+                let lit = panel_of(unsafe { GetParent(hwnd) }).and_then(|p| p.try_borrow().ok()?.hot_band);
+                draw_row_tint(c.at, lit.map_or((0, 0), |(_, band)| band.corners_of(c.at)), tint);
+            }
+            draw_destination(c.at, &text, *custom, *overridden, enabled, dpi);
+        }
+        Look::Section { title, icon, open, marks, warn, summary } => {
             // The panel lights the whole header under the pointer; only a press is drawn here.
             if tint == Role::Sel {
                 let [sx, sy, sw, sh] = if *open { c.at } else { [x + 1, y + 1, w - 2, h - 2] };
                 paint::fill([sx, sy, sw, sh], if *open { 4 } else { 5 }, tint, Role::None);
             }
-            // Only a warning needs to know where the title ends.
-            let title_w = if *warn { paint::measure(title, Font::Strong, 0, dpi).0 } else { 0 };
-            let parts = section_parts(c.at, title_w, *warn, marks.len());
+            let title_w = if *warn || summary.is_some() { paint::measure(title, Font::Strong, 0, dpi).0 } else { 0 };
+            let summary_w = summary.as_ref().map_or(0, |s| paint::measure(s, Font::Caption, 0, dpi).0 + 2);
+            let parts = section_parts(c.at, title_w, *warn, marks.len(), summary_w);
+            if let (Some(at), Some(text)) = (parts.summary, summary) {
+                paint::line(at, text, Font::Caption, Role::Text2);
+            }
             paint::glyph(parts.chevron, if *open { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }, 14, Role::Text2);
             paint::glyph(parts.icon, *icon, 16, Role::Text);
             paint::line(parts.title, title, Font::Strong, Role::Text);
@@ -966,8 +1100,8 @@ fn draw_ctl(hwnd: HWND) {
             }
             paint::text([x + 11, y, w - 22, h], &text, Font::Mono, Role::Text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        Look::Edit { .. } => {} // Native edits paint their own text.
-        Look::Combo { .. } => {
+        Look::EditLabel | Look::Edit { .. } => {} // Native controls paint their own text.
+        Look::Combo { .. } | Look::CopyCombo { .. } => {
             paint::fill(c.at, 4, Role::Ctl, Role::CtlBorder);
             if !theme::contrast() {
                 paint::fill_argb([x + 3, y + h - 1, w - 6, 1], 0, theme::color(Role::CtlBottom), 0);
@@ -1046,7 +1180,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 if matches!(c.look, Look::Row { .. }) && !c.down {
                     row_tool_move(hwnd, &mut c, wp, lp);
-                } else if matches!(c.look, Look::Source { .. }) && !c.down {
+                } else if matches!(c.look, Look::Source { .. } | Look::DestinationRow { .. }) && !c.down {
                     source_tool_move(hwnd, &mut c, wp, lp);
                 }
                 if changed {
@@ -1332,8 +1466,12 @@ pub fn set(panel: HWND, surface: Surface) {
                 if matches!(before.look, Look::Row { .. }) && (hwnd == captured || moved_dpi || before != *item) {
                     reset_row(hwnd);
                 } else if hwnd == captured
-                    && matches!(before.look, Look::Button { .. })
-                    && (matches!(page::hit(before.id), Hit::Skill(..) | Hit::DiffAction(_)) || p.surface.source_id != surface.source_id || !item.enabled)
+                    && (matches!(before.look, Look::DestinationRow { .. } | Look::CopyCombo { .. })
+                        && (before != *item || p.surface.source_id != surface.source_id)
+                        || matches!(before.look, Look::Button { .. })
+                            && (matches!(page::hit(before.id), Hit::Skill(..) | Hit::DiffAction(_))
+                                || p.surface.source_id != surface.source_id
+                                || !item.enabled))
                 {
                     // A reused button must not dispatch the previous target's press.
                     unsafe { ReleaseCapture() };
@@ -1341,6 +1479,9 @@ pub fn set(panel: HWND, surface: Surface) {
                 if before.at != item.at || moved_dpi {
                     place_child(hwnd, item.at, p.scroll, dpi, SWP_NOREDRAW);
                     changed = true;
+                }
+                if item.look == Look::EditLabel && moved_dpi {
+                    unsafe { SendMessageW(hwnd, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1) };
                 }
                 if matches!(item.look, Look::Edit { .. }) {
                     if moved_dpi {
@@ -1443,11 +1584,45 @@ pub(super) fn edit_font(edit: HWND, dpi: u32) {
     }
 }
 
+pub(super) fn edit_label_color(dc: HDC) -> LRESULT {
+    let bg = theme::colorref(theme::color(Role::Bg));
+    unsafe {
+        SetTextColor(dc, theme::colorref(theme::color(Role::Text)));
+        SetBkColor(dc, bg);
+        SetDCBrushColor(dc, bg);
+        GetStockObject(DC_BRUSH) as LRESULT
+    }
+}
+
 /// Makes the control for `item`, in the tab order just after `after` (first, given `HWND_TOP`).
 fn make_ctl(panel: HWND, item: &Item, scroll: i32, dpi: u32, after: HWND) -> HWND {
-    if let Look::Edit { secret } = item.look {
+    if matches!(item.look, Look::EditLabel | Look::Edit { .. }) {
         let (x, y, w, h) = pixels(item.at, scroll, dpi);
-        let hwnd = make_edit(panel, item.id, [x, y, w, h], &item.text, secret, dpi);
+        let hwnd = match item.look {
+            Look::Edit { secret } => make_edit(panel, item.id, [x, y, w, h], &item.text, secret, dpi),
+            _ => unsafe {
+                const SS_CENTERIMAGE: u32 = 0x200;
+                const SS_NOPREFIX: u32 = 0x80;
+                let label = CreateWindowExW(
+                    WS_EX_NOPARENTNOTIFY,
+                    wide("STATIC").as_ptr(),
+                    wide(&item.text).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_NOPREFIX,
+                    x,
+                    y,
+                    w,
+                    h,
+                    panel,
+                    item.id as usize as HMENU,
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if !label.is_null() {
+                    SendMessageW(label, WM_SETFONT, paint::font(Font::Body, dpi) as usize, 1);
+                }
+                label
+            },
+        };
         if !hwnd.is_null() {
             unsafe {
                 EnableWindow(hwnd, item.enabled.into());
@@ -2168,7 +2343,7 @@ mod tests {
             for n in [0, 4] {
                 for warn in [false, true] {
                     let at = [10, 20, w, 28];
-                    let p = section_parts(at, title_w, warn, n);
+                    let p = section_parts(at, title_w, warn, n, 0);
                     let (right, case) = (10 + w, format!("{w} wide, {n} marks, warning {warn}"));
                     assert_eq!((p.chevron[0], p.icon[0], p.title[0]), (14, 38, 62), "{case}");
                     let marks_left = right - if n > 0 { 12 } else { 0 } - 22 * n as i32;
@@ -2199,9 +2374,9 @@ mod tests {
                 }
             }
         }
-        let wide = section_parts([0, 0, 600, 28], title_w, true, 4);
+        let wide = section_parts([0, 0, 600, 28], title_w, true, 4, 0);
         assert_eq!((wide.title[2], wide.warn.map(|r| r[0])), (202, Some(260)));
-        let narrow = section_parts([0, 0, 200, 28], title_w, true, 4);
+        let narrow = section_parts([0, 0, 200, 28], title_w, true, 4, 0);
         assert_eq!((narrow.title[2], narrow.warn), (18, Some([76, 0, 16, 28])), "cut to 200 - 52 - 8 - 12 - 88 - 22");
     }
 
@@ -2245,6 +2420,84 @@ mod tests {
         let panel = panel(top, 1, Role::Bg);
         unsafe { SetWindowPos(panel, null_mut(), 0, 0, 600, 500, SWP_NOZORDER | SWP_NOACTIVATE) };
         (top, panel)
+    }
+
+    #[test]
+    fn destination_row_is_a_tab_stop_with_hover_focus_and_keyboard_activation() {
+        let (top, panel) = test_panel();
+        let at = [0, 0, 500, 52];
+        let n = page::destinations::destination_row_id(0).unwrap();
+        let text = "Team library (Custom)\nSkills\nOff by default";
+        let make = |id: &str| Surface {
+            items: vec![Item {
+                id: n,
+                at,
+                text: text.into(),
+                look: Look::DestinationRow { destination_id: id.into(), custom: true, overridden: true },
+                enabled: true,
+            }],
+            row_bands: vec![RowBand { at, round: (5, 5) }],
+            height: 52,
+            ..Surface::default()
+        };
+        set(panel, make("one"));
+        let row = child(panel, n);
+        assert_eq!(text_of(row), text);
+        assert_eq!(first_tab_stop(panel), Some(row));
+        theme::with_test_theme(false, || {
+            let points = [(1, 26), (8, 26)];
+            let normal = printed_colors(row, &points);
+            assert_eq!(normal[0], theme::colorref(theme::color(Role::Accent)), "override bar");
+            unsafe { SendMessageW(row, WM_MOUSEMOVE, 0, 26 << 16 | 8) };
+            assert_ne!(printed_colors(row, &points)[1], normal[1], "hover tints the row");
+            unsafe { SetFocus(row) };
+            assert!(focus_shown(row));
+            assert_eq!(printed_colors(row, &[(0, 26)]), [theme::colorref(theme::color(Role::Text))], "focus ring");
+        });
+        COMMANDS.with(|c| c.borrow_mut().clear());
+        for key in [VK_RETURN, VK_SPACE] {
+            unsafe { SendMessageW(row, WM_KEYDOWN, usize::from(key), 0) };
+        }
+        COMMANDS.with(|c| assert_eq!(c.take(), [(n, BN_CLICKED), (n, BN_CLICKED)]));
+        unsafe { SendMessageW(row, WM_LBUTTONDOWN, 1, 0) };
+        set(panel, make("two"));
+        assert_eq!(child(panel, n), row, "the row window was reused");
+        unsafe { SendMessageW(row, WM_LBUTTONUP, 0, 0) };
+        COMMANDS.with(|c| assert!(c.take().is_empty(), "do not transfer a press to another destination"));
+        unsafe { DestroyWindow(top) };
+    }
+
+    #[test]
+    fn the_copy_chooser_does_not_identify_copies_by_their_labels() {
+        let (top, panel) = test_panel();
+        let choices = ["one", "two"].map(|id| CopyChoice {
+            label: "Team copy".into(),
+            destination_id: id.into(),
+            lane: format!("lane-{id}"),
+            witness: id.to_string().into(),
+        });
+        let n = page::skill_id(0, page::id::COPY_PART);
+        let text = "Copy to repair\nTeam copy";
+        for selected in 0..2 {
+            set(
+                panel,
+                Surface {
+                    items: vec![Item {
+                        id: n,
+                        at: [0, 0, 180, 32],
+                        text: text.into(),
+                        enabled: true,
+                        look: Look::CopyCombo { row_key: "row".into(), choices: choices.to_vec(), selected },
+                    }],
+                    height: 32,
+                    ..Surface::default()
+                },
+            );
+            let combo = child(panel, n);
+            assert_eq!(text_of(combo), text);
+            assert_eq!(selected_copy(combo).as_ref(), choices.get(selected));
+        }
+        unsafe { DestroyWindow(top) };
     }
 
     #[test]

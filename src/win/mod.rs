@@ -5,6 +5,7 @@ mod clip;
 pub mod console;
 pub(crate) mod copilot;
 pub mod cred;
+pub(crate) mod folder_pick;
 pub mod fs;
 pub mod http;
 pub(crate) mod install;

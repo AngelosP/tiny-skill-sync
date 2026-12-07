@@ -9,6 +9,8 @@ use crate::win::fs::{LeafDirectory, check_leaf_path, same_win_name};
 struct Location {
     path: PathBuf,
     role: Role,
+    /// The destination whose folder this is. Settings and Copilot's folders are Copilot's.
+    owner: String,
     addresses: Vec<(DiskId, PathBuf)>,
 }
 
@@ -18,6 +20,9 @@ enum Role {
     Destination(SourceKind),
     SkillWork,
     LeafWork,
+    /// A folder some destination's record still names (set aside, with its pending marker and backups). Held for that
+    /// destination: nobody else may take it over.
+    Recorded,
 }
 
 pub(super) struct Roots {
@@ -36,6 +41,10 @@ fn overlap(a: &Path, b: &Path) -> bool {
 
 impl Roots {
     fn add(&mut self, path: PathBuf, role: Role) -> Result<(), String> {
+        self.add_for(crate::destination::COPILOT, path, role)
+    }
+
+    fn add_for(&mut self, owner: &str, path: PathBuf, role: Role) -> Result<(), String> {
         let err = |e| format!("cannot validate {}: {e}", path.display());
         check_leaf_path(&path).map_err(err)?;
         let mut addresses = Vec::new();
@@ -54,15 +63,44 @@ impl Roots {
         }
         for old in &self.locations {
             // Leaf work is shared ONLY by exact journal-owned names; it is never swept.
-            if old.role == role && role == Role::LeafWork && old.path == path {
+            if old.role == role && role == Role::LeafWork && old.path == path && old.owner == owner {
                 return Ok(());
+            }
+            // A destination's own record of where it used to work is not in the way of that destination.
+            if (old.role == Role::Recorded || role == Role::Recorded) && old.owner == owner {
+                continue;
             }
             if overlap(&old.path, &path) || addresses.iter().any(|(id, p)| old.addresses.iter().any(|(other, q)| id == other && overlap(p, q))) {
                 return Err(format!("folders must not overlap: {} and {}", old.path.display(), path.display()));
             }
         }
-        self.locations.push(Location { path, role, addresses });
+        self.locations.push(Location { path, role, owner: owner.to_owned(), addresses });
         Ok(())
+    }
+
+    /// Takes the skills folder and work folder of a destination other than Copilot, together or not at all.
+    pub(super) fn add_destination(&mut self, dest: &str, root: PathBuf, work: PathBuf) -> Result<(), String> {
+        let before = self.locations.len();
+        let result = self.add_for(dest, root, Role::Destination(SourceKind::Skills)).and_then(|()| self.add_for(dest, work, Role::SkillWork));
+        if result.is_err() {
+            self.locations.truncate(before);
+        }
+        result
+    }
+
+    /// Holds a folder a destination's record still names, so no other destination can be pointed at it. Fails when a
+    /// destination that is already placed there.
+    pub(super) fn reserve_recorded(&mut self, dest: &str, dir: &Path) -> Result<(), String> {
+        self.add_for(dest, dir.to_path_buf(), Role::Recorded)
+    }
+
+    /// The folder a destination's skills go in.
+    pub(super) fn path_of(&self, dest: &str, kind: SourceKind) -> Result<&Path, String> {
+        self.locations
+            .iter()
+            .find(|p| p.role == Role::Destination(kind) && p.owner == dest)
+            .map(|l| l.path.as_path())
+            .ok_or_else(|| format!("no destination for {kind:?}"))
     }
 
     pub(super) fn validate_state(&self, state: &State, cfg: &Config) -> Result<(), String> {
@@ -96,7 +134,7 @@ impl Roots {
     }
 
     pub(super) fn path(&self, kind: SourceKind) -> Result<&Path, String> {
-        self.locations.iter().find(|p| p.role == Role::Destination(kind)).map(|l| l.path.as_path()).ok_or_else(|| format!("no destination for {kind:?}"))
+        self.path_of(crate::destination::COPILOT, kind)
     }
 }
 

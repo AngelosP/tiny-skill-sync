@@ -17,11 +17,13 @@ use crate::board::{
     Action, Board, Level, RepoView, Row, SourceView, capitalized, preview_lines, previewed_plugins, recorded_plugin_rows, source_folder, source_label,
 };
 use crate::config::{CONFIG_FILE, Config, Paths, RepoConfig, UpdateInterval, UpdatePrefs, UpdateTiming};
+use crate::destination::{DestKind, DestinationInfo, RouteFrom, TypeInfo};
 use crate::engine::{
-    Access, ApplyResult, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, SkillReport, SyncOptions, Tracking, Which,
+    Access, ApplyResult, Engine, EngineError, LocationPreview, Outcome, RemoveReport, RepoReport, Resolution, SkillReport, SyncOptions, SyncReport, Tracking,
+    VerifyReport, Which,
 };
 use crate::github::{GitHubRemote, Remote, SystemTokens, TokenProvider};
-use crate::interval::{Interval, now_secs};
+use crate::interval::{Interval, UnixSecs, now_secs};
 use crate::location::{Location, Target};
 use crate::pathsafe::{check_component, fold, printable, printable_lines};
 use crate::plugins::{Choice, normal_name};
@@ -59,6 +61,8 @@ Usage:
         --dry-run       show what would change, and change nothing
         --full-listing  fetch the whole listing even if nothing changed
         --delete-all    confirm removal if REPO now lists no matches
+                        (add --destination ID for a destination other than
+                        Copilot: each destination is confirmed on its own)
   tss update [status | check | install | on | off]
   tss update every 1d|7d|30d
   tss update when immediate|quit
@@ -69,13 +73,17 @@ Usage:
       then restarts into it. 'quit' waits until you choose Quit from the tray
       menu, and the tray stays closed. 'tss update install' does not restart a
       running tray: quit it and open it again to use the new build.
-  tss resolve REPO ITEM ACTION
+  tss resolve REPO ITEM ACTION [--destination ID]
       Settle a skill or a file from this source. ACTION is one of:
         replace   take upstream's version; what is there now is kept as a backup
         restore   bring back an item deleted here (same as replace)
         keep      the item is yours: never change or remove it
         leave     an item deleted here stays deleted (same as keep)
         manage    undo keep
+      A skill that goes to more than one destination has a copy in each, and
+      each copy is settled on its own: --destination ID (claude, codex, or a
+      custom destination) names the copy; without it the Copilot copy is
+      settled.
   tss resolve REPO PLUGIN approve [PUBLISHER]
   tss resolve REPO PLUGIN reinstall|uninstall|forget
       Approve installs this plugin and trusts new versions from its branch.
@@ -107,6 +115,20 @@ Usage:
       the list for this source only. repo-items syncs skills and agents from
       repository-specific folders such as .github. Turning a type off never
       deletes anything. Changes apply on the next check.
+  tss source REPO destination DEST skills=on|off|default [...]
+      Also deliver (or stop delivering) this source's items of a type to
+      another destination. 'default' follows 'tss destination DEST default'.
+  tss destination [ID]
+  tss destination ID default skills=on|off|default [agents=...] [...]
+  tss destination add NAME [--skills DIR] [--agents DIR] [--instructions DIR]
+  tss destination ID folder skills|agents|instructions DIR|none
+  tss destination ID rename NAME
+  tss destination remove ID
+      Where items go besides Copilot. IDs: copilot, claude (Claude Code),
+      codex (Codex) and custom-1, custom-2, ... for folders you add. Claude
+      Code and Codex take skills only; a custom destination takes the types
+      you give it a folder for, copied unchanged. Everything beyond Copilot
+      is off until you turn it on. Removing a destination deletes nothing.
   tss settings
   tss settings types skills=on|off [agents=on|off] [...]
   tss settings ignore add|remove FOLDER
@@ -146,6 +168,12 @@ Environment:
   TSS_INSTRUCTIONS_DIR  instructions folder (normally
                   %USERPROFILE%\\.copilot\\instructions)
                   Set these to isolated folders when testing file sources.
+  TSS_CLAUDE_SKILLS_DIR  Claude Code skills folder (normally
+                  %USERPROFILE%\\.claude\\skills)
+  TSS_CODEX_SKILLS_DIR   Codex skills folder (normally
+                  %USERPROFILE%\\.agents\\skills)
+                  In an isolated copy these two are required before a
+                  destination is used; the real profile is never guessed.
   TSS_COPILOT_CLI full path to copilot.exe (optional override)
 ";
 
@@ -306,11 +334,15 @@ pub enum Command {
         dry_run: bool,
         full_listing: bool,
         delete_all: bool,
+        /// The destination `delete_all` confirms for; none means Copilot.
+        destination: Option<String>,
     },
     Resolve {
         repo: String,
         skill: String,
         how: Resolution,
+        /// The destination whose copy is settled; none means Copilot.
+        destination: Option<String>,
     },
     ResolvePlugin {
         repo: String,
@@ -329,9 +361,37 @@ pub enum Command {
     },
     /// Show the defaults every source follows, or change one of them.
     Settings(Option<SettingsChange>),
+    /// Show where items are delivered, or change a destination.
+    Destination(DestinationCommand),
     Token(TokenAction),
     Startup(StartupAction),
     Portable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DestinationCommand {
+    List,
+    Show(String),
+    Add {
+        name: String,
+        folders: Vec<(SourceKind, String)>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// `None` goes back to the built-in default.
+    Default {
+        id: String,
+        changes: Vec<(SourceKind, Option<bool>)>,
+    },
+    /// `None` clears the folder.
+    Folder {
+        id: String,
+        kind: SourceKind,
+        folder: Option<String>,
+    },
+    Remove(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -353,6 +413,11 @@ pub enum SourceChange {
     Types(Vec<(SourceKind, Option<bool>)>),
     Ignore(IgnoreAction, String),
     RepoItems(Option<bool>),
+    /// Whether this source's items of a type are also delivered to a destination. `None` follows Settings again.
+    Destination {
+        dest: String,
+        changes: Vec<(SourceKind, Option<bool>)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,13 +484,18 @@ impl Flags {
 
 fn usage_of(command: &str) -> &'static str {
     match command {
-        "check" => "tss check [REPO] [--dry-run] [--full-listing] [--delete-all]",
+        "check" => "tss check [REPO] [--dry-run] [--full-listing] [--delete-all] [--destination ID]",
         "update" => "tss update [status|check|install|on|off|every 1d|7d|30d|when immediate|quit]",
-        "resolve" => "tss resolve REPO ITEM ACTION (see 'tss help' for choices)",
+        "resolve" => "tss resolve REPO ITEM ACTION [--destination ID] (see 'tss help' for choices)",
         "add" => "tss add LOCATION [--preview] [--approve-plugins] [--every INTERVAL] [--use-token] [--yes]",
         "remove" => "tss remove REPO [--delete-skills] [--uninstall-plugins]",
-        "source" => "tss source REPO [types KIND=on|off|default ... | ignore add|allow|remove FOLDER | repo-items on|off|default]",
+        "source" => {
+            "tss source REPO [types KIND=on|off|default ... | ignore add|allow|remove FOLDER | repo-items on|off|default | destination DEST KIND=on|off|default ...]"
+        }
         "settings" => "tss settings [types KIND=on|off ... | ignore add|remove FOLDER | repo-items on|off]",
+        "destination" => {
+            "tss destination [ID] | add NAME [--skills DIR] [--agents DIR] [--instructions DIR] | ID default KIND=on|off|default ... | ID folder KIND DIR|none | ID rename NAME | remove ID"
+        }
         "token" => "tss token [status|set|clear]",
         "startup" => "tss startup [status|on|off]",
         "portable" => "tss portable",
@@ -489,6 +559,35 @@ fn switch_word(word: &str, default_allowed: bool) -> Result<Option<bool>, String
     }
 }
 
+/// `skills=on agents=off` into types and values, `default` (go back) included. A type may be named only once.
+fn kind_values(words: &[String], what: &str) -> Result<Vec<(SourceKind, Option<bool>)>, String> {
+    let mut changes: Vec<(SourceKind, Option<bool>)> = Vec::new();
+    for word in words {
+        let (kind, value) = type_word(word)?;
+        if changes.iter().any(|(k, _)| *k == kind) {
+            return Err(format!("{word}: {} is named twice", kind_word(kind)));
+        }
+        changes.push((kind, switch_word(value, true).map_err(|e| format!("{word}: {e}"))?));
+    }
+    if changes.is_empty() {
+        return Err(format!("something is missing: name a type, for example skills=on ({what})"));
+    }
+    Ok(changes)
+}
+
+/// `--destination ID`: the ID as typed (the name is compared without case; Copilot is `copilot`).
+fn destination_flag(flags: &mut Flags) -> Result<Option<String>, String> {
+    let hits = flags.remove("destination");
+    if hits.len() > 1 {
+        return Err("--destination was given twice".to_string());
+    }
+    match hits.into_iter().next() {
+        None => Ok(None),
+        Some(Some(id)) if !id.trim().is_empty() => Ok(Some(id.trim().to_ascii_lowercase())),
+        Some(_) => Err("--destination needs a destination ID, for example --destination codex".to_string()),
+    }
+}
+
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut words = Vec::new();
     let mut flags = Flags::default();
@@ -512,6 +611,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 let value = match value {
                     None if name == "every" => Some(rest.next().cloned().ok_or("--every needs an interval, for example --every 6h")?),
                     None if name == "type" => rest.next().cloned(),
+                    None if name == "destination" => Some(rest.next().cloned().ok_or("--destination needs a destination ID, for example --destination codex")?),
+                    None if matches!(name, "skills" | "agents" | "instructions") => Some(rest.next().cloned().ok_or(format!("--{name} needs a folder"))?),
                     value => value,
                 };
                 flags.0.push((name.to_string(), value));
@@ -556,7 +657,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             if delete_all && repo.is_none() {
                 return Err("--delete-all is for one repository: tss check REPO --delete-all".to_string());
             }
-            Command::Check { repo, dry_run, full_listing, delete_all }
+            let destination = destination_flag(&mut flags)?;
+            if destination.is_some() && !delete_all {
+                return Err("--destination only says where --delete-all confirms: tss check REPO --delete-all --destination ID".to_string());
+            }
+            Command::Check { repo, dry_run, full_listing, delete_all, destination }
         }
         "resolve" => {
             expect_words(&name, words, 3, 4)?;
@@ -573,10 +678,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 "forget" => Some(Choice::Forget(item.clone())),
                 _ => None,
             };
+            let destination = destination_flag(&mut flags)?;
             if let Some(choice) = choice {
+                if destination.is_some() {
+                    return Err("--destination is for a skill or file; a plugin is installed in Copilot only".to_string());
+                }
                 Command::ResolvePlugin { repo, choice }
             } else {
-                Command::Resolve { repo, skill: item, how: resolution(&words[2])? }
+                Command::Resolve { repo, skill: item, how: resolution(&words[2])?, destination }
             }
         }
         "add" => {
@@ -635,9 +744,47 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     expect_words(&name, words, 3, 3)?;
                     Some(SourceChange::RepoItems(switch_word(&words[2], true)?))
                 }
+                Some("destination") => {
+                    expect_words(&name, words, 4, 6)?;
+                    Some(SourceChange::Destination { dest: words[2].to_ascii_lowercase(), changes: kind_values(&words[3..], "source")? })
+                }
                 Some(_) => return Err(format!("'{}' is not a source setting; use: {}", words[1], usage_of("source"))),
             };
             Command::Source { repo, change }
+        }
+        "destination" | "destinations" => {
+            expect_words("destination", words, 0, 6)?;
+            let first = words.first().map(|w| w.to_ascii_lowercase());
+            let usage = || format!("use: {}", usage_of("destination"));
+            let command = match (first.as_deref(), words.len()) {
+                (None, _) => DestinationCommand::List,
+                (Some("add"), 2) => {
+                    let mut folders = Vec::new();
+                    for flag in ["skills", "agents", "instructions"] {
+                        if let Some(folder) = flags.value(flag) {
+                            folders.push((SourceKind::try_from(flag.to_string())?, folder));
+                        }
+                    }
+                    DestinationCommand::Add { name: words[1].clone(), folders }
+                }
+                (Some("remove"), 2) => DestinationCommand::Remove(words[1].to_ascii_lowercase()),
+                (Some("add" | "remove"), _) => return Err(usage()),
+                (Some(_), 1) => DestinationCommand::Show(words[0].to_ascii_lowercase()),
+                (Some(_), _) => {
+                    let id = words[0].to_ascii_lowercase();
+                    match words[1].to_ascii_lowercase().as_str() {
+                        "default" if words.len() >= 3 => DestinationCommand::Default { id, changes: kind_values(&words[2..], "default")? },
+                        "folder" if words.len() == 4 => {
+                            let kind = SourceKind::try_from(words[2].to_ascii_lowercase())?;
+                            let folder = (!words[3].eq_ignore_ascii_case("none")).then(|| words[3].clone());
+                            DestinationCommand::Folder { id, kind, folder }
+                        }
+                        "rename" if words.len() == 3 => DestinationCommand::Rename { id, name: words[2].clone() },
+                        _ => return Err(usage()),
+                    }
+                }
+            };
+            Command::Destination(command)
         }
         "settings" => {
             expect_words(&name, words, 0, 5)?;
@@ -763,12 +910,7 @@ fn lane_of<'a>(cfg: &'a Config, source: &SourceConfig, kind: SourceKind) -> Resu
 
 /// The word for a type on the command line.
 fn kind_word(kind: SourceKind) -> &'static str {
-    match kind {
-        SourceKind::Skills => "skills",
-        SourceKind::Agents => "agents",
-        SourceKind::Instructions => "instructions",
-        SourceKind::Plugins => "plugins",
-    }
+    crate::destination::kind_word(kind)
 }
 
 enum Fail {
@@ -857,13 +999,16 @@ fn execute(command: Command, host: &dyn Host, out: &mut String, screen: &mut dyn
         }
         Command::Status => status(host, out),
         Command::Update(command) => update(host, out, command),
-        Command::Check { repo, dry_run, full_listing, delete_all } => check(host, out, repo.as_deref(), dry_run, full_listing, delete_all),
-        Command::Resolve { repo, skill, how } => resolve(host, out, &repo, &skill, how),
+        Command::Check { repo, dry_run, full_listing, delete_all, destination } => {
+            check(host, out, repo.as_deref(), dry_run, full_listing, delete_all, destination.as_deref())
+        }
+        Command::Resolve { repo, skill, how, destination } => resolve(host, out, &repo, &skill, how, destination.as_deref()),
         Command::ResolvePlugin { repo, choice } => resolve_plugin(host, out, &repo, &choice),
         Command::Add(options) => add(host, out, screen, options),
         Command::Remove { repo, delete_skills, uninstall_plugins } => remove(host, out, &repo, delete_skills, uninstall_plugins),
         Command::Source { repo, change } => source_command(host, out, &repo, change),
         Command::Settings(change) => settings_command(host, out, change),
+        Command::Destination(command) => destination_command(host, out, command),
         Command::Token(action) => token(host, out, action),
         Command::Startup(action) => startup(host, out, action),
         Command::Portable => export_portable(host, out),
@@ -979,7 +1124,12 @@ fn open_engine(host: &dyn Host, cfg: &Config, portable: bool) -> Result<Engine, 
 /// What is recorded, read without the engine's lock and without changing anything. Only used to check names
 /// typed on the command line; the engine reads it again under its lock before acting.
 fn load_state(host: &dyn Host, cfg: &Config, portable: bool) -> Result<State, Fail> {
-    let file = paths(host, cfg, portable)?.state_file();
+    load_state_of(host, cfg, portable, crate::destination::COPILOT)
+}
+
+/// The same for one destination's record file (a destination that was never used has none, which reads as empty).
+fn load_state_of(host: &dyn Host, cfg: &Config, portable: bool, dest: &str) -> Result<State, Fail> {
+    let file = paths(host, cfg, portable)?.state_file_for(dest);
     State::load_sources_with(&file, false).map(|loaded| loaded.state).map_err(|e| Fail::Failed(format!("cannot read {}: {e}", file.display())))
 }
 
@@ -1032,16 +1182,18 @@ fn command_line(command: &str, words: &[&str], options: &[&str]) -> Option<Strin
     Some(parts.join(" "))
 }
 
-/// The commands that settle a row, and the labels of the choices that have no command that is safe to paste.
-fn hints(repo_id: &str, row: &Row) -> (Vec<(String, &'static str)>, Vec<&'static str>) {
+/// The commands that settle a row, and the labels of the choices that have no command that is safe to paste. `dest`
+/// names the destination whose copy the row is, or `None` for Copilot's.
+fn hints(repo_id: &str, row: &Row, dest: Option<&str>) -> (Vec<(String, &'static str)>, Vec<&'static str>) {
     let (mut typed, mut untyped) = (Vec::new(), Vec::new());
+    let target: Vec<&str> = dest.map(|d| vec!["--destination", d]).unwrap_or_default();
     for &action in &row.actions {
         let words = [repo_id, &row.name, word_for(action)];
         let publisher = row.plugin.as_ref().and_then(|p| p.publisher.as_deref());
         let command = match (action, publisher) {
-            (Action::RemoveThem, _) => command_line("check", &[repo_id], &["--delete-all"]),
+            (Action::RemoveThem, _) => command_line("check", &[repo_id], &[&["--delete-all"], target.as_slice()].concat()),
             (Action::ApprovePlugin, Some(publisher)) => command_line("resolve", &[words[0], words[1], words[2], publisher], &[]),
-            _ => command_line("resolve", &words, &[]),
+            _ => command_line("resolve", &words, &target),
         };
         match command {
             Some(command) => typed.push((command, action.label())),
@@ -1098,7 +1250,7 @@ fn kind_groups(out: &mut String, cfg: &Config, view: &SourceView) {
             continue;
         }
         say!(out, "  {}:", kind.summary());
-        rows(out, &kind.lane, &kind.rows, true);
+        rows(out, &kind.lane, &kind.rows, true, None);
         if kind.filtered > 0 {
             say!(out, "    Skipped {} in repository-specific or ignored folders.", kind.filtered);
         }
@@ -1115,7 +1267,7 @@ fn kind_groups(out: &mut String, cfg: &Config, view: &SourceView) {
 }
 
 /// Rows that need the user are marked with '!' and followed by the commands that settle them.
-fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool) {
+fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool, dest: Option<&str>) {
     for row in rows {
         if !all && row.level == Level::Ok {
             continue;
@@ -1130,7 +1282,7 @@ fn rows(out: &mut String, repo_id: &str, rows: &[Row], all: bool) {
         if let Some(plugin) = &row.plugin {
             say!(out, "      {}", printable(&plugin.facts()));
         }
-        let (typed, untyped) = hints(repo_id, row);
+        let (typed, untyped) = hints(repo_id, row, dest);
         let width = typed.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0);
         for (cmd, label) in typed {
             say!(out, "      {cmd:<width$}   ({label})");
@@ -1237,6 +1389,7 @@ fn status(host: &dyn Host, out: &mut String) -> Result<i32, Fail> {
             level = level.max(view.level);
         }
     }
+    level = level.max(copy_status(out, &cfg, &engine, &report, now));
     for id in board.orphans() {
         gap(out);
         say!(out, "Items recorded for '{}', which is no longer in the settings, are left alone.", printable(id));
@@ -1291,10 +1444,26 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, full_listing: bool, delete_all: bool) -> Result<i32, Fail> {
+fn check(
+    host: &dyn Host,
+    out: &mut String,
+    query: Option<&str>,
+    dry_run: bool,
+    full_listing: bool,
+    delete_all: bool,
+    destination: Option<&str>,
+) -> Result<i32, Fail> {
     let (cfg, portable_directory) = load_config(host)?;
     let portable_mode = portable_directory.is_some();
     let mut confirm = false;
+    let confirm_destination = match destination {
+        Some(id) if !cfg.destinations.ids().iter().any(|known| known == id) => {
+            let known = cfg.destinations.ids().join(", ");
+            return Err(Fail::Usage(format!("there is no destination '{}'; the destinations are: {known}", printable(id))));
+        }
+        Some(id) if id != crate::destination::COPILOT => Some(id.to_owned()),
+        _ => None,
+    };
     let which = match query {
         Some(query) => {
             let source = find_source(&cfg, query).map_err(Fail::Usage)?;
@@ -1302,6 +1471,9 @@ fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, 
             // lane. A source with no skills lane confirms nothing, never another type's lane.
             let named = KINDS.into_iter().filter_map(|k| source.lanes.id(k)).find(|id| id.eq_ignore_ascii_case(query.trim()));
             let lane = named.or(source.lanes.id(SourceKind::Skills)).filter(|_| delete_all);
+            if confirm_destination.is_some() && lane.is_some_and(|id| cfg.find(id).is_some_and(|r| r.kind != SourceKind::Skills)) {
+                return Err(Fail::Usage("Only a Skills source has a copy in a destination other than Copilot.".into()));
+            }
             confirm = lane.is_some();
             Which::One(lane.unwrap_or(&source.id).to_owned())
         }
@@ -1326,7 +1498,7 @@ fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, 
     for repo in cfg.repos() {
         board.note_lists_nothing(&repo.id, engine.lists_nothing(&repo.id));
     }
-    let opts = SyncOptions { dry_run, ignore_etag: full_listing, confirm_mass_delete: confirm, ..SyncOptions::default() };
+    let opts = SyncOptions { dry_run, ignore_etag: full_listing, confirm_mass_delete: confirm, confirm_destination, ..SyncOptions::default() };
     let mut report = engine.sync(&cfg, &which, &opts, &AtomicBool::new(false))?;
     if !dry_run {
         if let Err(e) = engine.flush() {
@@ -1362,7 +1534,7 @@ fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, 
                 say!(out, "  {line}");
             }
         }
-        rows(out, &view.id, &view.skills, repo.kind == SourceKind::Plugins);
+        rows(out, &view.id, &view.skills, repo.kind == SourceKind::Plugins, None);
         if view.skills.iter().any(|r| r.actions.contains(&Action::PauseHistory)) {
             say!(out, "  History work is saved. The running tray continues it; otherwise run tss check again to continue.");
         }
@@ -1371,6 +1543,7 @@ fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, 
         }
         level = level.max(view.level);
     }
+    level = level.max(copy_sections(out, &cfg, &verified, &report, now));
     messages(out, &board);
     if dry_run {
         gap(out);
@@ -1379,10 +1552,106 @@ fn check(host: &dyn Host, out: &mut String, query: Option<&str>, dry_run: bool, 
     Ok(exit_code(level))
 }
 
-fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Resolution) -> Result<i32, Fail> {
+/// What is installed in each destination other than Copilot, one section for each source's copy there. Reads only
+/// local files. Returns the worst level among the copies that are delivered to.
+fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyReport, now: UnixSecs) -> Level {
+    let shown = all_enabled(cfg);
+    let mut level = Level::Ok;
+    for copy in &report.copies {
+        let (dest, name) = (copy.destination.as_str(), copy.destination_name.as_str());
+        if let Some(why) = &copy.unavailable {
+            gap(out);
+            say!(out, "{} [{}]: not looked at. {}", printable(name), printable(dest), printable(why));
+            level = level.max(Level::Attention);
+            continue;
+        }
+        let Some(local) = report.of_destination(dest) else { continue };
+        let mut board = Board::new();
+        board.note_verify(&local, now);
+        for repo in cfg.repos().iter().filter(|r| r.kind == SourceKind::Skills) {
+            if let Some(at) = engine.last_check_at(dest, &repo.id) {
+                board.note_last_check(&repo.id, at);
+            }
+            board.note_kept(&repo.id, &engine.kept_at(dest, &repo.id));
+        }
+        for view in board.views(&shown, now) {
+            let Some(source) = cfg.find_source(&view.id).filter(|s| s.lanes.id(SourceKind::Skills) == Some(view.id.as_str())) else { continue };
+            let delivered = cfg.delivers(&source.id, dest, SourceKind::Skills);
+            if !delivered && view.skills.is_empty() {
+                continue;
+            }
+            gap(out);
+            copy_header(out, &view, dest, name);
+            say!(out, "  Last check: {}.", view.last_check_text(now));
+            if !delivered {
+                say!(out, "  This destination is off for this source; what is there is left as it is.");
+            }
+            rows(out, &view.id, &view.skills, true, Some(dest));
+            if delivered && source.enabled {
+                level = level.max(view.level);
+            }
+        }
+    }
+    level
+}
+
+/// What a check did in each destination other than Copilot: one section for each source's copy there, worded and
+/// marked like Copilot's and with commands that name the destination. Returns the worst level among them.
+fn copy_sections(out: &mut String, cfg: &Config, verified: &VerifyReport, report: &SyncReport, now: UnixSecs) -> Level {
+    let mut destinations: Vec<(String, String)> = Vec::new();
+    for copy in report.repos.iter().flat_map(|r| &r.copies) {
+        if !destinations.iter().any(|(id, _)| *id == copy.destination) {
+            destinations.push((copy.destination.clone(), copy.destination_name.clone()));
+        }
+    }
+    let shown = all_enabled(cfg);
+    let mut level = Level::Ok;
+    for (dest, name) in destinations {
+        let part = report.of_destination(&dest);
+        let mut board = Board::new();
+        if let Some(local) = verified.of_destination(&dest) {
+            board.note_verify(&local, now);
+        }
+        board.note_source_sync(&part, now, cfg);
+        let views = board.views(&shown, now);
+        for (copy, view) in part.repos.iter().filter_map(|c| views.iter().find(|v| v.id == c.repo_id).map(|v| (c, v))) {
+            gap(out);
+            copy_header(out, view, &dest, &name);
+            if matches!(copy.outcome, Outcome::Failed(_)) {
+                say!(out, "  Nothing is deleted there because a check failed.");
+            }
+            for skill in &copy.skills {
+                if let Some(line) = change(skill) {
+                    say!(out, "  {line}");
+                }
+            }
+            rows(out, &view.id, &view.skills, false, Some(&dest));
+            level = level.max(view.level);
+        }
+    }
+    level
+}
+
+/// "alpha [fx] in Codex [codex]: Up to date": the heading of a source's copy in another destination.
+fn copy_header(out: &mut String, view: &RepoView, dest: &str, name: &str) {
+    say!(out, "{} [{}] in {} [{}]: {}", printable(&view.label), printable(&view.id), printable(name), printable(dest), view.status);
+    if let Some(detail) = &view.detail {
+        say!(out, "  {detail}");
+    }
+}
+
+fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Resolution, destination: Option<&str>) -> Result<i32, Fail> {
     let (cfg, portable_directory) = load_config(host)?;
     let portable_mode = portable_directory.is_some();
     let repo = file_lane(&cfg, query, skill).map_err(Fail::Usage)?;
+    let dest = destination.unwrap_or(crate::destination::COPILOT);
+    if !cfg.destinations.ids().iter().any(|id| id == dest) {
+        let known = cfg.destinations.ids().join(", ");
+        return Err(Fail::Usage(format!("there is no destination '{}'; the destinations are: {known}", printable(dest))));
+    }
+    if dest != crate::destination::COPILOT && repo.kind != SourceKind::Skills {
+        return Err(Fail::Usage("Only a Skills source has a copy in this destination.".into()));
+    }
     // The engine checks `replace` against upstream itself. The other two only change a list, so a typo would be
     // recorded as it is: the name is checked here.
     let name = match how {
@@ -1393,11 +1662,11 @@ fn resolve(host: &dyn Host, out: &mut String, query: &str, skill: &str, how: Res
             skill.to_owned()
         }
         Resolution::Overwrite | Resolution::PauseHistory | Resolution::ResumeHistory => skill.to_string(),
-        Resolution::KeepMine => installed_name(host, &cfg, portable_mode, repo, skill)?,
-        Resolution::ManageAgain => kept_name(host, &cfg, portable_mode, repo, skill)?,
+        Resolution::KeepMine => installed_name(host, &cfg, portable_mode, dest, repo, skill)?,
+        Resolution::ManageAgain => kept_name(host, &cfg, portable_mode, dest, repo, skill)?,
     };
     let mut engine = open_engine(host, &cfg, portable_mode)?;
-    let report = engine.resolve(&cfg, &repo.id, &name, how, &AtomicBool::new(false))?;
+    let report = engine.resolve_at(&cfg, dest, &repo.id, &name, how, &AtomicBool::new(false))?;
     say!(out, "{}.", report.message);
     for backup in &report.backups {
         say!(out, "Backup: {}", backup.display());
@@ -1435,25 +1704,30 @@ fn resolve_plugin(host: &dyn Host, out: &mut String, query: &str, choice: &Choic
     let mut code = EXIT_OK;
     if let Some(view) = board.views(&shown, now).iter().find(|v| v.id == repo.id) {
         header(out, view, repo);
-        rows(out, &view.id, &view.skills, true);
+        rows(out, &view.id, &view.skills, true, None);
         code = exit_code(view.level);
     }
     Ok(if matches!(report.outcome, Outcome::Cancelled) { EXIT_FAILED } else { code })
 }
 
-/// The skill as it is recorded for the repository, or a folder of that name in the skills folder.
-fn installed_name(host: &dyn Host, cfg: &Config, portable: bool, repo: &RepoConfig, skill: &str) -> Result<String, Fail> {
-    let state = load_state(host, cfg, portable)?;
+/// The skill as it is recorded for the repository in a destination, or a folder of that name in the destination's folder.
+fn installed_name(host: &dyn Host, cfg: &Config, portable: bool, dest: &str, repo: &RepoConfig, skill: &str) -> Result<String, Fail> {
+    let state = load_state_of(host, cfg, portable, dest)?;
     let key = fold(skill);
     if let Some(owner) = state.names_owned_elsewhere(&repo.id).get(&key) {
+        let target: Vec<&str> = if dest == crate::destination::COPILOT { Vec::new() } else { vec!["--destination", dest] };
         let instead =
-            command_line("resolve", &[owner, skill, "keep"], &[]).unwrap_or_else(|| format!("the same command with '{owner}' in place of '{}'", repo.id));
+            command_line("resolve", &[owner, skill, "keep"], &target).unwrap_or_else(|| format!("the same command with '{owner}' in place of '{}'", repo.id));
         return Err(Fail::Usage(format!("'{skill}' is managed for '{owner}', not '{}'; use: {instead}", repo.id)));
     }
     if let Some(owned) = state.repo(&repo.id).and_then(|r| r.skill(skill)) {
         return Ok(owned.name.clone());
     }
-    let dir = if portable { host.portable_skills_dir(cfg) } else { Ok(host.skills_dir(cfg)) }.map_err(Fail::Failed)?;
+    let dir = if dest == crate::destination::COPILOT {
+        if portable { host.portable_skills_dir(cfg) } else { Ok(host.skills_dir(cfg)) }.map_err(Fail::Failed)?
+    } else {
+        paths(host, cfg, portable)?.destination_root(cfg, dest, SourceKind::Skills).map_err(Fail::Failed)?
+    };
     let folder = fs::read_dir(&dir).ok().and_then(|entries| {
         entries
             .flatten()
@@ -1464,8 +1738,8 @@ fn installed_name(host: &dyn Host, cfg: &Config, portable: bool, repo: &RepoConf
     folder.ok_or_else(|| Fail::Usage(format!("'{skill}' is neither installed from {} nor a folder in {}", repo.id, dir.display())))
 }
 
-fn kept_name(host: &dyn Host, cfg: &Config, portable: bool, repo: &RepoConfig, skill: &str) -> Result<String, Fail> {
-    let state = load_state(host, cfg, portable)?;
+fn kept_name(host: &dyn Host, cfg: &Config, portable: bool, dest: &str, repo: &RepoConfig, skill: &str) -> Result<String, Fail> {
+    let state = load_state_of(host, cfg, portable, dest)?;
     let kept = state.repo(&repo.id).map(|r| r.ignored.clone()).unwrap_or_default();
     let key = fold(skill);
     kept.iter().find(|name| fold(name) == key).cloned().ok_or_else(|| {
@@ -1710,6 +1984,15 @@ fn show_source(out: &mut String, cfg: &Config, source: &SourceConfig) {
     let repo_items = source.include_repo_items.unwrap_or(global.include_repo_items);
     let why = if source.include_repo_items.is_some() { "set for this source" } else { "the default" };
     say!(out, "  Skills and agents in repository-specific folders ({REPO_FOLDERS_TEXT}): {} ({why})", if repo_items { "synced" } else { "skipped" });
+    if cfg.uses_destinations() {
+        for dest in cfg.destination_list().into_iter().filter(|d| d.kind != DestKind::Copilot) {
+            for info in dest.types.iter().filter(|t| t.supported) {
+                let route = cfg.route(&source.id, &dest.id, info.kind);
+                let why = if route.from == RouteFrom::Source { "set for this source" } else { "the default" };
+                say!(out, "  Also delivered to {} [{}]: {} {} ({why})", printable(&dest.name), dest.id, info.kind.heading(), on_off(route.on));
+            }
+        }
+    }
     say!(out, "  Ignored folders: {}", list_or_none(&ignored_names(global, source)));
     if !source.ignore_add.is_empty() {
         say!(out, "  Also ignored for this source: {}", list_or_none(&source.ignore_add));
@@ -1737,6 +2020,9 @@ fn source_command(host: &dyn Host, out: &mut String, query: &str, change: Option
         show_source(out, &cfg, &source);
         return Ok(EXIT_OK);
     };
+    if let SourceChange::Destination { dest, changes } = change {
+        return source_destination(host, out, cfg, portable_directory, &source, &dest, changes);
+    }
     let mut edited = source.clone();
     match change {
         SourceChange::Types(changes) => {
@@ -1746,6 +2032,7 @@ fn source_command(host: &dyn Host, out: &mut String, query: &str, change: Option
         }
         SourceChange::Ignore(action, name) => edited.ignore(action, &name).map_err(Fail::Usage)?,
         SourceChange::RepoItems(value) => edited.set_repo_items(value),
+        SourceChange::Destination { .. } => unreachable!("handled above"),
     }
     if edited == source {
         say!(out, "Nothing changed: the source already has that setting.");
@@ -1809,6 +2096,138 @@ fn settings_command(host: &dyn Host, out: &mut String, change: Option<SettingsCh
         say!(out, "{TURNED_OFF}");
     }
     show_settings(out, cfg.global());
+    Ok(EXIT_OK)
+}
+
+fn source_destination(
+    host: &dyn Host,
+    out: &mut String,
+    mut cfg: Config,
+    portable_directory: Option<PathBuf>,
+    source: &SourceConfig,
+    dest: &str,
+    changes: Vec<(SourceKind, Option<bool>)>,
+) -> Result<i32, Fail> {
+    let before = cfg.clone();
+    for (kind, value) in changes {
+        cfg.set_source_route(&source.id, dest, kind, value).map_err(|why| Fail::Usage(capitalized(&why)))?;
+    }
+    cfg.check_destinations().map_err(|why| Fail::Usage(capitalized(&why)))?;
+    if cfg == before {
+        say!(out, "Nothing changed: the source already has that setting.");
+    } else {
+        save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+        say!(out, "Saved. The change applies on the next check of '{}'. {TURNED_OFF_DESTINATION}", source.id);
+    }
+    if let Some(source) = cfg.find_source(&source.id) {
+        show_source(out, &cfg, source);
+    }
+    Ok(EXIT_OK)
+}
+
+const TURNED_OFF_DESTINATION: &str = "Turning a destination off deletes nothing there.";
+
+/// How a type is delivered to one destination, in a few words.
+fn delivery_text(info: &DestinationInfo, type_info: &TypeInfo) -> String {
+    if info.kind == DestKind::Copilot {
+        return if type_info.kind == SourceKind::Plugins {
+            "installed through Copilot CLI, when the type switch is on".to_string()
+        } else {
+            "when the source's type switch is on".to_string()
+        };
+    }
+    if !type_info.supported {
+        return "no folder chosen".to_string();
+    }
+    format!("{} by default", on_off(type_info.default.on))
+}
+
+fn show_destination(out: &mut String, cfg: &Config, paths: Option<&Paths>, info: &DestinationInfo) {
+    say!(out, "{} [{}]", printable(&info.name), info.id);
+    for type_info in &info.types {
+        let takes = info.kind == DestKind::Copilot || type_info.supported || (info.kind == DestKind::Custom && type_info.kind != SourceKind::Plugins);
+        if !takes {
+            continue;
+        }
+        let folder = match paths.filter(|_| type_info.kind != SourceKind::Plugins).map(|p| p.destination_root(cfg, &info.id, type_info.kind)) {
+            Some(Ok(root)) => format!(" Folder: {}", root.display()),
+            Some(Err(_)) if info.kind == DestKind::Custom => String::new(),
+            Some(Err(why)) => format!(" Folder: not available ({})", printable(&why)),
+            None => String::new(),
+        };
+        say!(out, "  {}: {}.{folder}", type_info.kind.heading(), delivery_text(info, type_info));
+    }
+}
+
+fn show_destinations(host: &dyn Host, out: &mut String, cfg: &Config, portable: bool, only: Option<&str>) {
+    let paths = paths(host, cfg, portable).ok();
+    let list = cfg.destination_list();
+    if only.is_none() {
+        say!(out, "Destinations (where a source's items are delivered; Copilot always is):");
+    }
+    for info in list.iter().filter(|d| only.is_none_or(|id| d.id == id)) {
+        show_destination(out, cfg, paths.as_ref(), info);
+    }
+}
+
+fn destination_command(host: &dyn Host, out: &mut String, command: DestinationCommand) -> Result<i32, Fail> {
+    let (mut cfg, portable_directory) = load_config(host)?;
+    let portable = portable_directory.is_some();
+    let usage = |why: String| Fail::Usage(capitalized(&why));
+    let known = |cfg: &Config, id: &str| -> Result<(), Fail> {
+        if cfg.destinations.ids().iter().any(|d| d == id) {
+            return Ok(());
+        }
+        Err(Fail::Usage(format!("No destination '{}'; the IDs are: {}", printable(id), cfg.destinations.ids().join(", "))))
+    };
+    let before = cfg.clone();
+    let id = match command {
+        DestinationCommand::List => {
+            show_destinations(host, out, &cfg, portable, None);
+            return Ok(EXIT_OK);
+        }
+        DestinationCommand::Show(id) => {
+            known(&cfg, &id)?;
+            show_destinations(host, out, &cfg, portable, Some(&id));
+            return Ok(EXIT_OK);
+        }
+        DestinationCommand::Add { name, folders } => {
+            let id = cfg.add_custom_destination(&name).map_err(usage)?;
+            for (kind, folder) in folders {
+                cfg.set_custom_folder(&id, kind, Some(&folder)).map_err(usage)?;
+            }
+            id
+        }
+        DestinationCommand::Rename { id, name } => {
+            cfg.rename_custom_destination(&id, &name).map_err(usage)?;
+            id
+        }
+        DestinationCommand::Default { id, changes } => {
+            known(&cfg, &id)?;
+            for (kind, value) in changes {
+                cfg.set_destination_default(&id, kind, value).map_err(usage)?;
+            }
+            id
+        }
+        DestinationCommand::Folder { id, kind, folder } => {
+            cfg.set_custom_folder(&id, kind, folder.as_deref()).map_err(usage)?;
+            id
+        }
+        DestinationCommand::Remove(id) => {
+            cfg.remove_custom_destination(&id).map_err(usage)?;
+            say!(out, "Removed. Nothing was deleted: what was delivered stays where it is, and its record is kept.");
+            save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+            return Ok(EXIT_OK);
+        }
+    };
+    cfg.check_destinations().map_err(usage)?;
+    if cfg == before {
+        say!(out, "Nothing changed: that is already the setting.");
+    } else {
+        save_config(host, portable_directory.as_deref(), &before, &cfg).map_err(Fail::Failed)?;
+        say!(out, "Saved. The change applies on the next check. {TURNED_OFF_DESTINATION}");
+    }
+    show_destinations(host, out, &cfg, portable, Some(&id));
     Ok(EXIT_OK)
 }
 
@@ -1919,17 +2338,32 @@ mod tests {
         assert_eq!(parsed("status"), Command::Status);
         assert_eq!(parsed("STATUS"), Command::Status);
         assert_eq!(parsed("sync fx --dry-run"), parsed("check fx --dry-run"));
-        assert_eq!(parsed("check"), Command::Check { repo: None, dry_run: false, full_listing: false, delete_all: false });
+        assert_eq!(parsed("check"), Command::Check { repo: None, dry_run: false, full_listing: false, delete_all: false, destination: None });
         assert_eq!(
             parsed("check fx --dry-run --full-listing --delete-all"),
-            Command::Check { repo: Some("fx".into()), dry_run: true, full_listing: true, delete_all: true }
+            Command::Check { repo: Some("fx".into()), dry_run: true, full_listing: true, delete_all: true, destination: None }
         );
-        assert_eq!(parsed("check --dry-run fx"), Command::Check { repo: Some("fx".into()), dry_run: true, full_listing: false, delete_all: false });
-        assert_eq!(parsed("resolve fx alpha replace"), Command::Resolve { repo: "fx".into(), skill: "alpha".into(), how: Resolution::Overwrite });
-        assert_eq!(parsed("resolve fx alpha Restore"), Command::Resolve { repo: "fx".into(), skill: "alpha".into(), how: Resolution::Overwrite });
-        assert_eq!(parsed("resolve fx alpha keep"), Command::Resolve { repo: "fx".into(), skill: "alpha".into(), how: Resolution::KeepMine });
-        assert_eq!(parsed("resolve fx alpha leave"), Command::Resolve { repo: "fx".into(), skill: "alpha".into(), how: Resolution::KeepMine });
-        assert_eq!(parsed("resolve fx alpha manage"), Command::Resolve { repo: "fx".into(), skill: "alpha".into(), how: Resolution::ManageAgain });
+        assert_eq!(
+            parsed("check fx --delete-all --destination Codex"),
+            Command::Check { repo: Some("fx".into()), dry_run: false, full_listing: false, delete_all: true, destination: Some("codex".into()) }
+        );
+        assert_eq!(
+            parsed("check --dry-run fx"),
+            Command::Check { repo: Some("fx".into()), dry_run: true, full_listing: false, delete_all: false, destination: None }
+        );
+        let resolve = |skill: &str, how, destination: Option<&str>| Command::Resolve {
+            repo: "fx".into(),
+            skill: skill.into(),
+            how,
+            destination: destination.map(str::to_owned),
+        };
+        assert_eq!(parsed("resolve fx alpha replace"), resolve("alpha", Resolution::Overwrite, None));
+        assert_eq!(parsed("resolve fx alpha Restore"), resolve("alpha", Resolution::Overwrite, None));
+        assert_eq!(parsed("resolve fx alpha keep"), resolve("alpha", Resolution::KeepMine, None));
+        assert_eq!(parsed("resolve fx alpha leave"), resolve("alpha", Resolution::KeepMine, None));
+        assert_eq!(parsed("resolve fx alpha manage"), resolve("alpha", Resolution::ManageAgain, None));
+        assert_eq!(parsed("resolve fx alpha replace --destination claude"), resolve("alpha", Resolution::Overwrite, Some("claude")));
+        assert_eq!(parsed("resolve fx alpha keep --destination=CODEX"), resolve("alpha", Resolution::KeepMine, Some("codex")));
         let add = AddSource { spec: "o/r".into(), ..Default::default() };
         assert_eq!(parsed("add o/r"), Command::Add(add.clone()));
         let every = Some(Interval::new(6, Unit::Hour));
@@ -1971,9 +2405,15 @@ mod tests {
 
     #[test]
     fn words_after_a_double_dash_are_never_options() {
-        assert_eq!(parsed("resolve fx -- -odd keep"), Command::Resolve { repo: "fx".into(), skill: "-odd".into(), how: Resolution::KeepMine });
-        assert_eq!(parsed("check -- --help"), Command::Check { repo: Some("--help".into()), dry_run: false, full_listing: false, delete_all: false });
-        assert_eq!(parsed("check -"), Command::Check { repo: Some("-".into()), dry_run: false, full_listing: false, delete_all: false });
+        assert_eq!(
+            parsed("resolve fx -- -odd keep"),
+            Command::Resolve { repo: "fx".into(), skill: "-odd".into(), how: Resolution::KeepMine, destination: None }
+        );
+        assert_eq!(
+            parsed("check -- --help"),
+            Command::Check { repo: Some("--help".into()), dry_run: false, full_listing: false, delete_all: false, destination: None }
+        );
+        assert_eq!(parsed("check -"), Command::Check { repo: Some("-".into()), dry_run: false, full_listing: false, delete_all: false, destination: None });
     }
 
     #[test]
@@ -2042,7 +2482,7 @@ mod tests {
         let typed = line(&["fx", "-odd", "keep"], &[]);
         assert_eq!(typed, "tss resolve -- fx -odd keep");
         let typed: Vec<String> = typed.split(' ').skip(1).map(str::to_string).collect();
-        assert_eq!(parse(&typed).unwrap(), Command::Resolve { repo: "fx".into(), skill: "-odd".into(), how: Resolution::KeepMine });
+        assert_eq!(parse(&typed).unwrap(), Command::Resolve { repo: "fx".into(), skill: "-odd".into(), how: Resolution::KeepMine, destination: None });
         // Quoting a word does not hide a leading '-' from the command line parser.
         assert_eq!(line(&["fx", "-odd one", "keep"], &[]), "tss resolve -- fx \"-odd one\" keep");
     }
@@ -2108,23 +2548,31 @@ mod tests {
             remote_path: None,
             folder_missing: false,
             plugin: None,
+            copies: Vec::new(),
         };
 
         let mut out = String::new();
-        rows(&mut out, "fx", &[row("a$(b)", &[Action::Overwrite, Action::KeepMine])], true);
+        rows(&mut out, "fx", &[row("a$(b)", &[Action::Overwrite, Action::KeepMine])], true, None);
         assert!(!out.contains("tss resolve"), "{out}");
         assert!(out.contains("! a$(b): Edited locally"), "the name is still shown:\n{out}");
         assert!(out.contains("Open Tiny Skill Sync and choose: Use the GitHub version / Keep my version"), "{out}");
 
         // A command that does not name the skill can still be typed; the one that does cannot.
         let mut out = String::new();
-        rows(&mut out, "fx", &[row("a$(b)", &[Action::RemoveThem, Action::KeepMine])], true);
+        rows(&mut out, "fx", &[row("a$(b)", &[Action::RemoveThem, Action::KeepMine])], true, None);
         assert!(out.contains("tss check fx --delete-all   (Delete them)"), "{out}");
         assert!(!out.contains("tss resolve") && out.contains("Open Tiny Skill Sync and choose: Keep my version"), "{out}");
 
         let mut out = String::new();
-        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine])], true);
+        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine])], true, None);
         assert!(out.contains("tss resolve fx alpha replace") && out.contains("tss resolve fx alpha keep") && !out.contains("Open Tiny Skill Sync"), "{out}");
+
+        // A copy in another destination is settled with the destination named, and a deletion is confirmed for it alone.
+        let mut out = String::new();
+        rows(&mut out, "fx", &[row("alpha", &[Action::Overwrite, Action::KeepMine, Action::RemoveThem])], true, Some("codex"));
+        assert!(out.contains("tss resolve fx alpha replace --destination codex"), "{out}");
+        assert!(out.contains("tss resolve fx alpha keep --destination codex"), "{out}");
+        assert!(out.contains("tss check fx --delete-all --destination codex"), "{out}");
     }
 
     #[test]

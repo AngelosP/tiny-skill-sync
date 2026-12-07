@@ -211,3 +211,18 @@
 - Sign-in wizard (left as notes): nudge the dialog by message instead of the 150 ms timer, read only `token_env` on
   open, document the helper poll in `ARCHITECTURE.md`; add a bench row with the wizard open. Exe headroom is now
   90,726 bytes under 1.90 MiB; wire a size breakdown before the next feature.
+
+## Destinations UI #10 (static review, 2026-12-06, ce04ed2..6a16430)
+
+- `Config::destination_list()` (destination.rs:496 -> `DestinationSettings::list`, :300) allocates one Vec of
+  DestinationInfo (id, name, 4 TypeInfo with optional folder String) per call; `MAX_DESTINATIONS` = 100
+  (page/destinations.rs:9). Called from window.rs `page_of` (568/580/609, inside `fitted`, so up to 2x per render) only
+  for Repo/Add/Settings pages, and from click handlers (window.rs 1160/1179/1215, `Win::destination` 147). Never on the
+  tray-only idle path, timer or poll.
+- Folder picker (src/win/folder_pick.rs) is the only ole32/COM user: `LoadLibraryExW` per click, drop order
+  Dialog Release -> CoUninitialize -> FreeLibrary. Shell DLLs/threads the IFileDialog loads may stay after it; no bench
+  row measures post-picker handles/threads (hypothesis, unmeasured).
+- Destination dialog `WH_GETMESSAGE` hook is thread-local and installed only for the modal (destination_dialog.rs run).
+- `SaveIntent::SaveOnly` skips `fresh_lane_ids` and the re-check loop; `edit_destinations` returns early when
+  before == after (no save queued). Poll path unchanged. New painting uses cached fonts and the stock DC_BRUSH.
+- No `target\release` exe existed in this worktree at review time; size headroom is unknown.

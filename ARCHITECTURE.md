@@ -750,8 +750,8 @@ because after a restart a repository whose skills were all held or skipped has n
 "Sync off" rows. A source whose listing (or saved summary) holds only items of types that are off is "Sync off", not
 "Nothing found" (`worst_of`).
 
-The windows (`src\win\ui\`) are Win32 windows with no dialog templates, no COM and no UI library: the app draws
-everything they show.
+The app draws its Win32 windows (`src\win\ui\`) without dialog templates or a UI library. The custom destination
+editor opens the native Windows folder picker on demand.
 
 - **`control.rs`** has one window class for every kind of control (button, skill row, switch, choice, list, entry in the
   repository list, label) and one for a panel, which holds controls, scrolls them and draws what is behind them (cards,
@@ -830,6 +830,10 @@ everything they show.
   The client fits the monitor's work area after allowing for the frame. The panel scrolls to show the rest of the
   question and brings the focused control into view. It is not `TaskDialogIndirect`, which lives only in comctl32
   version 6; the test executables do not load that, so importing it would stop them from starting.
+- **`destination_dialog.rs`** uses the same frame for custom destinations. Enter activates the focused button or
+  switch, or saves from the frame or name field. Save refusals stay in the dialog and wrap like other long messages.
+  Quit cancels the dialog and waits for the folder picker to return before it resumes; it does not keep sending
+  Cancel while the picker is open.
 - **`github_auth_wizard.rs`** runs the modal GitHub sign-in window using the same frame and controls. It renders
   the pure view through `Question`, `Surface` and `control::set`, and runs effects after releasing the UI borrow.
   A dialog has one active ticket. Its short-lived detection and probe workers use a single reply slot. Back,

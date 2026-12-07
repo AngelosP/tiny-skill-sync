@@ -258,7 +258,7 @@ pub(super) fn run(owner: HWND, request: Request) -> Outcome {
 
 fn enter_command(focused_id: Option<i32>) -> Option<(u32, WPARAM)> {
     match focused_id {
-        None | Some(id::NAME | id::TOKEN) => Some((WM_COMMAND, IDOK as WPARAM)),
+        _ if dialogs::default_enter_from(focused_id, &[id::NAME, id::TOKEN]) => Some((WM_COMMAND, IDOK as WPARAM)),
         Some(row) if id::way(row).is_some() => Some((WM_ENTER_WAY, row as WPARAM)),
         _ => None,
     }

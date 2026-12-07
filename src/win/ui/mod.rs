@@ -7,6 +7,8 @@
 
 mod bench;
 pub mod control;
+mod destination_dialog;
+mod destination_form;
 pub mod dialogs;
 mod github_auth_wizard;
 pub mod page;

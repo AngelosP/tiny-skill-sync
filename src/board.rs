@@ -11,7 +11,7 @@
 //! The newest news about a skill wins. A check that fails, or that finds "not modified", says nothing new about the
 //! skills, so the rows from the last real listing stay.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::apply::Note;
 use crate::config::{Config, RepoConfig};
@@ -165,6 +165,83 @@ pub struct Row {
     /// A local check found no folder, even if the status describes an upstream change or a failed check.
     pub folder_missing: bool,
     pub plugin: Option<PluginDetails>,
+    /// Empty for a legacy row. Otherwise the copies are in destination catalogue order.
+    pub copies: Vec<CopyRow>,
+}
+
+/// The display layer carries this through unchanged; the worker will check the real binding witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyWitness(String);
+
+impl From<String> for CopyWitness {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyRow {
+    pub destination_id: String,
+    pub destination_name: String,
+    pub lane: String,
+    pub text: String,
+    /// Short status for a destination's pill, for example "update held".
+    pub tag: String,
+    pub level: Level,
+    pub needs_attention: bool,
+    pub edited_locally: bool,
+    pub witness: CopyWitness,
+    pub can_compare: bool,
+    pub actions: Vec<Action>,
+}
+
+/// Count items, not copies. Leave mixed legacy attention to the usual source summary.
+pub fn grouped_hero_text<'a>(rows: impl IntoIterator<Item = (SourceKind, &'a Row)>) -> Option<(String, String)> {
+    let mut destinations = HashSet::new();
+    let mut affected = HashMap::new();
+    let mut items = Vec::new();
+    let mut edited = true;
+    for (kind, row) in rows {
+        if row.copies.is_empty() && row.level >= Level::Attention {
+            return None;
+        }
+        let mut needs = false;
+        for copy in &row.copies {
+            destinations.insert(copy.destination_id.as_str());
+            if copy.needs_attention {
+                affected.insert(copy.destination_id.as_str(), copy.destination_name.as_str());
+                edited &= copy.edited_locally;
+                needs = true;
+            }
+        }
+        if needs {
+            items.push((kind, row.name.as_str()));
+        }
+    }
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
+    let (one, many) = item_nouns(items.iter().map(|&(kind, _)| kind));
+    let title = if n == 1 { format!("1 {one} needs your attention") } else { format!("{n} {many} need your attention") };
+    let unaffected = destinations.len() - affected.len();
+    let mut sub = if affected.len() == 1 {
+        let destination = printable(affected.into_values().next().expect("one affected destination"));
+        match (items.as_slice(), edited) {
+            ([(_, name)], true) => format!("{destination}: {} was edited locally.", printable(name)),
+            ([(_, name)], false) => format!("{destination}: {} needs attention.", printable(name)),
+            (_, true) => format!("{destination}: {n} {many} were edited locally."),
+            (_, false) => format!("{destination}: {n} {many} need attention."),
+        }
+    } else {
+        format!("{} destinations have copies that need your attention.", affected.len())
+    };
+    match unaffected {
+        0 => {}
+        1 => sub.push_str(" The other destination is up to date."),
+        _ => sub.push_str(" The other destinations are up to date."),
+    }
+    Some((title, sub))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -298,6 +375,7 @@ pub fn preview_source_view(preview: &LocationPreview) -> SourceView {
             listed: true,
             remote_path: Some(path.to_owned()),
             folder_missing: false,
+            copies: Vec::new(),
             plugin: plugin.map(|details| PluginDetails {
                 version: details.version.clone(),
                 publisher: details.publisher.clone(),
@@ -639,6 +717,7 @@ impl SkillBoard {
             remote_path: None,
             folder_missing,
             plugin: None,
+            copies: Vec::new(),
         }
     }
 }
@@ -910,6 +989,7 @@ fn plugin_row(report: &PluginReport) -> Row {
         remote_path: None,
         folder_missing: false,
         plugin: Some(PluginDetails { version: report.version.clone(), publisher: report.publisher.clone(), path: report.path.clone(), capabilities: None }),
+        copies: Vec::new(),
     }
 }
 
@@ -928,6 +1008,7 @@ pub(crate) fn recorded_plugin_rows(record: &PluginSourceState) -> Vec<Row> {
             listed: false,
             remote_path: None,
             folder_missing: false,
+            copies: Vec::new(),
             plugin: Some(PluginDetails {
                 version: installed.version.clone(),
                 publisher: record.approved.get(name).cloned().flatten(),
@@ -1732,6 +1813,7 @@ mod tests {
             downloaded: 0,
             finished_at: CHECKED,
             lists_nothing: false,
+            copies: Vec::new(),
         }
     }
 
@@ -1783,6 +1865,7 @@ mod tests {
             tracking: Tracking { check: Check::Full, volume_changed: false, journal: true, folder_missing: false },
             notes: Vec::new(),
             warnings: Vec::new(),
+            copies: Vec::new(),
         }
     }
 
@@ -1804,6 +1887,39 @@ mod tests {
 
     fn row(board: &Board, name: &str) -> Row {
         view(board).skills.into_iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    #[test]
+    fn grouped_hero_counts_edited_items_once_and_names_the_other_destinations() {
+        let copy = |id: &str, name: &str, edited: bool| CopyRow {
+            destination_id: id.into(),
+            destination_name: name.into(),
+            lane: id.into(),
+            text: String::new(),
+            tag: String::new(),
+            level: if edited { Level::Attention } else { Level::Ok },
+            needs_attention: edited,
+            edited_locally: edited,
+            witness: id.to_string().into(),
+            can_compare: edited,
+            actions: Vec::new(),
+        };
+        let board = after(Outcome::Synced, vec![in_sync("alpha"), in_sync("beta")]);
+        let mut alpha = row(&board, "alpha");
+        let mut beta = row(&board, "beta");
+        alpha.copies = vec![copy("copilot", "Copilot", false), copy("codex", "Codex", true)];
+        beta.copies = alpha.copies.clone();
+        let text = |rows: &[&Row]| grouped_hero_text(rows.iter().map(|&r| (SourceKind::Skills, r))).unwrap();
+        assert_eq!(text(&[&alpha]), ("1 skill needs your attention".into(), "Codex: alpha was edited locally. The other destination is up to date.".into()));
+        assert_eq!(
+            text(&[&alpha, &beta]),
+            ("2 skills need your attention".into(), "Codex: 2 skills were edited locally. The other destination is up to date.".into())
+        );
+        alpha.copies.push(copy("claude", "Claude Code", true));
+        assert_eq!(
+            text(&[&alpha]),
+            ("1 skill needs your attention".into(), "2 destinations have copies that need your attention. The other destination is up to date.".into())
+        );
     }
 
     fn names(board: &Board) -> Vec<String> {

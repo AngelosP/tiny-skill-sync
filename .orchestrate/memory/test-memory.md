@@ -182,3 +182,13 @@
 
 - CONTRIBUTING.md Tests: list the extra filters a Plugins change needs (copilot, proc runner, fake_manager), or prefix those tests `plugin_`.
 - CONTRIBUTING.md GitHub sign-in tests: a quick filtered run needs both `-Filter signin` and `-Filter wizard`.
+
+## Destinations UI #10 (review, branch agents/windows-destination-workflow-implementation vs ce04ed2)
+
+- Page tests live in `win::ui::page::tests` and many names lack "destination" (e.g. `changing_codex_skills_...`): run
+  `-Filter win::ui` (185) plus `-Filter destination` (lib 52, app 1, cli 4, engine_lanes 1), `-Filter folder_pick` (2), `-Filter draft`.
+- A Check sets `portable_probe_pending`, which is what makes `check_destination_edit` refuse while a check is queued or running.
+- Lanes (`cfg.repos()`) do not depend on destination routes, so the `SaveIntent::CheckNewLanes &&` guard in `App::finish` is
+  behaviour-neutral today: removing it survives every test. `generated_settings` destinations mutant is killed by
+  tests\app.rs `draft_destination_choice_...`; `destination_default_edit` supported_type mutant by `destination_settings_only_offers_...`.
+- Untested glue: `window.rs` `back_destination` focus, `destination_default` (BM_GETCHECK), `edit_custom_destination` loop.

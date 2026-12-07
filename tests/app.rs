@@ -731,6 +731,62 @@ fn a_location_already_set_up_is_refused_without_saving() {
 }
 
 #[test]
+fn destination_edit_saves_settings_file_without_renaming_lanes() {
+    use tiny_skill_sync::app::SourceRouteEdit;
+    use tiny_skill_sync::destination::CODEX;
+    let mut s = Setup::fresh("app-destination-save");
+    let initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let file = s.w.paths().config_file();
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+
+    assert_eq!(app.edit_source_destination("fx", CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
+    assert_eq!(run_next(&mut app, &mut s.engine, T0).0, Job::Plan);
+    let saved = Config::load_sources(&file).unwrap();
+    let source = saved.find_source("fx").unwrap();
+    assert_eq!(source.destinations[CODEX].skills, Some(true));
+    assert_eq!(source.lanes, initial.find_source("fx").unwrap().lanes);
+    assert_eq!(&saved, app.cfg());
+    assert!(app.queued().is_empty());
+}
+
+#[test]
+fn draft_destination_choice_is_kept_through_repreview_and_saved_only_on_add() {
+    use tiny_skill_sync::app::SourceRouteEdit;
+    use tiny_skill_sync::destination::CODEX;
+    let mut s = Setup::fresh("app-destination-draft");
+    let initial = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
+    let file = s.w.home.join(tiny_skill_sync::config::CONFIG_FILE);
+    initial.save(&file).unwrap();
+    let mut app = App::new(initial.clone(), s.w.skills.clone());
+    app.set_settings_source(SettingsSource::new(file.clone(), s.w.root.join("exe")));
+    run(&mut app, &mut s.engine, T0);
+    s.remote.put("o/new", "kit/one/SKILL.md", "one");
+    let ticket = app.preview_location("o/new", None).unwrap();
+    run_next(&mut app, &mut s.engine, T0);
+    let unchanged = s.w.snapshot();
+    assert_eq!(app.edit_draft_destination(ticket, CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(true))), Ok(true));
+    assert!(app.queued().is_empty(), "a draft route is only a local choice");
+    app.edit_draft_location(ticket, "https://github.com/o/new/tree/main/kit", None).unwrap();
+    run_next(&mut app, &mut s.engine, T0);
+    assert_eq!(s.w.snapshot(), unchanged, "neither choosing a route nor re-previewing writes settings");
+    assert_eq!(app.cfg(), &initial);
+    let draft = app.draft().unwrap();
+    assert!(matches!(draft.stage, DraftStage::Reviewed(_)), "{:?}", draft.stage);
+    assert_eq!(draft.settings.destinations.get(CODEX).and_then(|routes| routes.get(SourceKind::Skills)), Some(true));
+    let id = draft.settings.id.clone();
+    assert_eq!(app.edit_draft_destination(ticket, CODEX, SourceRouteEdit::Set(SourceKind::Skills, Some(false))), Ok(true));
+    app.confirm_source(ticket, false).unwrap();
+    assert!(matches!(run_next(&mut app, &mut s.engine, T0).0, Job::SaveSource(..)));
+    let saved = Config::load_sources(&file).unwrap();
+    assert_eq!(saved.find_source(&id).unwrap().destinations[CODEX].skills, Some(false), "a route changed after re-preview is still saved");
+    assert_eq!(&saved, app.cfg());
+    assert_eq!(app.queued(), &[Job::check_source(id)]);
+}
+
+#[test]
 fn source_preview_portable_save_must_finish_before_a_check_is_queued() {
     let mut s = Setup::fresh("app-source-save");
     let shared = Config { skills_dir: Some(s.w.skills.to_string_lossy().into_owned()), ..s.cfg.clone() };
@@ -1696,6 +1752,7 @@ fn signin_report(id: &str, outcome: Outcome) -> RepoReport {
         downloaded: 0,
         finished_at: T0,
         lists_nothing: false,
+        copies: vec![],
     }
 }
 

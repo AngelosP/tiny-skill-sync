@@ -5,18 +5,24 @@
 //! hide what is around it. Which repository, skill or file a control is for is said by its id (see [`hit`]), never by
 //! its text.
 
+pub mod destinations;
+
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+use destinations::{MAX_DESTINATIONS, SourceDestinations};
 
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
-use super::control::{Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, radio_detail_parts, two_lines};
+use super::control::{CopyChoice, Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, radio_detail_parts, section_summary_fits, two_lines};
 use super::paint::{BandArt, Font, Rect, Tone, glyph};
 use super::sentence;
 use super::theme::{self, Role};
 use crate::app::{DraftStage, SourceDraft, duplicate_source_message, preview_syncs_for_settings};
 use crate::autostart::{Startup, Via};
-use crate::board::{self, Action, Board, KindView, Level, Row, SourceView, ago, repo_name};
+use crate::board::{self, Action, Board, CopyRow, KindView, Level, Row, SourceView, ago, repo_name};
 use crate::config::{Config, RepoConfig, UpdateInterval, UpdatePrefs, UpdateTiming};
+use crate::destination::DestinationInfo;
 use crate::diff::{Body, FileChange, Presence, Row as Line, TextDiff};
 use crate::engine::DiffReport;
 use crate::interval::{Interval, UnixSecs};
@@ -46,7 +52,7 @@ const PAD_TOP: i32 = 18;
 const GAP: i32 = 12;
 const CARD_ROW_H: i32 = 56;
 const ONE_LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
+pub(super) const WRAP: u32 = DT_WORDBREAK | DT_EDITCONTROL;
 const COMBO_W: i32 = 180;
 const TOGGLE_W: i32 = 92;
 /// A row of a list, the height between the lines that separate it from its neighbours: what it shows is centred in it.
@@ -123,12 +129,37 @@ pub mod id {
     pub const APP_TIMING_TEXT: i32 = 427;
     pub const APP_STATUS_HELP: i32 = 428;
     pub const PREVIEW_NOTE_TEXT: i32 = 429;
+    pub const DESTINATIONS_HEADING: i32 = 431;
+    pub const ADD_DESTINATION: i32 = 432;
+    pub const DESTINATIONS_TEXT: i32 = 433;
+    pub const DESTINATIONS_FOOTER: i32 = 434;
+    pub const DEST_BACK: i32 = 435;
+    pub const DEST_HEADING: i32 = 436;
+    pub const DEST_TEXT: i32 = 437;
+    // 438 reserved: removed the destination-wide default switch.
+    /// Plus the type index, in destination Settings.
+    pub const DEST_KIND: i32 = 439;
+    pub const DEST_FOLDERS_HEADING: i32 = 443;
+    pub const DEST_FOLDERS_TEXT: i32 = 444;
+    pub const DEST_FOLDERS: i32 = 445;
+    pub const DESTINATIONS_CARD: i32 = 446;
+    pub const SOURCE_DEST_BACK: i32 = 447;
+    pub const SOURCE_DEST_HEADING: i32 = 448;
+    pub const SOURCE_DEST_RESET: i32 = 449;
+    pub const SOURCE_DEST_TEXT: i32 = 450;
+    // 451 reserved: removed the destination-wide source choice.
+    /// Plus the type index, in a source's destination detail card.
+    pub const SOURCE_DEST_KIND: i32 = 452;
+    pub const DESTINATIONS_COUNT: i32 = 456;
+    pub const REMOVE_DESTINATION: i32 = 457;
     pub const SECTION_WHAT: i32 = 470;
     pub const SECTION_KIND: i32 = 471;
     pub const SECTION_NEVER: i32 = 475;
     /// Plus the index of the type: the on/off switch in its section's header, which does what its "What to sync"
     /// list does.
     pub const KIND_SWITCH: i32 = 480;
+    pub const DEST_ROW: i32 = 600;
+    pub const SOURCE_DEST_ROW: i32 = 700;
     /// Plus the index of the repository in the settings.
     pub const NAV_REPO: i32 = 1_000;
     pub const NOTE: i32 = 100_000;
@@ -136,9 +167,11 @@ pub mod id {
     pub const GAP: i32 = 300_000;
     /// Plus [`STRIDE`] per skill. Child controls: 0 row; in an open repair card, 2 Show
     /// changes and 4 to 7 choices. Open folder (3), Preview (9), Copy path (10), Copy GitHub link (11) and Open
-    /// on GitHub (12) retain their part numbers but are inline commands, not separate child windows.
+    /// on GitHub (12) retain their part numbers but are inline commands, not separate child windows. Part 13 is the
+    /// copy chooser when more than one destination needs attention.
     pub const SKILL: i32 = 1_000_000;
     pub const STRIDE: i32 = 16;
+    pub const COPY_PART: i32 = 13;
 }
 
 /// A part of a skill's row.
@@ -152,12 +185,15 @@ pub enum Part {
     CopyPath,
     CopyLink,
     OnGitHub,
+    Copy,
 }
 
 /// What a control's id stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Repo(usize),
+    Destination(usize),
+    SourceDestination(usize),
     Skill(usize, Part),
     File(usize),
     Gap(usize),
@@ -179,6 +215,7 @@ pub fn hit(n: i32) -> Hit {
                 10 => Part::CopyPath,
                 11 => Part::CopyLink,
                 12 => Part::OnGitHub,
+                id::COPY_PART => Part::Copy,
                 _ => return Hit::Other(n),
             };
             Hit::Skill(index(id::SKILL) / id::STRIDE as usize, part)
@@ -187,6 +224,8 @@ pub fn hit(n: i32) -> Hit {
         id::FILE.. => Hit::File(index(id::FILE)),
         id::NOTE.. => Hit::Other(n),
         id::NAV_REPO.. => Hit::Repo(index(id::NAV_REPO)),
+        n if (id::DEST_ROW..id::DEST_ROW + MAX_DESTINATIONS as i32).contains(&n) => Hit::Destination(index(id::DEST_ROW)),
+        n if (id::SOURCE_DEST_ROW..id::SOURCE_DEST_ROW + MAX_DESTINATIONS as i32).contains(&n) => Hit::SourceDestination(index(id::SOURCE_DEST_ROW)),
         id::DIFF_ACTION..id::TITLE => Hit::DiffAction(index(id::DIFF_ACTION)),
         id::APP_CHECK => Hit::AppUpdate(AppAction::Check),
         id::APP_INSTALL => Hit::AppUpdate(AppAction::Install),
@@ -206,6 +245,7 @@ pub enum Page {
     Add,
     Activity,
     Settings,
+    Destination(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -232,6 +272,8 @@ pub fn settle(shown: Option<Page>, sources: &[SourceView], cfg: &Config) -> Opti
     let source_of = |id: &str| cfg.find_source(id).map(|s| s.id.as_str()).filter(|sid| sources.iter().any(|v| v.id == *sid));
     match shown {
         Some(Page::Repo(id)) if source_of(&id).is_some() => source_of(&id).map(|sid| Page::Repo(sid.to_string())),
+        Some(Page::Destination(id)) if cfg.destinations.name_of(&id).is_some() => Some(Page::Destination(id)),
+        Some(Page::Destination(_)) => Some(Page::Settings),
         Some(page @ (Page::Activity | Page::Settings | Page::Add)) => Some(page),
         _ => sources.iter().find(|v| v.enabled && v.level >= Level::Attention).or(sources.first()).map(|v| Page::Repo(v.id.clone())),
     }
@@ -400,15 +442,21 @@ pub fn hero_of(sources: &[SourceView], problem: Option<&str>, status: &str, news
         let title = format!("{} can’t be read", sources(unreadable.len()));
         return hero(Tone::Err, glyph::ERR, title, sub(place(&unreadable)));
     }
-    let needs = |row: &Row| row.level >= Level::Attention;
+    let needs = |row: &Row| row_level(row) >= Level::Attention;
     let needy: Vec<&KindView> = on.iter().flat_map(|v| kinds(v)).filter(|k| k.rows.iter().any(needs)).collect();
     let count: usize = needy.iter().map(|k| k.rows.iter().filter(|r| needs(r)).count()).sum();
     if count > 0 {
         let with: Vec<&SourceView> = on.iter().copied().filter(|v| kinds(v).iter().any(|k| k.rows.iter().any(needs))).collect();
-        let failed = needy.iter().any(|k| k.rows.iter().any(|r| r.level == Level::Error));
+        let failed = needy.iter().any(|k| k.rows.iter().any(|r| row_level(r) == Level::Error));
         let (one, many) = board::item_nouns(needy.iter().map(|k| k.kind));
         let title = if count == 1 { format!("1 {one} needs your attention") } else { format!("{count} {many} need your attention") };
         let (tone, mark) = if failed { (Tone::Err, glyph::ERR) } else { (Tone::Warn, glyph::WARN) };
+        if needy.iter().any(|k| k.rows.iter().any(|r| !r.copies.is_empty())) {
+            let rows = on.iter().flat_map(|v| v.kinds.iter()).filter(|k| k.on).flat_map(|k| k.rows.iter().map(|r| (k.kind, r)));
+            if let Some((grouped_title, detail)) = board::grouped_hero_text(rows) {
+                return hero(tone, mark, grouped_title, calm(&detail));
+            }
+        }
         return hero(tone, mark, title, sub(place(&with)));
     }
     let empty: Vec<&SourceView> = on.iter().copied().filter(|v| v.level >= Level::Attention).collect();
@@ -716,7 +764,13 @@ pub fn nav(sources: &[SourceView], page: &Page, w: i32, h: i32, fit: Fit) -> Sur
     o.item(id::NAV_ADD, [0, y, w, ENTRY_H], "Add source", plain(glyph::ADD, Role::AccentText, *page == Page::Add), true);
     let bottom = (y + ENTRY_H + 12).max(h - 2 * ENTRY_H - 8);
     o.item(id::NAV_ACTIVITY, [0, bottom, w, ENTRY_H], "Activity", plain(glyph::HISTORY, Role::Text, *page == Page::Activity), true);
-    o.item(id::NAV_SETTINGS, [0, bottom + ENTRY_H, w, ENTRY_H], "Settings", plain(glyph::SETTINGS, Role::Text, *page == Page::Settings), true);
+    o.item(
+        id::NAV_SETTINGS,
+        [0, bottom + ENTRY_H, w, ENTRY_H],
+        "Settings",
+        plain(glyph::SETTINGS, Role::Text, matches!(page, Page::Settings | Page::Destination(_))),
+        true,
+    );
     o.done(bottom + 2 * ENTRY_H + 8)
 }
 
@@ -788,7 +842,12 @@ pub struct PreviewPage<'a> {
 }
 
 /// Render an unsaved location. The draft's settings are authoritative; its preview contributes only remote facts and GitHub paths.
+#[cfg(test)]
 pub fn source_preview(p: &PreviewPage, w: i32, fit: Fit) -> Surface {
+    source_preview_with_destinations(p, &SourceDestinations::default(), w, fit)
+}
+
+pub fn source_preview_with_destinations(p: &PreviewPage, destinations: &SourceDestinations, w: i32, fit: Fit) -> Surface {
     let draft = p.draft;
     let source = &draft.settings;
     let snapshot = match &draft.stage {
@@ -815,8 +874,9 @@ pub fn source_preview(p: &PreviewPage, w: i32, fit: Fit) -> Surface {
         more_notes: 0,
     };
     let view = snapshot.map_or(&empty_view, |snapshot| snapshot.view());
-    source_page(
+    source_page_with_destinations(
         &SourcePage { view, source, global: p.global, default: p.default, now: p.now, toggled: p.toggled, draft: Some(draft), sections: p.sections },
+        destinations,
         w,
         fit,
     )
@@ -846,8 +906,29 @@ pub fn parse_every(text: &str) -> Result<Option<Interval>, String> {
     Interval::parse(text)?.validate_poll().map(Some)
 }
 
+fn row_level(row: &Row) -> Level {
+    if row.copies.is_empty() {
+        return row.level;
+    }
+    row.copies.iter().map(row_level_for_copy).max().unwrap_or(Level::Ok)
+}
+
+/// Resolve against the rendered row. A dispatched choice must carry this copy's destination, lane and witness.
+/// If nothing needing attention is selected, the fallback is in catalogue order.
+pub fn copy_target<'a>(row: &'a Row, selected: Option<&str>) -> Option<&'a CopyRow> {
+    let mut needy = row.copies.iter().filter(|c| c.needs_attention);
+    selected.and_then(|id| needy.clone().find(|c| c.destination_id == id)).or_else(|| needy.next())
+}
+
 /// The colour and mark of a skill's label.
 pub fn pill_of(row: &Row) -> (Tone, Option<char>) {
+    if !row.copies.is_empty() {
+        return match row_level(row) {
+            Level::Ok => (Tone::Ok, None),
+            Level::Attention => (Tone::Warn, Some(glyph::WARN)),
+            Level::Error => (Tone::Err, Some(glyph::ERR)),
+        };
+    }
     match (row.level, row.tag) {
         (_, board::EDITED_TAG) => (Tone::Warn, Some(glyph::EDIT)),
         (_, board::DELETED_TAG) => (Tone::Warn, Some(glyph::DELETE)),
@@ -860,6 +941,9 @@ pub fn pill_of(row: &Row) -> (Tone, Option<char>) {
 
 /// Plugin choices such as Reinstall are available even when the row only reports what the user did.
 pub fn expandable(row: &Row) -> bool {
+    if !row.copies.is_empty() {
+        return copy_target(row, None).is_some();
+    }
     (row.plugin.is_some() || row.level >= Level::Attention) && row.actions.iter().any(|a| *a != Action::ManageAgain)
 }
 
@@ -869,8 +953,13 @@ pub fn is_open(row: &Row, lane: &str, toggled: &HashSet<String>) -> bool {
 
 /// Commands shared by the inline icons and the row's menu, in display order.
 pub fn row_commands(row: &Row, kind: SourceKind, linkable: bool) -> Vec<RowCmd> {
-    if kind == SourceKind::Plugins {
-        return if row.listed && linkable { vec![RowCmd::CopyLink, RowCmd::OnGitHub] } else { Vec::new() };
+    // The usual local commands do not identify a destination for grouped rows.
+    if kind == SourceKind::Plugins || !row.copies.is_empty() {
+        return if matches!(kind, SourceKind::Skills | SourceKind::Plugins) && row.listed && linkable {
+            vec![RowCmd::CopyLink, RowCmd::OnGitHub]
+        } else {
+            Vec::new()
+        };
     }
     let mut commands = Vec::new();
     if row.has_folder() {
@@ -1092,7 +1181,12 @@ pub(super) fn can_check(source: &SourceConfig, global: &GlobalSettings) -> bool 
     source.enabled && KINDS.iter().any(|&kind| source.lanes.id(kind).is_some() && types.enabled(kind))
 }
 
+#[cfg(test)]
 pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
+    source_page_with_destinations(p, &SourceDestinations::default(), w, fit)
+}
+
+pub fn source_page_with_destinations(p: &SourcePage, destinations: &SourceDestinations, w: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
     let (x, cw) = (PAD_X, w - 2 * PAD_X);
     let right = x + cw;
@@ -1126,8 +1220,8 @@ pub fn source_page(p: &SourcePage, w: i32, fit: Fit) -> Surface {
         y = if preview { preview_detail(&mut o, detail, x, y, cw) } else { infobar(&mut o, p.view, detail, x, y, cw) } + GAP;
     }
     y = interval_card(&mut o, p, x, y, cw) + GAP;
-    y = what_to_sync(&mut o, p, x, y, cw) + GAP;
-    y = sections(&mut o, p, x, y, cw);
+    y = what_to_sync(&mut o, p, destinations, x, y, cw) + GAP;
+    y = sections(&mut o, p, destinations, x, y, cw);
     y = never_synced(&mut o, p, x, y, cw);
     o.done(y + 16)
 }
@@ -1327,16 +1421,24 @@ fn preview_banner(o: &mut Out, draft: &SourceDraft, global: &GlobalSettings, x: 
 }
 
 /// Which types the source syncs, whether it takes repository-specific items, and its folder rules.
-fn what_to_sync(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
+fn what_to_sync(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i32, y: i32, cw: i32) -> i32 {
     let open = SectionKey::WhatToSync.is_open(p.sections, p.draft.is_some());
     let marks = KINDS.into_iter().map(|kind| (kind_glyph(kind), if type_enabled(p, kind) { Role::Text } else { Role::Text3 })).collect::<Vec<_>>();
     let states =
         KINDS.into_iter().map(|kind| format!("{} {}", kind.heading(), if type_enabled(p, kind) { "on" } else { "off" })).collect::<Vec<_>>().join("; ");
-    let look = Look::Section { title: "What to sync".to_string(), icon: glyph::SYNC, open, marks, warn: false };
-    let text = format!("What to sync, {}. {states}", expanded_text(open));
-    let bottom = section_header(o, [x, y, cw], Header { id: id::SECTION_WHAT, text, look, switch: None });
+    let summary = if open { None } else { destinations::collapsed_summary(destinations.catalogue) };
+    let mut text = format!("What to sync, {}. {states}", expanded_text(open));
+    if let Some(s) = &summary {
+        text.push_str(" · ");
+        text.push_str(s);
+    }
+    let look = Look::Section { title: "What to sync".to_string(), icon: glyph::SYNC, open, marks, warn: false, summary };
+    let mut bottom = section_header(o, [x, y, cw], Header { id: id::SECTION_WHAT, text, look, switch: None });
     if !open {
         return bottom;
+    }
+    if !destinations.catalogue.is_empty() {
+        bottom = destinations::source_card(o, destinations, [x, bottom + 4, cw], is_editable(p)) + 8;
     }
     let (mark, top) = (o.s.decos.len(), bottom + 4);
     let mut ly = top + 8;
@@ -1397,7 +1499,7 @@ fn what_to_sync(o: &mut Out, p: &SourcePage, x: i32, y: i32, cw: i32) -> i32 {
 
 /// The items of a source, by type in the order skills, agents, instructions, plugins: each with its icon, count and
 /// rows, then what its folder rules skipped and what is never synced, with the reason.
-fn sections(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32 {
+fn sections(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i32, mut y: i32, cw: i32) -> i32 {
     let v = p.view;
     if v.kinds.is_empty() {
         if p.draft.is_some() {
@@ -1422,8 +1524,23 @@ fn sections(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32 {
         let count = if on { detected.to_string() } else { format!("{detected} · Sync off") };
         let heading = format!("{} ({count})", k.kind.heading());
         let warn = !open && on && kind_badge(k).1;
-        let text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
-        let look = Look::Section { title: heading, icon: kind_glyph(k.kind), open, marks: Vec::new(), warn };
+        let mut text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
+        let summary = if on && k.kind == SourceKind::Skills {
+            let n = if destinations.catalogue.is_empty() {
+                k.rows.iter().flat_map(|r| &r.copies).map(|c| c.destination_id.as_str()).collect::<HashSet<_>>().len()
+            } else {
+                destinations.catalogue.iter().filter(|d| d.uses_kind(SourceKind::Skills)).count()
+            };
+            (n > 1).then(|| format!("Syncs to {n} destinations"))
+        } else {
+            None
+        };
+        if let Some(s) = &summary {
+            text.push(' ');
+            text.push_str(s);
+            text.push('.');
+        }
+        let look = Look::Section { title: heading, icon: kind_glyph(k.kind), open, marks: Vec::new(), warn, summary };
         let switch = HeaderSwitch {
             id: id::KIND_SWITCH + kind_index(k.kind) as i32,
             text: format!("Sync {}: {}", k.kind.nouns().1, on_off(on)),
@@ -1440,7 +1557,7 @@ fn sections(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32 {
         }
         y += 4;
         if !k.rows.is_empty() {
-            y = rows_card(o, p, k, first, x, y, cw) + 8;
+            y = rows_card(o, p, k, destinations, first, [x, y, cw]) + 8;
         } else if on && k.notes.is_empty() && k.filtered == 0 {
             let text = format!("Its {} are listed here after the next check.", k.kind.nouns().1);
             y += o.para(0, [x, y, cw], text, Font::Caption, Role::Text2) + 8;
@@ -1468,7 +1585,7 @@ fn never_synced(o: &mut Out, p: &SourcePage, x: i32, mut y: i32, cw: i32) -> i32
     let count = v.notes.len() + v.more_notes as usize;
     let heading = format!("Never synced ({count})");
     let text = format!("{heading}, {}.", expanded_text(open));
-    let look = Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false };
+    let look = Look::Section { title: heading, icon: glyph::INFO, open, marks: Vec::new(), warn: false, summary: None };
     y = section_header(o, [x, y, cw], Header { id: id::SECTION_NEVER, text, look, switch: None });
     if !open {
         return y;
@@ -1517,12 +1634,18 @@ struct Header {
 /// part of it the pointer is over, all of it lights up. Returns its bottom.
 fn section_header(o: &mut Out, [x, y, cw]: [i32; 3], header: Header) -> i32 {
     let open = matches!(header.look, Look::Section { open: true, .. });
-    let hh = section_height(open);
+    let room = if header.switch.is_some() { cw - 16 - TOGGLE_W - 8 } else { cw };
+    let stacked = match &header.look {
+        Look::Section { title, summary: Some(s), warn, marks, .. } if open => {
+            !section_summary_fits(room, o.width(title, Font::Strong), o.width(s, Font::Caption) + 2, *warn, marks.len())
+        }
+        _ => false,
+    };
+    let hh = section_height(open) + if stacked { 16 } else { 0 };
     let at = if open { [x, y, cw, hh] } else { [x + 1, y + 1, cw - 2, hh - 2] };
     let radius = if open { 4 } else { 5 };
     o.s.row_bands.push(RowBand { at, round: (radius, radius) });
     let mark = o.s.decos.len();
-    let room = if header.switch.is_some() { cw - 16 - TOGGLE_W - 8 } else { cw };
     o.item(header.id, [x, y, room, hh], header.text, header.look, true);
     if let Some(switch) = header.switch {
         let look = Look::Toggle { on: switch.on };
@@ -1555,7 +1678,7 @@ fn kind_index(kind: SourceKind) -> usize {
 /// The rows of one type, each with its status and, once opened, what can be done about it. `first` is the index of
 /// its first row on the page. A row's own part is `ROW_H` high between the lines around it, so what it shows is
 /// centred in the area that lights up under the pointer.
-fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mut y: i32, cw: i32) -> i32 {
+fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, destinations: &SourceDestinations, first: usize, [x, mut y, cw]: [i32; 3]) -> i32 {
     let (mark, top) = (o.s.decos.len(), y);
     // The card's border takes the first line.
     y += 1;
@@ -1566,19 +1689,27 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mu
         }
         let start = y;
         let base = skill_id(first + j, 0);
-        let (tone, pill) = pill_of(row);
-        let open = is_open(row, &k.lane, p.toggled);
-        let look = Look::Row { tone, glyph: pill, commands: source_row_commands(p, k, row), disclosure: expandable(row).then_some(open) };
+        let grouped = p.draft.is_none() && !row.copies.is_empty();
+        let can_open = p.draft.is_none() && (!grouped || k.on) && expandable(row);
+        let open = can_open && is_open(row, &k.lane, p.toggled);
+        let (tone, pill) = if p.draft.is_some() && !row.copies.is_empty() { (Tone::Off, None) } else { pill_of(row) };
+        let look = Look::Row { tone, glyph: pill, commands: source_row_commands(p, k, row), disclosure: can_open.then_some(open) };
         let facts = match &row.plugin {
             Some(plugin) => printable(&plugin.facts()).into_owned(),
             None => row.facts.as_ref().map(|f| printable(&board::facts_text(f, p.now)).into_owned()).unwrap_or_default(),
         };
-        let explanation = if !row.plain() || row.facts.is_none() { printable_lines(&row.text) } else { "".into() };
-        let text = format!("{}\n{}\n{facts}\n{explanation}", printable(&row.name), row.tag);
+        let (tag, explanation) = if grouped {
+            let detail = row.copies.iter().map(copy_line).collect::<Vec<_>>().join("\n");
+            (Cow::Owned(grouped_tag(row)), Cow::Owned(detail))
+        } else {
+            let explanation = if !row.plain() || row.facts.is_none() { printable_lines(&row.text) } else { "".into() };
+            (Cow::Borrowed(row.tag), explanation)
+        };
+        let text = format!("{}\n{tag}\n{facts}\n{explanation}", printable(&row.name));
         o.item(base, [x + 1, start, cw - 2, ROW_H], text, look, true);
         y += ROW_H;
         let (tx, tw) = (x + 44, cw - 44 - 16);
-        if row.plugin.is_some() {
+        if !grouped && row.plugin.is_some() {
             let mut details = facts;
             if row.tag != row.text {
                 details.push('\n');
@@ -1587,7 +1718,13 @@ fn rows_card(o: &mut Out, p: &SourcePage, k: &KindView, first: usize, x: i32, mu
             y += o.para(base + 8, [tx, y, tw], wrap_report(details, tw, Font::Caption, o.fit), Font::Caption, Role::Text2) + 6;
         }
         if open {
-            y = skill_card(o, row, base, [tx, y, tw]) + 6;
+            y = if grouped {
+                let key = toggle_key(&k.lane, &row.name);
+                let selected = destinations.selected_copies.and_then(|copies| copies.get(&key)).map(String::as_str);
+                grouped_skill_card(o, row, key, selected, base, [tx, y, tw])
+            } else {
+                skill_card(o, &row.actions, row.can_compare(), base, [tx, y, tw])
+            } + 6;
         }
         if y > start + ROW_H {
             y += 4;
@@ -1615,14 +1752,73 @@ fn source_row_commands(p: &SourcePage, k: &KindView, row: &Row) -> Vec<RowCmd> {
     kind_commands(row, k, crate::github::web_url(&lane, None).is_some())
 }
 
+fn copy_line(copy: &CopyRow) -> String {
+    format!("{}: {}", printable(&copy.destination_name), lower_first(&printable(&copy.text)))
+}
+
+fn grouped_tag(row: &Row) -> String {
+    let mut needy = row.copies.iter().filter(|c| c.needs_attention);
+    match needy.next() {
+        Some(first) => match needy.count() {
+            0 => format!("{} · {}", printable(&first.destination_name), lower_first(&printable(&first.tag))),
+            others => format!("{} destinations need attention", others + 1),
+        },
+        None => format!("All {} up to date", row.copies.len()),
+    }
+}
+
+fn grouped_skill_card(o: &mut Out, row: &Row, key: String, selected: Option<&str>, base: i32, [x, mut y, w]: [i32; 3]) -> i32 {
+    let Some(copy) = copy_target(row, selected) else { return y };
+    for c in &row.copies {
+        let (mark, ink) = match row_level_for_copy(c) {
+            Level::Ok => (glyph::OK, Role::Ok),
+            Level::Attention => (glyph::WARN, Role::Warn),
+            Level::Error => (glyph::ERR, Role::Err),
+        };
+        let text = copy_line(c);
+        let h = (o.fit)(&text, Font::Body, (w - 28).max(1)).1.max(20);
+        o.glyph([x, y, 16, 20], mark, 14, ink);
+        o.text([x + 28, y, w - 28, h], text, Font::Body, if c.needs_attention { ink } else { Role::Text2 }, WRAP);
+        y += h + 6;
+    }
+    let choices: Vec<_> = row
+        .copies
+        .iter()
+        .filter(|c| c.needs_attention)
+        .map(|c| CopyChoice {
+            label: format!("{} copy", printable(&c.destination_name)),
+            destination_id: c.destination_id.clone(),
+            lane: c.lane.clone(),
+            witness: c.witness.clone(),
+        })
+        .collect();
+    if choices.len() > 1 {
+        let selected = choices.iter().position(|c| c.destination_id == copy.destination_id).expect("the chosen copy needs attention");
+        let text = two_lines("Copy to repair", &choices[selected].label);
+        o.item(base + id::COPY_PART, [x, y, COMBO_W.min(w), 32], text, Look::CopyCombo { row_key: key, choices, selected }, true);
+        y += 38;
+    }
+    if !copy.can_compare && copy.actions.is_empty() {
+        return y;
+    }
+    let scope = format!("These choices affect only the {} copy of {}.", printable(&copy.destination_name), printable(&row.name));
+    let h = (o.fit)(&scope, Font::Caption, w.max(1)).1.max(16);
+    o.text([x, y, w, h], scope, Font::Caption, Role::Text2, WRAP);
+    skill_card(o, &copy.actions[..copy.actions.len().min(4)], copy.can_compare, base, [x, y + h + 8, w])
+}
+
+fn row_level_for_copy(copy: &CopyRow) -> Level {
+    if copy.needs_attention { copy.level.max(Level::Attention) } else { Level::Ok }
+}
+
 /// An open card contains just the comparison and repair choices. Returns the bottom.
-fn skill_card(o: &mut Out, row: &Row, base: i32, [x, y, w]: [i32; 3]) -> i32 {
+fn skill_card(o: &mut Out, actions: &[Action], can_compare: bool, base: i32, [x, y, w]: [i32; 3]) -> i32 {
     let mut choices = Vec::new();
-    if row.can_compare() {
-        let kind = if row.actions.contains(&Action::Overwrite) { Kind::Accent } else { Kind::Standard };
+    if can_compare {
+        let kind = if actions.contains(&Action::Overwrite) { Kind::Accent } else { Kind::Standard };
         choices.push(btn(base + 2, "Show changes", kind, Some(glyph::FILE)));
     }
-    for (k, action) in row.actions.iter().enumerate() {
+    for (k, action) in actions.iter().enumerate() {
         choices.push(btn(base + 4 + k as i32, action.label(), Kind::Standard, action_glyph(*action)));
     }
     o.flow(x, y, x + w, 28, choices)
@@ -1734,7 +1930,12 @@ pub fn token_text(saved: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn settings_page(p: &SettingsPage, w: i32, fit: Fit) -> Surface {
+    settings_page_with_destinations(p, &[], w, fit)
+}
+
+pub fn settings_page_with_destinations(p: &SettingsPage, catalogue: &[DestinationInfo], w: i32, fit: Fit) -> Surface {
     let mut o = Out::new(fit);
     let (x, cw) = (PAD_X, w - 2 * PAD_X);
     let mut y = o.head(w, "Settings", "Changes are saved as soon as you make them.");
@@ -1742,7 +1943,7 @@ pub fn settings_page(p: &SettingsPage, w: i32, fit: Fit) -> Surface {
     let every = Ctl::Combo { id: id::DEFAULT_EVERY, items, shown: two_lines(SYNC_EVERY, &shown) };
     let desc = Desc::Text(0, "Used by every source set to Default".to_string());
     y = setting(&mut o, x, y, cw, glyph::TIMER, SYNC_EVERY, desc, vec![every]) + GAP;
-    y = sources_settings(&mut o, p.global, x, y, cw);
+    y = sources_settings(&mut o, p.global, catalogue, x, y, cw);
     let (on, enabled, note) = match p.startup {
         Ok(state) => (state.is_on(), state.can_change(), state.note(Via::Window)),
         Err(e) => (false, false, format!("Whether Windows starts it can’t be read: {e}")),
@@ -1786,7 +1987,7 @@ pub fn ignored_text(names: &[String]) -> String {
 }
 
 /// What every source syncs unless it says otherwise: the four types, repository-specific items and ignored folders.
-fn sources_settings(o: &mut Out, g: &GlobalSettings, x: i32, mut y: i32, cw: i32) -> i32 {
+fn sources_settings(o: &mut Out, g: &GlobalSettings, catalogue: &[DestinationInfo], x: i32, mut y: i32, cw: i32) -> i32 {
     o.label(id::SOURCES_HEADING, [x, y, cw, 28], "Sources", Font::Title, Role::Text);
     y += 28 + 8;
     for (i, kind) in KINDS.into_iter().enumerate() {
@@ -1794,6 +1995,9 @@ fn sources_settings(o: &mut Out, g: &GlobalSettings, x: i32, mut y: i32, cw: i32
         let switch = Ctl::Toggle { id: id::GLOBAL_TYPE + i as i32, text: text.clone(), on: g.types.enabled(kind), enabled: true };
         let desc = Desc::Text(0, format!("{} A source can turn this on or off for itself.", kind_text(kind)));
         y = setting(o, x, y, cw, kind_glyph(kind), &text, desc, vec![switch]) + GAP;
+    }
+    if !catalogue.is_empty() {
+        y = destinations::settings_list(o, catalogue, [x, y, cw]) + GAP;
     }
     let title = "Include repo-specific skills and agents";
     let switch = Ctl::Toggle { id: id::GLOBAL_REPO_ITEMS, text: title.to_string(), on: g.include_repo_items, enabled: true };
@@ -1844,7 +2048,7 @@ fn app_report(o: &mut Out, p: &SettingsPage, x: i32, top: i32, cw: i32) -> i32 {
 
 /// DrawText with word wrapping can ask for more width than the card if, for example, an error names a long path.
 /// Only break such words; keep the worker's line breaks and every character of its message.
-fn wrap_report(text: String, width: i32, font: Font, fit: Fit) -> String {
+pub(super) fn wrap_report(text: String, width: i32, font: Font, fit: Fit) -> String {
     if fit(&text, font, width).0 <= width {
         return text;
     }
@@ -2037,6 +2241,8 @@ pub enum Report {
 pub struct DiffView {
     pub source: RepoConfig,
     pub skill: String,
+    /// The displayed destination name for a grouped copy, or None for the legacy comparison.
+    pub destination_name: Option<String>,
     /// A Preview rather than a comparison: no choices, no legend, and one column of line numbers.
     pub preview: bool,
     /// The skill's choices when it was opened.
@@ -2063,7 +2269,7 @@ impl DiffView {
     /// The mark, its colour and the second line of a file in the list.
     pub fn summary(&self, change: &FileChange) -> (char, Role, String) {
         if !self.preview {
-            return file_summary(change);
+            return if change.presence == Presence::OnlyHere { (glyph::REMOVE, Role::Err, self.only_here().into_owned()) } else { file_summary(change) };
         }
         match &change.body {
             Body::Text(t) if t.new.is_empty() => (glyph::FILE, Role::Text2, "Empty".to_string()),
@@ -2074,6 +2280,10 @@ impl DiffView {
         }
     }
 
+    fn only_here(&self) -> Cow<'static, str> {
+        self.destination_name.as_deref().map_or(Cow::Borrowed("Only on this PC"), |name| Cow::Owned(format!("Only in {}", printable(name))))
+    }
+
     fn reading(&self) -> &'static str {
         if self.preview { "Reading the files…" } else { "Reading both copies…" }
     }
@@ -2081,6 +2291,24 @@ impl DiffView {
 
 /// The sentence under the skill's name.
 pub fn diff_sub(v: &DiffView) -> String {
+    if let (Some(name), Report::Ready(r)) = (&v.destination_name, &v.report) {
+        let name = printable(name);
+        return if v.preview {
+            if v.source.kind == SourceKind::Skills {
+                format!("The files GitHub put in the {name} copy. Files you added are not shown.")
+            } else {
+                format!("The installed file in {name}. Nothing is changed.")
+            }
+        } else if r.files.is_empty() {
+            format!("Your {name} copy is the same as GitHub.")
+        } else if !r.here {
+            format!("The {name} copy is missing, so every file shows as only on GitHub.")
+        } else if !r.on_github {
+            format!("GitHub no longer lists it, so every file shows as only in {name}.")
+        } else {
+            format!("Comparing GitHub with your {name} copy. Nothing changes until you choose.")
+        };
+    }
     match &v.report {
         Report::Loading => v.reading().to_string(),
         Report::Failed(why) => sentence(&printable(why)),
@@ -2102,19 +2330,31 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
     // offers none.
     let actions: &[Action] = if !v.preview && matches!(v.report, Report::Ready(_)) { &v.actions } else { &[] };
     let mut right = w - 20;
+    let destination = v.destination_name.as_deref().map(printable);
+    let label_limit = if destination.is_some() {
+        let n = actions.iter().filter(|&&a| a != Action::RemoveThem).count().max(1) as i32;
+        (right - 56 - 120 - 8 * (n - 1)) / n
+    } else {
+        i32::MAX
+    };
     let mut choices = Vec::new();
     for (k, action) in actions.iter().enumerate() {
         if *action == Action::RemoveThem {
             continue;
         }
         let kind = if matches!(action, Action::Overwrite | Action::Restore) { Kind::BandAccent } else { Kind::Standard };
-        let b = btn(id::DIFF_ACTION + k as i32, action.label(), kind, action_glyph(*action));
-        let bw = o.button_width(&b.text, b.glyph);
+        let label = match (action, &destination) {
+            (Action::KeepMine, Some(name)) => Cow::Owned(format!("Keep {name} copy")),
+            (Action::Overwrite, Some(name)) => Cow::Owned(format!("Use GitHub for {name}")),
+            _ => Cow::Borrowed(action.label()),
+        };
+        let b = btn(id::DIFF_ACTION + k as i32, &label, kind, action_glyph(*action));
+        let bw = o.button_width(&b.text, b.glyph).min(label_limit);
         if right - bw < 56 + 120 {
             break;
         }
         right -= bw;
-        choices.push((b, right));
+        choices.push((b, right, bw));
         right -= 8;
     }
     let room = (right - 8 - 56).max(0);
@@ -2129,17 +2369,22 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
         (row, row + 2, [56, row + 32 + 4, (w - 80).max(0), 16])
     };
     o.item(id::BACK, [12, row, 32, 32], "Back", Look::Button { kind: Kind::Icon, glyph: Some(glyph::BACK) }, true);
-    for (b, x) in choices {
-        o.button(b, x, row, 32);
+    for (b, x, bw) in choices {
+        o.item(b.id, [x, row, bw, 32], b.text, Look::Button { kind: b.kind, glyph: b.glyph }, b.enabled);
     }
-    let repo = format!("{}: {} [{}]", v.source.kind.heading(), printable(&v.source.label()), printable(&v.source.id));
-    let skill = printable(&v.skill).into_owned();
-    let repo_w = (o.width(&repo, Font::Title) + 2).min(room / 2);
-    o.text([56, top, repo_w, 28], repo, Font::Title, Role::BandCaption, ONE_LINE);
-    o.glyph([56 + repo_w + 8, top, 12, 28], glyph::CHEVRON_RIGHT, 12, Role::BandCaption);
-    let sx = 56 + repo_w + 28;
-    let title_w = (right - 8 - sx).max(0);
-    o.label(id::TITLE, [sx, top, title_w, 28], skill, Font::Title, Role::BandText);
+    let skill = printable(&v.skill);
+    if let Some(name) = destination {
+        let breadcrumbs = format!("{} › {skill} › {name}", v.source.kind.heading());
+        o.label(id::TITLE, [56, top, room, 28], breadcrumbs, Font::Title, Role::BandText);
+    } else {
+        let repo = format!("{}: {} [{}]", v.source.kind.heading(), printable(&v.source.label()), printable(&v.source.id));
+        let repo_w = (o.width(&repo, Font::Title) + 2).min(room / 2);
+        o.text([56, top, repo_w, 28], repo, Font::Title, Role::BandCaption, ONE_LINE);
+        o.glyph([56 + repo_w + 8, top, 12, 28], glyph::CHEVRON_RIGHT, 12, Role::BandCaption);
+        let sx = 56 + repo_w + 28;
+        let title_w = (right - 8 - sx).max(0);
+        o.label(id::TITLE, [sx, top, title_w, 28], skill, Font::Title, Role::BandText);
+    }
     o.label(id::SUB, sub_at, sub, Font::Caption, Role::BandCaption);
     let files = v.files();
     if !files.is_empty() {
@@ -2155,7 +2400,8 @@ pub fn diff_head(v: &DiffView, l: &DiffLayout, fit: Fit) -> Surface {
         let [cx, _, cw, _] = l.code_card;
         let mut lx = cx + cw - 14;
         if !v.preview && matches!(change.body, Body::Text(_)) {
-            for (sign, ink, text, bg) in [("+", Role::Ok, "Only on GitHub", Role::AddBg), ("−", Role::Err, "Only on this PC", Role::DelBg)] {
+            let only_here = v.only_here();
+            for (sign, ink, text, bg) in [("+", Role::Ok, "Only on GitHub", Role::AddBg), ("−", Role::Err, only_here.as_ref(), Role::DelBg)] {
                 let lw = 8 + 8 + 6 + o.width(text, Font::Caption) + 2 + 8;
                 if lx - lw < cx + 14 {
                     break;
@@ -2720,6 +2966,7 @@ fn question_button(o: &mut Out, id: i32, at: Rect, text: &str, kind: Kind, enabl
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::destinations::*;
     use super::*;
     use crate::config::DEFAULT_INTERVAL;
     use crate::diff::{Content, compare, text_diff, whole};
@@ -2758,6 +3005,7 @@ pub(super) mod tests {
             remote_path: None,
             folder_missing: false,
             plugin: None,
+            copies: Vec::new(),
         }
     }
 
@@ -2911,6 +3159,418 @@ pub(super) mod tests {
         assert!(over.is_empty(), "controls overlap:\n{}", over.join("\n"));
     }
 
+    fn destination_fixture() -> Config {
+        let mut cfg = Config::from_lanes(vec![RepoConfig { id: "a".into(), repo: "o/a".into(), ..RepoConfig::default() }]);
+        let id = cfg.add_custom_destination("Team library").unwrap();
+        cfg.set_custom_folder(&id, SourceKind::Skills, Some(r"D:\team\skills")).unwrap();
+        cfg.add_custom_destination("Lab").unwrap();
+        cfg
+    }
+
+    fn source_destination_fixture<'a>(cfg: &Config, catalogue: &'a [DestinationInfo]) -> Vec<SourceDestinationView<'a>> {
+        let source = cfg.find_source("a").unwrap();
+        catalogue.iter().map(|dest| SourceDestinationView::saved(dest, cfg, source)).collect()
+    }
+
+    fn assert_unique_ids(s: &Surface) {
+        let mut seen = HashSet::new();
+        for i in s.items.iter().filter(|i| i.id != 0) {
+            assert!(seen.insert(i.id), "duplicate id in {i:?}");
+            match hit(i.id) {
+                Hit::Destination(n) => assert_eq!(destination_row_id(n), Some(i.id)),
+                Hit::SourceDestination(n) => assert_eq!(source_destination_row_id(n), Some(i.id)),
+                Hit::Skill(n, Part::Copy) => assert_eq!(skill_id(n, id::COPY_PART), i.id),
+                Hit::Other(n) if (id::DESTINATIONS_HEADING..=id::REMOVE_DESTINATION).contains(&i.id) => assert_eq!(n, i.id),
+                other => assert!(!(id::DESTINATIONS_HEADING..=id::REMOVE_DESTINATION).contains(&i.id), "misdecoded as {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn settings_destination_rows_use_the_real_catalogue_order() {
+        let catalogue = destination_fixture().destination_list();
+        let input = settings(Ok(&Startup::Off));
+        for w in [344, 900] {
+            let s = settings_page_with_destinations(&input, &catalogue, w, &fit);
+            fits_in(&s, w);
+            assert_unique_ids(&s);
+            let expected = [
+                "Copilot\nSkills, agents, instructions and plugins\nFollows type switches",
+                "Claude Code\nSkills\nOff by default",
+                "Codex\nSkills\nOff by default",
+                "Team library (Custom)\nSkills\nOff by default",
+                "Lab (Custom)\nNo folders chosen\nOff by default",
+            ];
+            for (n, text) in expected.into_iter().enumerate() {
+                let row = item(&s, destination_row_id(n).unwrap());
+                assert_eq!(row.text, text);
+                assert!(row.focusable());
+                assert!(matches!(&row.look, Look::DestinationRow { destination_id, .. } if destination_id == &catalogue[n].id));
+            }
+            let add = item(&s, id::ADD_DESTINATION);
+            assert_eq!(add.text, "Add custom destination…");
+            assert!(item(&s, id::DESTINATIONS_HEADING).at[1] > item(&s, id::GLOBAL_TYPE + 3).at[1]);
+            assert_eq!(item(&settings_page(&input, w, &fit), id::GLOBAL_TYPE + 3), item(&s, id::GLOBAL_TYPE + 3));
+        }
+    }
+
+    #[test]
+    fn destination_settings_only_offers_controls_for_supported_types() {
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let (copilot, codex, custom) = (&catalogue[0], &catalogue[2], &catalogue[3]);
+        for w in [344, 900] {
+            let s = destination_page(copilot, w, &fit);
+            assert!(item(&s, id::DEST_TEXT).text.contains("receives every type turned on under What to sync"));
+            assert!(s.items.iter().all(|i| !i.focusable() || i.id == id::DEST_BACK));
+            assert_eq!(destination_default_edit(id::DEST_KIND, true, copilot), None);
+            let s = destination_page(codex, w, &fit);
+            fits_in(&s, w);
+            assert_unique_ids(&s);
+            assert!(s.items.iter().all(|i| ![438, id::DEST_FOLDERS, id::REMOVE_DESTINATION].contains(&i.id)));
+            assert!(matches!(item(&s, id::DEST_KIND).look, Look::Toggle { on: false }));
+            assert_eq!(item(&s, id::DEST_KIND).text, "Default sync for Skills: Off");
+            for (i, name) in ["Agents", "Instructions", "Plugins"].into_iter().enumerate() {
+                let plain = item(&s, id::DEST_KIND + 1 + i as i32);
+                assert_eq!(plain.text, format!("{name} — not available"));
+                assert!(!plain.focusable());
+                assert_eq!(destination_default_edit(plain.id, true, codex), None);
+            }
+            let s = destination_page(custom, w, &fit);
+            fits_in(&s, w);
+            assert_unique_ids(&s);
+            assert!(item(&s, id::DEST_KIND).focusable());
+            assert!(!item(&s, id::DEST_KIND + 1).focusable());
+            assert!(!item(&s, id::DEST_KIND + 2).focusable());
+            assert_eq!(item(&s, id::DEST_FOLDERS).text, "Folders…");
+            assert_eq!(item(&s, id::REMOVE_DESTINATION).text, "Remove destination");
+            let plugin = item(&s, id::DEST_KIND + 3);
+            assert_eq!(plugin.text, "Plugins — requires an app installer");
+            assert!(!plugin.focusable());
+            assert_eq!(destination_default_edit(plugin.id, true, custom), None);
+        }
+        let page = Page::Destination(codex.id.clone());
+        assert_eq!(settle(Some(page.clone()), &[], &cfg), Some(page.clone()));
+        let s = nav(&[], &page, 250, 500, &fit);
+        assert!(matches!(item(&s, id::NAV_SETTINGS).look, Look::Nav { selected: true, .. }));
+    }
+
+    #[test]
+    fn changing_codex_skills_queues_only_that_settings_default() {
+        use crate::app::App;
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let codex = &catalogue[2];
+        let mut expected = cfg.clone();
+        expected.set_destination_default("codex", SourceKind::Skills, Some(true)).unwrap();
+        let mut app = App::new(cfg.clone(), "unused".into());
+        let edit = destination_default_edit(id::DEST_KIND, true, codex).unwrap();
+        assert_eq!(app.edit_destinations(|cfg| edit.apply(cfg)), Ok(true));
+        let order = app.next_order().unwrap();
+        let [saved] = order.config_saves.as_slice() else { panic!("one settings edit") };
+        assert_eq!(saved.before, cfg);
+        assert_eq!(saved.after, expected);
+    }
+
+    #[test]
+    fn destination_back_restores_the_same_row_after_reordering() {
+        let mut cfg = destination_fixture();
+        let page = Page::Destination("custom-2".into());
+        let settings_back = DestinationBack::from_page(Some(&page), None).unwrap();
+        let preview_back = DestinationBack::from_page(Some(&Page::Add), Some("custom-2")).unwrap();
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), destination_row_id(4));
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), source_destination_row_id(4));
+        cfg.remove_custom_destination("custom-1").unwrap();
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), destination_row_id(3));
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), source_destination_row_id(3));
+        assert!(matches!(preview_back, DestinationBack::ToSource(_)));
+        assert_eq!(DestinationBack::from_page(Some(&Page::Add), None), None);
+        cfg.remove_custom_destination("custom-2").unwrap();
+        assert_eq!(settle(Some(page), &[], &cfg), Some(Page::Settings));
+        assert_eq!(settings_back.row_id(&cfg.destination_list()), None);
+        assert_eq!(preview_back.row_id(&cfg.destination_list()), None);
+    }
+
+    fn source_with_destination_fixture(destinations: &SourceDestinations, open: bool, rows: Vec<Row>, w: i32) -> Surface {
+        let view = skills_view("o/a", rows);
+        let source = source_cfg("o/a");
+        let global = GlobalSettings::default();
+        let toggled = HashSet::new();
+        let sections = [(SectionKey::WhatToSync, open)].into();
+        let p = SourcePage {
+            view: &view,
+            source: &source,
+            global: &global,
+            default: DEFAULT_INTERVAL,
+            now: NOW,
+            toggled: &toggled,
+            draft: None,
+            sections: &sections,
+        };
+        source_page_with_destinations(&p, destinations, w, &fit)
+    }
+
+    #[test]
+    fn source_destination_card_explains_inheritance_and_counts_overrides() {
+        let mut cfg = destination_fixture();
+        cfg.set_source_route("a", "custom-1", SourceKind::Skills, Some(true)).unwrap();
+        let catalogue = cfg.destination_list();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let data = SourceDestinations { catalogue: &views, ..SourceDestinations::default() };
+        for w in [344, 900] {
+            let closed = source_with_destination_fixture(&data, false, vec![], w);
+            let header = item(&closed, id::SECTION_WHAT);
+            assert!(header.text.ends_with("2 destinations · 1 override"));
+            let open = source_with_destination_fixture(&data, true, vec![], w);
+            fits_in(&open, w);
+            assert_unique_ids(&open);
+            assert_eq!(item(&open, id::DESTINATIONS_COUNT).text, "2 destinations in use");
+            let copilot = item(&open, id::SOURCE_DEST_ROW);
+            let intro = item(&open, id::DESTINATIONS_TEXT);
+            assert_eq!(intro.text, "Copilot follows the type switches below.");
+            assert!(intro.at[1] + intro.at[3] < copilot.at[1]);
+            let heading_y = item(&open, id::DESTINATIONS_CARD).at[1];
+            let row_end = copilot.at[1] + copilot.at[3];
+            assert!(
+                open.decos.iter().any(|deco| matches!(deco,
+                    Deco::Fill { at: [_, top, _, h], border: Role::CardBorder, .. } if *top <= heading_y && *top + *h >= row_end
+                )),
+                "the intro and rows share one card"
+            );
+            assert!(!copilot.text.contains("Follows the type switches"));
+            assert!(!copilot.focusable());
+            let codex = item(&open, id::SOURCE_DEST_ROW + 2);
+            assert_eq!(codex.text, "Codex\nNot used for this source\nFollows Settings");
+            let row = item(&open, id::SOURCE_DEST_ROW + 3);
+            assert_eq!(row.text, "Team library (Custom)\nSkills are off in Settings, on for this source.\nSkills on here");
+            assert!(matches!(row.look, Look::DestinationRow { overridden: true, .. }));
+            let old = source_with_destination_fixture(&SourceDestinations::default(), true, vec![], w);
+            for n in [id::SOURCE_TYPE, id::REPO_ITEMS, id::FOLDER_RULES, id::KIND_SWITCH] {
+                assert_eq!(item(&open, n).text, item(&old, n).text, "existing control {n}");
+            }
+        }
+        cfg.edit(|sources, _| sources[0].set_type(SourceKind::Skills, Some(false)));
+        let gated = source_destination_fixture(&cfg, &catalogue);
+        assert!(!gated[0].uses_kind(SourceKind::Skills) && !gated[3].uses_kind(SourceKind::Skills), "type switches gate every destination");
+    }
+
+    #[test]
+    fn source_destination_detail_limits_edits_to_the_open_destination() {
+        use crate::app::SourceRouteEdit;
+        let mut cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let render = |views: &[SourceDestinationView]| {
+            let view = SourceDestinations { catalogue: views, open_destination: Some("codex"), ..SourceDestinations::default() };
+            source_with_destination_fixture(&view, true, vec![], 344)
+        };
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let off = render(&views);
+        fits_in(&off, 344);
+        assert_unique_ids(&off);
+        assert_eq!(item(&off, id::SOURCE_DEST_HEADING).text, "Codex");
+        assert!(off.items.iter().all(|i| i.id != 451));
+        let intro = item(&off, id::SOURCE_DEST_TEXT);
+        let last = item(&off, id::SOURCE_DEST_KIND + 3);
+        let rows = intro.at[1] + intro.at[3]..last.at[1] + last.at[3];
+        let icons = off
+            .decos
+            .iter()
+            .filter_map(|deco| match deco {
+                Deco::Glyph { at, ch, .. } if rows.contains(&at[1]) => Some(*ch),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(icons, KINDS.map(kind_glyph));
+        assert!(item(&off, id::SOURCE_DEST_KIND).enabled, "no master switch gates the choice");
+        let n = id::SOURCE_DEST_RESET;
+        assert!(!item(&off, n).enabled);
+        assert_eq!(source_destination_edit(n, None, &views[2]), None);
+        assert_eq!(source_destination_edit(id::SOURCE_DEST_KIND, Some("On"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, Some(true))));
+        assert_eq!(source_destination_edit(id::SOURCE_DEST_KIND, Some("On"), &views[0]), None);
+
+        cfg.set_source_route("a", "codex", SourceKind::Skills, Some(true)).unwrap();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let on = render(&views);
+        assert!(item(&on, n).enabled);
+        assert_eq!(source_destination_edit(n, None, &views[2]), Some(SourceRouteEdit::Reset));
+        let skills = item(&on, id::SOURCE_DEST_KIND);
+        assert_eq!(skills.text, "Skills. Off in Settings, on for this source\nOn");
+        assert!(matches!(&skills.look, Look::Combo { items } if items == &["Default (Off)", "On", "Off"]));
+        assert_eq!(source_destination_edit(skills.id, Some("Default (Off)"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, None)));
+        assert_eq!(source_destination_edit(skills.id, Some("Off"), &views[2]), Some(SourceRouteEdit::Set(SourceKind::Skills, Some(false))));
+        let agents = item(&on, id::SOURCE_DEST_KIND + 1);
+        assert!(!agents.focusable());
+        assert_eq!(source_destination_edit(agents.id, Some("On"), &views[2]), None);
+    }
+
+    #[test]
+    fn overfull_destination_catalogues_do_not_allocate_ids_in_another_range() {
+        let cfg = destination_fixture();
+        let sample = cfg.destination_list().pop().unwrap();
+        let catalogue: Vec<_> = (0..101).map(|n| DestinationInfo { name: format!("Custom {n}"), id: format!("id-{n}"), ..sample.clone() }).collect();
+        let source = source_destination_fixture(&cfg, &catalogue);
+        let settings = settings_page_with_destinations(&settings(Ok(&Startup::Off)), &catalogue, 550, &fit);
+        let data = SourceDestinations { catalogue: &source, open_destination: Some("id-100"), selected_copies: None };
+        let saved = source_with_destination_fixture(&data, true, vec![], 550);
+        for (s, row) in [(&settings, destination_row_id as fn(usize) -> Option<i32>), (&saved, source_destination_row_id)] {
+            assert_unique_ids(s);
+            assert!(item(s, row(99).unwrap()).text.starts_with("Custom 99 (Custom)\n"));
+            assert!(s.items.iter().all(|i| !i.text.contains("Custom 100 (Custom)")));
+            assert_eq!(row(100), None);
+            assert_eq!(row(usize::MAX), None);
+        }
+        assert!(!item(&settings, id::ADD_DESTINATION).enabled);
+        assert_eq!(hit(800), Hit::Other(800));
+        assert_eq!(hit(300_000), Hit::Gap(0));
+        assert_eq!(hit(1_000_000), Hit::Skill(0, Part::Row));
+        assert_eq!(hit(399), Hit::DiffAction(66));
+        assert_eq!(hit(400), Hit::Other(400));
+    }
+
+    fn copy_fixture(id: &str, name: &str, held: bool) -> CopyRow {
+        CopyRow {
+            destination_id: id.into(),
+            destination_name: name.into(),
+            lane: format!("lane-{id}"),
+            text: if held { "Edited on this PC · update held" } else { "Up to date" }.into(),
+            tag: if held { "update held" } else { "up to date" }.into(),
+            level: if held { Level::Attention } else { Level::Ok },
+            needs_attention: held,
+            edited_locally: held,
+            witness: format!("witness-{id}").into(),
+            can_compare: held,
+            actions: if held { vec![Action::Overwrite, Action::KeepMine] } else { vec![] },
+        }
+    }
+
+    #[test]
+    fn grouped_skill_shows_one_codex_hold_without_a_copy_chooser() {
+        let copies = [copy_fixture("app-1", "Copilot", false), copy_fixture("app-2", "Claude Code", false), copy_fixture("app-3", "Codex", true)];
+        let alpha = Row { copies: copies.to_vec(), ..ok("alpha") };
+        let beta = Row { copies: copies.iter().map(|c| copy_fixture(&c.destination_id, &c.destination_name, false)).collect(), ..ok("beta") };
+        assert_eq!(copy_target(&alpha, None), Some(&copies[2]));
+        assert_eq!(copy_target(&alpha, Some("app-2")), Some(&copies[2]), "a healthy selection does not get repair controls");
+        assert_eq!(copy_target(&beta, None), None);
+        for w in [344, 900] {
+            let s = source_with_destination_fixture(&SourceDestinations::default(), false, vec![alpha.clone(), beta.clone()], w);
+            fits_in(&s, w);
+            assert_unique_ids(&s);
+            assert_eq!(
+                item(&s, id::SKILL).text,
+                "alpha\nCodex · update held\n\nCopilot: up to date\nClaude Code: up to date\nCodex: edited on this PC · update held"
+            );
+            assert!(item(&s, skill_id(1, 0)).text.starts_with("beta\nAll 3 up to date\n"));
+            assert_eq!(item(&s, id::SKILL + 2).text, "Show changes");
+            assert_eq!(item(&s, id::SKILL + 4).text, "Use the GitHub version");
+            assert!(s.items.iter().all(|i| i.id != id::SKILL + id::COPY_PART));
+            assert!(s.decos.iter().any(|d| deco_text(d) == "These choices affect only the Codex copy of alpha."));
+            assert!(matches!(&item(&s, id::SECTION_KIND).look, Look::Section { summary: Some(s), .. } if s == "Syncs to 3 destinations"));
+        }
+        let h = hero_of(&[skills_view("o/a", vec![alpha, beta])], None, "", false, NOW);
+        assert_eq!(h.title, "1 skill needs your attention");
+        assert_eq!(h.sub, "Codex: alpha was edited locally. The other destinations are up to date.");
+    }
+
+    #[test]
+    fn copy_chooser_keeps_ids_and_shows_only_the_selected_copys_choices() {
+        let claude = copy_fixture("app-2", "Claude Code", true);
+        let codex = CopyRow { can_compare: false, actions: vec![Action::Restore, Action::LeaveRemoved], ..copy_fixture("app-3", "Codex", true) };
+        let row = Row { copies: vec![claude.clone(), codex.clone()], ..edited("alpha") };
+        assert_eq!(copy_target(&row, Some("unknown")), Some(&claude));
+        let selected_copies = [(toggle_key("o/a", "alpha"), codex.destination_id.clone())].into();
+        let data = SourceDestinations { selected_copies: Some(&selected_copies), ..SourceDestinations::default() };
+        let s = source_with_destination_fixture(&data, false, vec![row], 344);
+        fits_in(&s, 344);
+        assert_unique_ids(&s);
+        let chooser = item(&s, id::SKILL + id::COPY_PART);
+        assert_eq!(hit(chooser.id), Hit::Skill(0, Part::Copy));
+        assert_eq!(chooser.text, "Copy to repair\nCodex copy");
+        let Look::CopyCombo { choices, selected, .. } = &chooser.look else { panic!("no copy chooser") };
+        assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Claude Code copy", "Codex copy"]);
+        assert_eq!(choices[*selected].destination_id, codex.destination_id);
+        assert_eq!(choices[*selected].lane, codex.lane);
+        assert_eq!(choices[*selected].witness, codex.witness);
+        assert!(item(&s, id::SKILL).text.starts_with("alpha\n2 destinations need attention\n"));
+        assert!(s.items.iter().all(|i| i.id != id::SKILL + 2));
+        assert_eq!(item(&s, id::SKILL + 4).text, "Restore");
+        assert_eq!(item(&s, id::SKILL + 5).text, "Leave it deleted");
+    }
+
+    #[test]
+    fn draft_destination_view_keeps_the_preview_banner_and_never_offers_repairs() {
+        let preview = location_preview(false);
+        let settings = preview.source.clone();
+        let input = std::sync::Arc::new(crate::app::DraftInput { ticket: 1, request: 1, text: "team/tools".into(), settings: settings.clone() });
+        let mut draft = SourceDraft { input, settings, previous_preview: None, stage: DraftStage::Reviewed(preview_snapshot(preview)) };
+        let sections = [(SectionKey::Kind(SourceKind::Skills), true)].into();
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let make = |draft: &SourceDraft, open_destination| {
+            let views = catalogue.iter().map(|d| SourceDestinationView::draft(d, &cfg, &draft.settings)).collect::<Vec<_>>();
+            let p =
+                PreviewPage { draft, global: &GlobalSettings::default(), default: DEFAULT_INTERVAL, now: NOW, toggled: &HashSet::new(), sections: &sections };
+            source_preview_with_destinations(&p, &SourceDestinations { catalogue: &views, open_destination, selected_copies: None }, 344, &fit)
+        };
+        for which in [None, Some("codex")] {
+            let s = make(&draft, which);
+            fits_in(&s, 344);
+            assert_unique_ids(&s);
+            assert!(s.items.iter().any(|i| i.text.starts_with("Preview only. Nothing has been saved or installed")));
+            assert!(s.items.iter().all(|i| !matches!(hit(i.id), Hit::Skill(_, Part::Action(_) | Part::Compare | Part::Copy))));
+            assert!(matches!(&item(&s, id::SKILL).look, Look::Row { commands, disclosure: None, .. } if commands == &[RowCmd::CopyLink, RowCmd::OnGitHub]));
+        }
+        assert!(item(&make(&draft, Some("codex")), id::SOURCE_DEST_KIND).enabled);
+        draft.stage = DraftStage::Loading;
+        assert!(!item(&make(&draft, Some("codex")), id::SOURCE_DEST_KIND).enabled);
+    }
+
+    #[test]
+    fn comparison_names_the_copy_only_when_a_destination_was_supplied() {
+        let mut v = diff_of("a\n", "b\n");
+        v.skill = "alpha".into();
+        let Report::Ready(report) = &mut v.report else { unreachable!() };
+        report.files[0].presence = Presence::OnlyHere;
+        for w in [640, 900] {
+            let l = diff_layout(w, 600, NAV_W);
+            let s = diff_head(&v, &l, &fit);
+            assert_eq!(item(&s, id::TITLE).text, "alpha");
+            assert_eq!(item(&s, id::DIFF_ACTION).text, "Use the GitHub version");
+            assert_eq!(item(&s, id::DIFF_ACTION + 1).text, "Keep my version");
+            assert!(s.decos.iter().any(|d| deco_text(d) == "Only on this PC"));
+            assert_eq!(item(&diff_files(&v, 200, &fit), id::FILE).text, "SKILL.md\nOnly on this PC");
+
+            let named = DiffView { destination_name: Some("Codex".into()), ..v.clone() };
+            let head = diff_head(&named, &l, &fit);
+            fits_in(&head, w);
+            assert_unique_ids(&head);
+            assert_eq!(item(&head, id::TITLE).text, "Skills › alpha › Codex");
+            assert_eq!(item(&head, id::DIFF_ACTION).text, "Use GitHub for Codex");
+            assert_eq!(item(&head, id::DIFF_ACTION + 1).text, "Keep Codex copy");
+            assert!(head.decos.iter().any(|d| deco_text(d) == "Only in Codex"));
+            assert_eq!(item(&diff_files(&named, 200, &fit), id::FILE).text, "SKILL.md\nOnly in Codex");
+        }
+    }
+
+    #[test]
+    fn copilot_only_source_keeps_its_original_section_and_row_text() {
+        let view = skills_view("o/a", vec![edited("alpha"), ok("beta")]);
+        let legacy = page_with(&view, &source_cfg("o/a"), &HashSet::new(), &HashMap::new(), 550);
+        let cfg = destination_fixture();
+        let catalogue = cfg.destination_list();
+        let views = source_destination_fixture(&cfg, &catalogue);
+        let destinations = SourceDestinations { catalogue: &views, ..SourceDestinations::default() };
+        let s = source_with_destination_fixture(&destinations, false, view.kinds[0].rows.clone(), 550);
+        assert_eq!(s, legacy);
+        let text = |id| item(&s, id).text.as_str();
+        assert_eq!(text(id::SECTION_WHAT), "What to sync, collapsed. Skills on; Agents on; Instructions on; Plugins on");
+        assert_eq!(text(id::SECTION_KIND), "Skills (2), expanded.");
+        assert_eq!(text(id::SKILL), "alpha\nEdited on this PC\n\nabout alpha");
+        assert_eq!(text(skill_id(1, 0)), "beta\nUp to date\n\nabout beta");
+        assert_eq!(text(id::SKILL + 2), "Show changes");
+        assert_eq!(text(id::SKILL + 4), "Use the GitHub version");
+        assert_eq!(text(id::SKILL + 5), "Keep my version");
+    }
+
     #[test]
     fn the_hero_says_the_most_important_thing_first() {
         let status = "Next check in 1 hour";
@@ -2999,6 +3659,7 @@ pub(super) mod tests {
             downloaded: 0,
             finished_at: NOW - 120,
             lists_nothing: answered && names.is_empty(),
+            copies: Vec::new(),
         };
         let repos = vec![lane("fixtures", skills), lane("fixtures-agents", agents), lane("fixtures-instructions", &[]), lane("fixtures-plugins", &[])];
         let found = [skills.len() as u32, agents.len() as u32, 0, 0];
@@ -3704,7 +4365,10 @@ pub(super) mod tests {
                 assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw - 16 - TOGGLE_W - 8, 28), "a type's header leaves room for its switch");
                 let state = if open { "expanded" } else { "collapsed" };
                 assert_eq!(head.text, format!("What to sync, {state}. Skills on; Agents off; Instructions on; Plugins on"));
-                assert_eq!(head.look, Look::Section { title: "What to sync".into(), icon: glyph::SYNC, open, marks: marks.clone(), warn: false });
+                assert_eq!(
+                    head.look,
+                    Look::Section { title: "What to sync".into(), icon: glyph::SYNC, open, marks: marks.clone(), warn: false, summary: None }
+                );
                 for (i, kind) in KINDS.into_iter().enumerate() {
                     let look = &item(&s, id::SECTION_KIND + i as i32).look;
                     assert!(matches!(look, Look::Section { icon, .. } if *icon == kind_glyph(kind)), "{kind:?} has no icon: {look:?}");
@@ -4343,7 +5007,8 @@ pub(super) mod tests {
             assert_eq!(hit(at(j, 10)), skill(Part::CopyPath));
             assert_eq!(hit(at(j, 11)), skill(Part::CopyLink));
             assert_eq!(hit(at(j, 12)), skill(Part::OnGitHub));
-            for k in [1, 8, 13, 14, 15] {
+            assert_eq!(hit(at(j, 13)), skill(Part::Copy));
+            for k in [1, 8, 14, 15] {
                 assert_eq!(hit(at(j, k)), Hit::Other(at(j, k)), "part {k} is text or unused");
             }
             for k in 0..id::STRIDE {
@@ -4663,6 +5328,7 @@ pub(super) mod tests {
         DiffView {
             source: RepoConfig { repo: "o/a".into(), id: "o-a".into(), ..Default::default() },
             skill: "beta".to_string(),
+            destination_name: None,
             preview: false,
             actions: vec![Action::Overwrite, Action::KeepMine],
             report: Report::Ready(DiffReport { on_github: true, here: true, files: vec![change] }),
