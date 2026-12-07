@@ -1,8 +1,8 @@
-//! Starting other programs: the GitHub CLI for its token, Copilot for plugins, File Explorer and verified tray updates.
+//! Starting other programs: the GitHub CLI for its token, Copilot for plugins, File Explorer, verified tray updates and
+//! this program again as a helper for the folder picker.
 //! Captured commands run in jobs, so an ended or stopped command cannot leave helpers holding its pipes.
 //!
-//! Programs are started with `CreateProcessW` rather than `std::process`, which costs the tray exe about 60 KB of its
-//! 1 MiB budget.
+//! Programs are started with `CreateProcessW` rather than `std::process`, which costs the tray exe about 60 KB.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
@@ -84,7 +84,10 @@ struct JobLimits {
     memory: [usize; 4],
 }
 
-fn kill_on_close_job() -> io::Result<Owned> {
+const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
+
+/// `extra` adds job limits, such as letting what the child starts leave the job.
+fn kill_on_close_job(extra: u32) -> io::Result<Owned> {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     let handle = unsafe { CreateJobObjectW(null(), null()) };
@@ -94,7 +97,7 @@ fn kill_on_close_job() -> io::Result<Owned> {
     let job = Owned(handle);
     // SAFETY: the C structure contains only integer fields.
     let mut limits: JobLimits = unsafe { zeroed() };
-    limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | extra;
     if unsafe { SetInformationJobObject(job.0, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size_of_val(&limits) as u32) } == 0 {
         return Err(last());
     }
@@ -146,15 +149,15 @@ fn capture_with_exit_hook(
     let mut line = command_line(path, &args)?;
     let block = make_env(options.env);
     let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
-    let (stdout, out) = pipe(&inherit)?;
-    let (stderr, err) = pipe(&inherit)?;
+    let (stdout, out) = pipe(&inherit, 0)?;
+    let (stderr, err) = pipe(&inherit, 0)?;
     let nul = wide("NUL");
     let nul = unsafe { CreateFileW(nul.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, null_mut()) };
     if nul == INVALID_HANDLE_VALUE {
         return Err(last());
     }
     let nul = Owned(nul);
-    let job = kill_on_close_job()?;
+    let job = kill_on_close_job(0)?;
     check_cancel(cancel)?;
     let process = create(path, &mut line, Some(&block), Some(options.dir), Some(([nul.0, out.0, err.0], job.0)), options.below_normal)?;
     drop((out, err, nul));
@@ -197,9 +200,10 @@ fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
 }
 
-fn pipe(inherit: &SECURITY_ATTRIBUTES) -> io::Result<(Owned, Owned)> {
+/// The read end stays here and the write end is for the child. `size` 0 is the Windows default.
+fn pipe(inherit: &SECURITY_ATTRIBUTES, size: u32) -> io::Result<(Owned, Owned)> {
     let (mut read, mut write) = (null_mut(), null_mut());
-    if unsafe { CreatePipe(&mut read, &mut write, inherit, 0) } == 0 {
+    if unsafe { CreatePipe(&mut read, &mut write, inherit, size) } == 0 {
         return Err(last());
     }
     let (read, write) = (Owned(read), Owned(write));
@@ -280,12 +284,12 @@ impl Streaming {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         let mut line = command_line(path, &args)?;
         let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
-        let (stdout, out) = pipe(&inherit)?;
-        let (stderr, err) = pipe(&inherit)?;
+        let (stdout, out) = pipe(&inherit, 0)?;
+        let (stderr, err) = pipe(&inherit, 0)?;
         pipe_nowait(&stdout)?;
         pipe_nowait(&stderr)?;
         let input = closed_stdin(&inherit, stdin.unwrap_or_default())?;
-        let job = kill_on_close_job()?;
+        let job = kill_on_close_job(0)?;
         let process = create(path, &mut line, Some(env), Some(dir), Some(([input.0, out.0, err.0], job.0)), false)?;
         drop((input, out, err));
         Ok(Self { child: Some(StreamChild { _job: job, process, pipes: [(stdout, MAX_OUTPUT), (stderr, MAX_OUTPUT)] }), deadline })
@@ -434,6 +438,54 @@ pub fn start(program: &Path, args: &[&OsStr]) -> io::Result<Started> {
     create(program, &mut line, None, None, None, false).map(Started)
 }
 
+/// This program started again to do one thing away from the tray, such as showing a Windows dialog, and to write its
+/// answer to its output. It gets only that pipe, and its job ends it if the tray goes; what it starts may leave the job.
+pub(super) struct Helper {
+    process: Owned,
+    output: Owned,
+    _job: Owned,
+}
+
+impl Helper {
+    pub(super) fn start(args: &[&OsStr]) -> io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let mut line = command_line(&exe, args)?;
+        let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+        // The pipe holds the whole answer, and neither end waits: the helper's write is all or a failure it can see.
+        let (output, out) = pipe(&inherit, MAX_OUTPUT as u32)?;
+        pipe_nowait(&output)?;
+        pipe_nowait(&out)?;
+        let job = kill_on_close_job(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)?;
+        let process = create(&exe, &mut line, None, None, Some(([null_mut(), out.0, null_mut()], job.0)), false)?;
+        drop(out);
+        Ok(Self { process, output, _job: job })
+    }
+
+    /// Signalled when the helper has ended.
+    pub(super) fn handle(&self) -> HANDLE {
+        self.process.0
+    }
+
+    /// Ends the helper if it still runs, with exit code 1, then its exit code and what it wrote. `None` when either
+    /// cannot be known.
+    pub(super) fn finish(self) -> Option<(u32, Vec<u8>)> {
+        if unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
+            unsafe { TerminateProcess(self.process.0, 1) };
+            if unsafe { WaitForSingleObject(self.process.0, 2000) } != WAIT_OBJECT_0 {
+                return None;
+            }
+        }
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut remaining = MAX_OUTPUT;
+        drain_nowait(&self.output, &mut remaining, |chunk| bytes.extend_from_slice(chunk)).ok()?;
+        Some((code, bytes))
+    }
+}
+
 type Stream = io::Result<(Vec<u8>, bool)>;
 
 fn read_some(h: Owned) -> Stream {
@@ -474,7 +526,8 @@ fn read_result(reader: Option<JoinHandle<Stream>>, deadline: Instant) -> Stream 
     reader.join().map_err(|_| io::ErrorKind::BrokenPipe)?
 }
 
-/// The handle list limits inheritance; the job list assigns membership before any child code runs.
+/// The handle list limits inheritance; the job list assigns membership before any child code runs. A null standard
+/// handle is passed as null and not inherited.
 fn create(
     program: &Path,
     line: &mut [u16],
@@ -492,10 +545,17 @@ fn create(
         flags |= BELOW_NORMAL_PRIORITY_CLASS;
     }
     let mut list_mem: Vec<usize> = Vec::new();
+    // The attribute list keeps a pointer to this array until it is deleted. The list may not hold a null handle.
+    let mut inherited: [HANDLE; 3] = [null_mut(); 3];
+    let mut count = 0;
     if let Some((handles, job)) = &captured {
         si.StartupInfo.cb = size_of_val(&si) as u32;
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         [si.StartupInfo.hStdInput, si.StartupInfo.hStdOutput, si.StartupInfo.hStdError] = *handles;
+        for &handle in handles.iter().filter(|h| !h.is_null()) {
+            inherited[count] = handle;
+            count += 1;
+        }
         let mut size = 0usize;
         unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
         list_mem = vec![0; size.div_ceil(size_of::<usize>())];
@@ -505,7 +565,7 @@ fn create(
         }
         si.lpAttributeList = list;
         for (kind, ptr, bytes) in [
-            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_ptr(), size_of_val(handles)),
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr(), count * size_of::<HANDLE>()),
             (PROC_THREAD_ATTRIBUTE_JOB_LIST, job as *const HANDLE, size_of_val(job)),
         ] {
             if unsafe { UpdateProcThreadAttribute(list, 0, kind as usize, ptr.cast(), bytes, null_mut(), null()) } == 0 {
@@ -1049,7 +1109,7 @@ mod stream_tests {
             return;
         }
         let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
-        let (read, write) = pipe(&inherit).unwrap();
+        let (read, write) = pipe(&inherit, 0).unwrap();
         pipe_nowait(&read).unwrap();
         let mut stream = cmd("ping.exe -n 8 127.0.0.1 >nul");
         drop(write);

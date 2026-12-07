@@ -1921,6 +1921,46 @@ fn the_executable_has_windows_start_the_tray_app_beside_it() {
     assert_eq!(keys.entry(), None);
 }
 
+/// The tray exe started as its folder picker's helper does only that: it answers on its output and ends, before
+/// anything of the tray, such as its app folder, exists.
+#[test]
+fn the_tray_executable_started_as_the_folder_picker_only_answers() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let world = world_with_binaries("cli-exe-picker");
+    let home = world.root.join("tray-home");
+    let run = |args: &[&str]| {
+        let mut child = Command::new(world.root.join("bin").join("tiny-skill-sync.exe"))
+            .args(args)
+            .env("TSS_HOME", &home)
+            .env("TSS_SKILLS_DIR", &world.skills)
+            .env("TSS_NO_APP_UPDATES", "1")
+            .env("TSS_NO_SAVED_TOKEN", "1")
+            .env("COPILOT_HOME", world.root.join("copilot-home"))
+            .env("COPILOT_CACHE_HOME", world.root.join("copilot-cache"))
+            .env("COPILOT_AUTO_UPDATE", "false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("{args:?} did not end, so it did not start as the helper");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        (output.status.code().unwrap(), output.stdout)
+    };
+    assert_eq!(run(&["--choose-folder", "0", "Choose folder for Skills"]), (1, Vec::new()), "without an owner window there is nothing to show");
+    let message: Vec<u8> = "The folder picker was started incorrectly.".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(run(&["--choose-folder", "nonsense"]), (2, message));
+    assert!(!home.exists(), "the helper must not create the app folder");
+}
+
 /// A program's version resource, as Windows reads it.
 struct VersionInfo(Vec<u8>);
 

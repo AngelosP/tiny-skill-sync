@@ -229,18 +229,18 @@ fixture token.
 | `autodetect` | One bare branch holds skills at several depths, an agent, an instructions file, a plugin listed by a branch-root marketplace, a plugin no marketplace lists, a skill bundled in the plugin, `AGENTS.md`, and skills under `tests` and `.github`. The CLI preview lists each item once, skips the filtered folders and the bundled skill, says the unlisted plugin cannot be installed and lists `AGENTS.md` as never synced; it saves and installs nothing. `tss add --yes` without `--approve-plugins` leaves the plugin waiting and starts no Copilot CLI; the check installs exactly the five skills, the agent and the instructions file, byte-equal to upstream. With Copilot CLI found, `tss resolve ... approve PUBLISHER` and a check install the plugin into throwaway Copilot folders. A second profile adds the `kit` folder and gets only the one skill inside it. |
 | `changes` | Six kinds of upstream change reach the disk through the tray's **Sync now**. |
 | `local-edit` | An edit made while the app runs, then an upstream change to the same skill. |
-| `destinations` | One source delivered to Copilot, Claude Code, a custom destination and, for this source only, Codex. Settings lists the four destinations, and the Add custom destination pop-up and a source preview save and copy nothing. An edit to the Codex copy is held while the other copies update; the window names only that copy and its comparison; `--destination codex` keeps, hands back and replaces it, with a backup in `.tss-work-codex`. Turning Codex off deletes nothing there. |
+| `destinations` | One source delivered to Copilot, Claude Code, a custom destination and, for this source only, Codex. Settings lists the four destinations, and the Add custom destination pop-up and a source preview save and copy nothing. An edit to the Codex copy is held while the other copies update; the window names only that copy and its comparison; `--destination codex` keeps, hands back and replaces it, with a backup in `.tss-work-codex`. Turning Codex off deletes nothing there. From the keyboard: the Codex page offers only Skills and names its folder; its switch saves at once and `tss destination codex` agrees; Esc goes back to the row; the custom destination's edit window opens filled in, Tab follows the drawn order, Enter on a switch only flips it, and Cancel and Esc save nothing. The Windows folder picker opens over that window three times, each time in a short-lived copy of the app that ends when the picker is cancelled: nothing changes, the picker's Windows code never loads into the app, the app does not grow, and the keyboard is back on **Choose folder** each time. Quit while the picker is open closes it and saves nothing. A switch pressed while a check runs stays off and saves nothing. The Codex page, the Destinations list and a source's Destinations card are drawn whole at the smallest window size (640 by 480). 40 s after the window closes, the copy that opened the picker must be within 60 handles, 3 threads and 1.5 MB of a fresh one that did not; both copies' idle wake-ups are printed. |
 | `converged` | Three skills edited here, then the edits pushed to GitHub: one with Windows line endings against GitHub's Unix ones, one byte for byte, one differently. The first two are marked as in sync with nothing written and take the next update; the third stays edited. |
 | `edit-stopped` | Edits made while the app was not running, including ones that keep a file's size and time; a file added meanwhile is not reported and stays. |
 | `holds` | A skill deleted locally; a skill deleted upstream after being edited; every skill deleted upstream, where only the files GitHub put there go and a file the user added stays. |
 | `unmanaged` | Current and whole historical copies, an edited old copy, a longer saved search, persistent pause (including a window screenshot) and overwrite with a backup. The user's extra file survives adoption, update and removal. Makes ten small history commits only on its own fixture branch. |
 | `private` | A real private repository with and without sign-in, then a local canned check with a fake credential. Both parts scan for credential leaks. |
-| `hostile` | A branch full of hostile shapes: nothing may be written outside the skills folder. |
+| `hostile` | A branch full of hostile shapes: nothing may be written outside the skills folder, and nothing reaches the Claude Code and Codex folders, which are off by default. |
 | `names` | Upstream names with control and direction characters are shown escaped, and can still be selected. |
 | `failures` | A bad network, bad answers, a bad token: the skills folder must not change. |
 | `stale` | GitHub answering with a listing that is newer than its commit. |
 | `empty` | A folder location with no skills in it: "No skills found", and the message names the folder it read. |
-| `ui` | The window, its questions and the tray menu, driven and read from outside: layout, tab order, painting, failure text, the shared editable source preview with zero/off counts and Keep in sync off, skill details in row tooltips, inline folder and clipboard actions, **Preview**, and repair choices for an edited skill. **Show changes** compares a fixture update; neither comparison nor preview should list a file the user added. Also checks the splitter between the list and the details on the Sources and Show changes pages (dragged with the mouse, moved with the arrow keys, Home and End, and its width remembered), scroll positions, and remembering a new window size. UI row checks expand content sections first and tolerate gaps in row IDs; CLI preview output assertions stay distinct. Runs in the current Windows light or dark mode and accent colour, then restarts the app with `TSS_THEME=light` and Windows' gold accent and then `dark` and its iris accent (through `TSS_ACCENT`). It checks that the hills carry the accent against a white sky in light mode and a black sky in dark mode, and that the band stands apart from the content below it, on the main page and on **Show changes**, wide and at the narrowest width (shots `18-band-light`, `18b-band-light-changes`, `18c-band-light-changes-narrow`, `19-band-dark`, `19b-band-dark-changes`, `19c-band-dark-changes-narrow`). |
+| `ui` | The window, its questions and the tray menu, driven and read from outside: layout, tab order, painting, failure text, the shared editable source preview with zero/off counts and Keep in sync off, skill details in row tooltips, inline folder and clipboard actions, **Preview**, and repair choices for an edited skill. **Show changes** compares a fixture update; neither comparison nor preview should list a file the user added. Also checks the splitter between the list and the details on the Sources and Show changes pages (dragged with the mouse, moved with the arrow keys, Home and End, and its width remembered), scroll positions, and remembering a new window size. UI row checks expand content sections first and tolerate gaps in row IDs; picture checks scroll each control into view first, because a source's Destinations card makes its page taller than the window; CLI preview output assertions stay distinct. Runs in the current Windows light or dark mode and accent colour, then restarts the app with `TSS_THEME=light` and Windows' gold accent and then `dark` and its iris accent (through `TSS_ACCENT`). It checks that the hills carry the accent against a white sky in light mode and a black sky in dark mode, and that the band stands apart from the content below it, on the main page and on **Show changes**, wide and at the narrowest width (shots `18-band-light`, `18b-band-light-changes`, `18c-band-light-changes-narrow`, `19-band-dark`, `19b-band-dark-changes`, `19c-band-dark-changes-narrow`). |
 | `signin` | Start with Windows: `tss startup` on, off, and switched off in Task Manager; the app started from its entry the way Windows starts it at sign-in: only the tray, nothing looked at or checked for 30 seconds, then the look and the check; started by hand during that wait, it looks at once; a second start; settings that cannot be read; copies in folders too deep for the entry (named by the short path, or not possible). |
 | `token-wizard` | GitHub sign-in in the real window with fake tools and a local-only GitHub fixture. |
 
@@ -258,6 +258,7 @@ For destination work, run `scripts\dev.ps1 test -Quick -Filter destination` and,
 `-Filter win::ui`; then run `scripts\dev.ps1 e2e -Only destinations` and compare its `destinations-*` screenshots with the
 approved designs. Each live profile has its own `claude-skills` and `codex-skills` folders; a test must never resolve
 `~\.claude\skills` or `~\.agents\skills`.
+The smallest-window checks use the screen's current scaling, and so far they have run only at 100% (96 DPI): after a layout change, also look at 150% and 200% by hand. Opening the Windows folder picker, even to cancel it, makes Windows remember the picker's size for the program name `tiny-skill-sync.exe` (under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\CIDSizeMRU`), an entry the installed app shares. That is harmless. The scenario reads only hashes of these entries, never what is in them, and cancels every picker, so Windows' list of last chosen folders (`LastVisitedPidlMRU`) stays as it was.
 
 Run `scripts\dev.ps1 e2e -Only plugins` for Plugins changes. The live script uses the full path in `TSS_COPILOT_CLI`
 or `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe`; if no executable is found it prints `SKIP`, not a pass. Tests
@@ -404,7 +405,7 @@ The budgets, agreed before the app was written:
 | Unchanged poll | 50 ms CPU, 0 file reads or writes, 1 request |
 | After a poll | 1 MiB working set (trimmed), 5 MiB private, 10 threads, 350 handles |
 | Quit | 2 s at most |
-| `tiny-skill-sync.exe` | 1.90 MiB or less |
+| `tiny-skill-sync.exe` | 2.00 MiB or less |
 
 The exe's budget was 1 MiB until the shared-folder settings, the new skill rows and the check that marks an edit
 GitHub also has as in sync took it to 1.01 MiB; the owner raised it to 1.1 MiB. Agents and Instructions sources took
@@ -417,7 +418,10 @@ symbol map showed the growth spread over that new code rather than in one place 
 coordinator's call; the owner may change it). The tray exe measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in,
 819 bytes below its 1,782,579-byte cap. With GitHub sign-in it measured 1.81 MiB (1,901,568 bytes), an increase of
 119,808 bytes (117 KiB) with no new dependency. The cap rose from 1.70 MiB to 1.90 MiB (the coordinator's call;
-the owner may change it). The other rows are as first agreed.
+the owner may change it). Destinations (Claude Code, Codex and custom folders, with the custom-destination window and
+its folder picker) took it to 2,092,032 bytes, an increase of 190,464 bytes (186 KiB) with no new dependency, and the
+owner raised the cap to 2.00 MiB (2,097,152 bytes). Moving the folder picker into a separate copy of the app took it to
+2,095,616 bytes, 1,536 bytes below the cap. The other rows are as first agreed.
 
 The recorded results and their test conditions are in [the user guide](docs/GUIDE.md#measured-cost).
 
@@ -439,9 +443,10 @@ The recorded results and their test conditions are in [the user guide](docs/GUID
 `Cargo.toml` and `.cargo\config.toml` set the release profile: `opt-level = "z"`, fat LTO, one codegen unit,
 `panic = "abort"`, stripped symbols and a static Visual C++ runtime. `build.rs` links the Universal C Runtime part from
 Windows (`ucrtbase.dll`, part of Windows 10 and 11), which saves about 75 KB per exe; no Visual C++ redistributable is
-needed, and `tests\cli.rs` checks that neither exe imports one. The tray budget is **1.90 MiB or less**. The tray
-measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and 1.81 MiB (1,901,568 bytes) with it. `tss.exe` went
-from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes). Earlier tray builds measured 1,287,680 bytes with
+needed, and `tests\cli.rs` checks that neither exe imports one. The tray budget is **2.00 MiB or less**. The tray
+measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in, 1.81 MiB (1,901,568 bytes) with it, 2,092,032 bytes
+with destinations and 2,095,616 bytes once the folder picker moved into a separate copy of the app. `tss.exe` went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in and to
+1.57 MiB (1,647,616 bytes) with destinations. Earlier tray builds measured 1,287,680 bytes with
 Agents and Instructions sources, 1,434,112 bytes with Plugins sources, and 1,711,104 bytes with mixed sources.
 In the earlier size comparison, `opt-level = "s"` made the 0.89 MiB exe
 1.01 MiB, `opt-level = 3` larger still. Building for size costs about 12% of SHA-1 speed (339 MB/s instead of 384).

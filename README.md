@@ -1,11 +1,12 @@
 # Tiny Skill Sync App
 
-**Keep your Copilot skills, agents, instructions and CLI plugins up to date.**
+**Keep skills in sync across Copilot, Claude Code, Codex and your own folders.**
 
 Paste one GitHub location: a repository, a branch or a folder in it. The app finds the skills, agents,
 instructions and plugins there and shows them before anything is saved.
 This small Windows tray app checks on a schedule, updates unchanged copies and holds files with your edits.
-You decide what happens next.
+Choose where each source goes. Copilot and your own folders also take agents and instructions; CLI plugins install in Copilot.
+You decide what happens next, separately for each copy.
 
 ![Demo: the tray uses about 0.5 MiB of RAM, 0 ms of CPU time and no disk reads or writes over 10 idle seconds. Then a GitHub folder is added, skills update on schedule, and a local edit is kept.](docs/demo.gif)
 
@@ -15,6 +16,7 @@ You decide what happens next.
 ## Why use it?
 
 - **Set it up once.** Follow several repositories without downloading each new version yourself.
+- **Choose your destinations.** Set defaults in Settings, then change them for an individual source. New destinations are opt-in; existing Copilot copies stay where they are.
 - **Keep your edits.** Review differences in the window before choosing GitHub's version or keeping yours.
 - **Keep your own files.** Files you add to a skill stay yours; the app does not list them as changes.
 - **Under 1 MiB of RAM while idle.** [We measured](docs/GUIDE.md#measured-cost) 0.2 MiB after closing the window and 0.4 MiB after a background check found no changes. The tray used no CPU time and did no disk reads or writes over 10 idle seconds. Opening the window or running a check uses more memory.
@@ -48,16 +50,17 @@ an environment variable, or a personal access token. You can also open it with *
 
 ## How it works
 
-One source can hold four types of content, found at any depth below the location you gave:
+One source can hold four types of content, found at any depth below the location you gave. In **Settings > Destinations**, choose the compatible types each destination receives:
 
-- **Skills**, folders containing `SKILL.md`, copied into `%USERPROFILE%\.copilot\skills`, where Copilot looks
-  for user-level skills.
-- **Agents**, `*.agent.md` files, and **Instructions**, `*.instructions.md` files, copied into the matching
-  `agents` and `instructions` folders.
+- **Skills**, folders containing `SKILL.md`, copied into the selected Copilot, Claude Code, Codex or custom skill folders.
+- **Agents**, `*.agent.md` files, and **Instructions**, `*.instructions.md` files, copied into Copilot's
+  `agents` and `instructions` folders and into any custom destination you gave an Agents or Instructions folder.
 - **Plugins**, installed by GitHub Copilot CLI from a marketplace at the root of the branch, only after you approve
   them. Plugins can run programs. New plugins, a new publisher and a new branch wait for approval on each PC.
   This does not drive VS Code's plugin installer. See
   [Plugins for GitHub Copilot CLI](docs/GUIDE.md#plugins-for-github-copilot-cli).
+
+Claude Code and Codex receive skills, not converted Copilot agent or instruction files. A custom folder does not install plugins. See [Destinations](docs/GUIDE.md#destinations) for supported formats and locations.
 
 A plugin or skill owns everything inside it, so its bundled parts are never synced on their own. Each type can be
 turned off in Settings or for one source. Folders such as `tests` and `examples`, and the skills and agents in a
@@ -68,9 +71,9 @@ On each scheduled check, it installs new skills and updates copies you have not 
 only its proven upstream files are removed; your added files stay. A network failure never counts as a deletion.
 If the whole listing becomes empty, the app asks first.
 
-Edits are held for your choice. **Show changes** compares your copy with GitHub. If either copy changes
+Edits are held for your choice. If only the Codex copy is edited, the other destinations can still update. **Show changes** names the destination and compares that copy with GitHub. If either copy changes
 after the comparison, open **Show changes** again before confirming.
-**Use the GitHub version** keeps the replaced copy as a backup; **Keep my version** stops managing that skill.
+**Use the GitHub version** keeps the replaced copy as a backup; **Keep my version** stops managing only that destination's copy.
 Existing copies are adopted only after a complete match with a current or past upstream version.
 Skill downloads are copied, never run.
 

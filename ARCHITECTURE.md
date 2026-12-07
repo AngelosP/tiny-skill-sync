@@ -67,7 +67,8 @@ case by case. Code that talks to Windows is kept in `src\win\`.
 | `win::http`, `win::release_hash` | Separate WinHTTP clients for skill checks and app releases. | Windows |
 | `win::cred` | The token in Windows Credential Manager. | Windows |
 | `win::signin`, `win::signin_run` | Detect sign-in choices and run GitHub CLI or Git sign-in on request. | Windows |
-| `win::proc` | Starts other programs with `CreateProcessW` (not `std::process`, which costs the tray exe about 60 KB): `gh auth token`, the tray after an app update, and Windows Explorer (`proc::explorer`) for folders and GitHub links that pass the UI allowlist. The launcher uses no COM. | Windows |
+| `win::proc` | Starts other programs with `CreateProcessW` (not `std::process`, which costs the tray exe about 60 KB): `gh auth token`, the tray after an app update, Windows Explorer (`proc::explorer`) for folders and GitHub links that pass the UI allowlist, and this program again as the folder picker (`Helper`: only an output pipe, in a job that ends it if the tray goes). The launcher uses no COM. | Windows |
+| `win::folder_pick` | The Windows folder picker, shown by a short-lived copy of this program (`--choose-folder`) so that what Windows loads for it never stays in the tray. | Windows |
 | `win::clip` | Puts text on the clipboard (Copy path, Copy GitHub link). | Windows |
 | `win::autorun` | The startup entry in the registry: read, written and deleted only when the user asks. | Windows |
 | `win::ui` | The tray icon, the window, questions, and the controls they are drawn with (see [below](#the-tray-and-the-window)). | Windows |
@@ -78,7 +79,8 @@ The tray app has two main threads.
 
 - The **UI thread** owns the hidden main window, the tray icon, the window you open and the message loop. It sleeps in
   `MsgWaitForMultipleObjectsEx` on window messages and three handles: a waitable timer set to the next check, a change
-  notification on the local app's folder (`config.json`, `state.json`), and one on the skills folder. Nothing polls
+  notification on the local app's folder (`config.json`, `state.json`), and one on the skills folder. While the folder
+  picker is open, the same wait also holds the picker's process; no thread is started for it. Nothing polls
   while idle. Two waits around an app restart do: a tray started to replace an older one tries the single-instance
   mutex every 100 ms, for up to 120 s, until that one has gone, and a pending restart tries again every 500 ms while a
   question, the tray menu or a sign-out holds it.
@@ -385,13 +387,16 @@ folder is not set: set TSS_CODEX_SKILLS_DIR ...`, `The Agents folder is not the 
 delivered from source 'x'. Choose the folder they are in: PATH`). A full path always comes last, because the window
 cuts a long sentence at its end.
 
-In the app, the worker makes this list when the app starts, when the window shows Settings or a destination page
-(`App::list_destinations`), after a settings save is answered (saved, failed or refused), and after a settings reload
-that changed the settings; a reload that changed nothing (opening the window) lists nothing. It never lists in a poll
-or a scheduled update: `next_order` sets `Order::list_destinations` only for other jobs, and a request that waits
-behind a poll gets a `Plan` of its own. The list comes back in `Done::destinations` together with the settings it was
-made from; `App::destination_list` shows it only while those settings equal the current ones, and otherwise shows the
-plain `Config::destination_list`, so a refused folder's problem is never shown against the settings that stand. A
+In the app, the worker makes this list when the window shows Settings or a destination page (`App::list_destinations`),
+after a settings save is answered (saved, failed or refused), and, once a list has been made, after a settings reload
+that changed the settings; a reload that changed nothing (opening the window) lists nothing. It never lists while the
+app starts (the settings load and the first look): nothing shows the list before Settings opens, and listing there
+doubled the start-up job's time in `bench`. Until the first list arrives, Settings shows the plain list, without
+problems. It never lists in a poll or a scheduled update: `next_order` sets `Order::list_destinations` only for other
+jobs, and a request that waits behind a poll gets a `Plan` of its own. The list comes back in `Done::destinations`
+together with the settings it was made from; `App::destination_list` shows it only while those settings equal the
+current ones, and otherwise shows the plain `Config::destination_list`, so a refused folder's problem is never shown
+against the settings that stand. A
 destination edit is refused while a settings save is queued or unanswered ("Settings are still being saved. Try again
 in a moment.") and while the settings wait to be checked (`App::settings_wait`): "A check is running. Try again when
 it finishes." when a check is queued or running, otherwise "Settings are being checked. Try again in a moment.". A row with a
@@ -879,7 +884,7 @@ because after a restart a repository whose skills were all held or skipped has n
 The board above is Copilot's copy. Each other destination (Claude Code, Codex, a custom one) has a board of its own in `Board` (`CopyBoard`), fed the same way from the same answers: `note_copy_verify` and `note_copy_sync` take each report's `of_destination` part, and after every job `note_copy_records` takes that destination's last check, kept skills and facts (`Done.copy_records`, which skips lanes that neither deliver to a destination nor have a record there, and does nothing with Copilot only). A destination whose folder could not be looked at (`CopyVerify.unavailable`) makes its lanes say "Codex could not be checked", and each of its copies reads "Codex could not be checked. Its folder is missing." with no actions, and needs attention; if the destination is off for the source, it says neither. Removing a source forgets its lanes on every board, and a change of settings drops the boards of destinations that no longer exist (`retain_destinations`). A skills, agents or instructions lane with at least one other destination's copy loaded shows one grouped row per skill or file (merged by folded name, so an item found in only one destination still gets a row): `Row.copies` lists Copilot first, then the destinations in the settings' order, each with its own status, actions and witness (`copy_witness`: the lane, the destination and its folder setting for the lane's type, such as a custom destination's Agents folder). Only a custom destination with a folder for agents or instructions can hold such a copy; plugins never have copies. A lane with no other copy, or whose source is paused, keeps the plain Copilot rows exactly as before. A copy in a destination switched off for the source is shown as "This destination is off for this source; what is there is left as it is.", with no actions or Preview, and never raises the health. A problem in any other copy counts like one in Copilot's: the row, the lane, the source and the tray say it needs attention, and the band's title names the destination (`grouped_hero_text`: "Codex: alpha was edited locally. The other destinations are up to date.").
 
 The app draws its Win32 windows (`src\win\ui\`) without dialog templates or a UI library. The custom destination
-editor opens the native Windows folder picker on demand.
+editor shows the native Windows folder picker from a separate copy of the program (see `destination_dialog.rs` below).
 
 - **`control.rs`** has one window class for every kind of control (button, skill row, switch, choice, list, entry in the
   repository list, label) and one for a panel, which holds controls, scrolls them and draws what is behind them (cards,
@@ -960,8 +965,18 @@ editor opens the native Windows folder picker on demand.
   version 6; the test executables do not load that, so importing it would stop them from starting.
 - **`destination_dialog.rs`** uses the same frame for custom destinations. Enter activates the focused button or
   switch, or saves from the frame or name field. Save refusals stay in the dialog and wrap like other long messages.
-  Quit cancels the dialog and waits for the folder picker to return before it resumes; it does not keep sending
-  Cancel while the picker is open.
+  Like a dialog box, it remembers which control had the keyboard when it stops being the active window and gives it
+  back when it is active again (`WM_ACTIVATE`); otherwise Windows gives the keyboard to the frame, where Enter saves.
+- **The folder picker** (`win::folder_pick`) runs in a copy of the tray exe started with
+  `--choose-folder <owner window> <title>`. Windows' picker loads code that stays loaded: in the tray it kept about
+  420 handles and 7 MiB, and threads that kept waking the idle app. The copy takes all that with it when it
+  ends. The tray disables the dialog, starts the copy with only an output pipe, in a job that ends it if the tray goes
+  (what it starts may leave the job), and keeps handling its own messages while it waits on the copy's process. The
+  copy enables the dialog again, shows the picker with the dialog as its owner, writes the answer to the pipe as UTF-16 and
+  exits: 0 with the chosen folder, 1 for Cancel, 2 with a message for the user, 3 when it could not write its answer.
+  A tray started before an update replaced its exe starts the newer copy, so the flag, its arguments and these codes
+  never change meaning. Quit with the picker open cancels the dialog, which ends the copy (that reads as Cancel), and
+  quits once the dialog has closed; it does not keep sending Cancel while the picker is open.
 - **`github_auth_wizard.rs`** runs the modal GitHub sign-in window using the same frame and controls. It renders
   the pure view through `Question`, `Surface` and `control::set`, and runs effects after releasing the UI borrow.
   A dialog has one active ticket. Its short-lived detection and probe workers use a single reply slot. Back,

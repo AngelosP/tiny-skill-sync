@@ -1,18 +1,42 @@
-//! The Windows folder picker, loaded only when it is requested on the UI thread.
+//! The Windows folder picker. It runs in a short-lived copy of this program, started with [`HELPER_FLAG`], because what
+//! Windows loads for it stays loaded: in the tray it kept about 420 handles and 7 MiB, and threads that kept waking it.
+//! The copy writes its answer to a pipe and ends; the tray goes on handling its own messages while it waits.
 
 use std::cell::Cell;
-use std::ffi::{CStr, OsString, c_void};
+use std::ffi::{CStr, OsStr, OsString, c_void};
 use std::mem::{offset_of, size_of, transmute};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{NonNull, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_CANCELLED, FreeLibrary, HMODULE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows_sys::Win32::Foundation::{
+    ERROR_CANCELLED, FreeLibrary, HANDLE, HANDLE_FLAG_INHERIT, HMODULE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetHandleInformation,
+};
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::System::Threading::TerminateProcess;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows_sys::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN, SIGDN_FILESYSPATH};
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows_sys::core::{GUID, HRESULT};
 
+use super::proc::Helper;
 use super::wide;
+
+/// Starts this program as the folder picker. A tray started before an update replaced its exe starts the newer copy,
+/// so the flag, its two arguments (the owner window as a decimal number, then the title) and the exit codes below never
+/// change meaning.
+const HELPER_FLAG: &str = "--choose-folder";
+/// The answer is the chosen path, as UTF-16.
+const EXIT_CHOSEN: u32 = 0;
+/// No answer. The tray ending the helper reads the same.
+const EXIT_CANCELLED: u32 = 1;
+/// The answer is a message for the user, as UTF-16.
+const EXIT_FAILED: u32 = 2;
+/// The answer could not be written whole.
+const EXIT_UNWRITTEN: u32 = 3;
+const STOPPED: &str = "The folder picker stopped unexpectedly.";
 
 const CANCELLED: HRESULT = (0x8007_0000 | (ERROR_CANCELLED & 0xFFFF)) as HRESULT;
 const COINIT_APARTMENTTHREADED: u32 = 2;
@@ -46,7 +70,7 @@ struct FileOpenDialogVtable {
     get_result: unsafe extern "system" fn(*mut FileOpenDialog, *mut *mut ShellItem) -> HRESULT,
     _add_place: *const c_void,
     _set_default_extension: *const c_void,
-    close: unsafe extern "system" fn(*mut FileOpenDialog, HRESULT) -> HRESULT,
+    _close: *const c_void,
     _set_client_guid: *const c_void,
     _clear_client_data: *const c_void,
     _set_filter: *const c_void,
@@ -84,7 +108,6 @@ const _: () = {
     assert!(offset_of!(FileOpenDialogVtable, get_options) == 10 * slot);
     assert!(offset_of!(FileOpenDialogVtable, set_title) == 17 * slot);
     assert!(offset_of!(FileOpenDialogVtable, get_result) == 20 * slot);
-    assert!(offset_of!(FileOpenDialogVtable, close) == 23 * slot);
     assert!(size_of::<FileOpenDialogVtable>() == 29 * slot);
     assert!(offset_of!(ShellItemVtable, release) == 2 * slot);
     assert!(offset_of!(ShellItemVtable, get_display_name) == 5 * slot);
@@ -195,14 +218,8 @@ impl Dialog {
     }
 
     fn show(&self, owner: HWND) -> Result<bool, &'static str> {
-        let this = self.0.as_ptr();
-        let hr = {
-            ACTIVE.with(|slot| slot.set(Some(Showing { dialog: self.0, close_sent: false })));
-            let _clear = ClearActive;
-            // Show runs its own loop. The pointer remains live and Close may be called on this thread.
-            unsafe { (self.methods().show)(this, owner) }
-        };
-        show_result(hr)
+        // Show runs its own message loop until the picker closes.
+        show_result(unsafe { (self.methods().show)(self.0.as_ptr(), owner) })
     }
 
     fn result(&self, ole: &Ole32) -> Result<PathBuf, &'static str> {
@@ -260,14 +277,64 @@ impl Drop for TaskString<'_> {
     }
 }
 
+/// Runs the folder picker when this process was started as its helper: the exit code, or `None` for any other start.
+/// The answer goes to the output the tray gave it.
+pub(super) fn helper(args: &[String]) -> Option<i32> {
+    let (flag, rest) = args.split_first()?;
+    if flag != HELPER_FLAG {
+        return None;
+    }
+    let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    // A program started from the picker must not keep the tray's pipe open.
+    unsafe { SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0) };
+    let code = match parse(rest) {
+        None => reply(out, EXIT_FAILED, "The folder picker was started incorrectly.".encode_utf16()),
+        Some((owner, _)) if unsafe { IsWindow(owner) } == 0 => EXIT_CANCELLED,
+        Some((owner, title)) => match pick(owner, title) {
+            Ok(Some(path)) => reply(out, EXIT_CHOSEN, path.as_os_str().encode_wide()),
+            Ok(None) => EXIT_CANCELLED,
+            Err(error) => reply(out, EXIT_FAILED, error.encode_utf16()),
+        },
+    };
+    Some(code as i32)
+}
+
+fn parse(args: &[String]) -> Option<(HWND, &str)> {
+    let [owner, title] = args else { return None };
+    Some((owner.parse::<usize>().ok()? as HWND, title))
+}
+
+/// Writes the whole answer at once. Neither end of the pipe waits, so an answer that does not fit fails here instead of
+/// leaving this copy stuck.
+fn reply(out: HANDLE, code: u32, units: impl Iterator<Item = u16>) -> u32 {
+    let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    let mut written = 0;
+    let ok = unsafe { WriteFile(out, bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut()) } != 0;
+    if ok && written as usize == bytes.len() { code } else { EXIT_UNWRITTEN }
+}
+
+fn pick(owner: HWND, title: &str) -> Result<Option<PathBuf>, &'static str> {
+    let ole = Ole32::load()?;
+    let _apartment = Apartment::enter(&ole)?;
+    let dialog = Dialog::create(&ole)?;
+    dialog.prepare(title)?;
+    // The tray disabled its window while this copy started. Show disables an enabled owner itself, and enables it and
+    // gives it back the focus when the picker closes.
+    unsafe { EnableWindow(owner, 1) };
+    if !dialog.show(owner)? {
+        return Ok(None);
+    }
+    Ok(Some(dialog.result(&ole)?))
+}
+
 #[derive(Clone, Copy)]
-struct Showing {
-    dialog: NonNull<FileOpenDialog>,
-    close_sent: bool,
+struct Waiting {
+    process: HANDLE,
+    exited: bool,
 }
 
 thread_local! {
-    static ACTIVE: Cell<Option<Showing>> = const { Cell::new(None) };
+    static ACTIVE: Cell<Option<Waiting>> = const { Cell::new(None) };
 }
 
 struct ClearActive;
@@ -278,38 +345,122 @@ impl Drop for ClearActive {
     }
 }
 
-/// Lets the owning modal cancel the folder picker first, if Show is still running.
+/// The open picker's process, for the tray's message loop to wait on until it ends.
+pub(super) fn waiting() -> Option<HANDLE> {
+    ACTIVE.with(Cell::get).filter(|w| !w.exited).map(|w| w.process)
+}
+
+/// Whether a handle Windows signalled was the picker's process ending. The loop waiting for it may then return.
+pub(super) fn signalled(handle: HANDLE) -> bool {
+    ACTIVE.with(|slot| match slot.get() {
+        Some(w) if w.process == handle => {
+            slot.set(Some(Waiting { exited: true, ..w }));
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Lets the owning window close first: an open picker is ended, which reads as Cancel.
 pub(super) fn close_active() {
-    let Some(mut active) = ACTIVE.with(Cell::get).filter(|active| !active.close_sent) else { return };
-    active.close_sent = true;
-    ACTIVE.with(|slot| slot.set(Some(active)));
-    let dialog = active.dialog.as_ptr();
-    if unsafe { ((*(*dialog).vtable).close)(dialog, CANCELLED) } < 0 {
-        // Close can pump messages itself. Suppress reentry, but let a later Quit retry a failed Close.
-        active.close_sent = false;
-        ACTIVE.with(|slot| slot.set(Some(active)));
+    if let Some(process) = waiting() {
+        unsafe { TerminateProcess(process, EXIT_CANCELLED) };
     }
 }
 
-/// Choose a folder on the UI thread, keeping Cancel distinct from a Windows error.
-/// The owner may have been cancelled if COM pumped messages during setup, before Close was available.
-pub(super) fn choose_while(owner: HWND, title: &str, still_open: impl FnOnce() -> bool) -> Result<Option<PathBuf>, String> {
+/// Asks for a folder in a helper copy of this program. `pump` runs the tray's messages until its test is true, so the
+/// tray goes on working while the picker is open. Cancel is `Ok(None)`.
+pub(super) fn choose(owner: HWND, title: &str, pump: impl FnOnce(&dyn Fn() -> bool)) -> Result<Option<PathBuf>, String> {
     if ACTIVE.with(Cell::get).is_some() {
         return Err("A folder picker is already open.".into());
     }
-    let ole = Ole32::load()?;
-    let _apartment = Apartment::enter(&ole)?;
-    let dialog = Dialog::create(&ole)?;
-    dialog.prepare(title)?;
-    if !still_open() || !dialog.show(owner)? {
-        return Ok(None);
+    // Nothing typed reaches the owner while the helper starts. The picker enables it again as it opens.
+    unsafe { EnableWindow(owner, 0) };
+    let answer = ask(owner, title, pump);
+    // A helper that failed or was ended could not enable it.
+    if unsafe { IsWindow(owner) } != 0 && unsafe { IsWindowEnabled(owner) } == 0 {
+        unsafe { EnableWindow(owner, 1) };
     }
-    Ok(Some(dialog.result(&ole)?))
+    answer
+}
+
+fn ask(owner: HWND, title: &str, pump: impl FnOnce(&dyn Fn() -> bool)) -> Result<Option<PathBuf>, String> {
+    let window = (owner as usize).to_string();
+    let helper = Helper::start(&[OsStr::new(HELPER_FLAG), OsStr::new(&window), OsStr::new(title)]).map_err(|_| "Windows could not start the folder picker.")?;
+    ACTIVE.with(|slot| slot.set(Some(Waiting { process: helper.handle(), exited: false })));
+    let finished = {
+        let _clear = ClearActive;
+        pump(&|| ACTIVE.with(Cell::get).is_none_or(|w| w.exited));
+        helper.finish()
+    };
+    let (code, bytes) = finished.ok_or(STOPPED)?;
+    outcome(code, &bytes)
+}
+
+/// What the helper's exit code and answer mean. A chosen path must be whole: absolute, and without a NUL.
+fn outcome(code: u32, bytes: &[u8]) -> Result<Option<PathBuf>, String> {
+    let units: Vec<u16> = if bytes.len() % 2 == 0 { bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect() } else { Vec::new() };
+    match code {
+        EXIT_CANCELLED => Ok(None),
+        EXIT_CHOSEN if !units.is_empty() && !units.contains(&0) => {
+            let path = PathBuf::from(OsString::from_wide(&units));
+            if path.is_absolute() { Ok(Some(path)) } else { Err(STOPPED.into()) }
+        }
+        EXIT_FAILED if !units.is_empty() => Err(String::from_utf16_lossy(&units)),
+        _ => Err(STOPPED.into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answer(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn the_helper_takes_exactly_an_owner_number_and_a_title() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse(&args(&["4721", "Choose folder for Skills"])), Some((4721 as HWND, "Choose folder for Skills")));
+        assert_eq!(parse(&args(&["4721"])), None);
+        assert_eq!(parse(&args(&["4721", "Choose folder for Skills", "extra"])), None);
+        assert_eq!(parse(&args(&["window", "Choose folder for Skills"])), None);
+    }
+
+    #[test]
+    fn the_helper_answer_is_a_whole_path_a_cancel_or_a_message() {
+        let path = "C:\\Users\\Zo\u{eb}\\\u{6280}\u{80fd} \u{1F600}\\skills";
+        assert_eq!(outcome(EXIT_CHOSEN, &answer(path)), Ok(Some(PathBuf::from(path))));
+        assert_eq!(outcome(EXIT_CANCELLED, &[]), Ok(None));
+        assert_eq!(outcome(EXIT_CANCELLED, &answer(path)), Ok(None), "the tray ended a helper that was about to exit");
+        let message = "Windows could not open the folder picker.";
+        assert_eq!(outcome(EXIT_FAILED, &answer(message)), Err(message.to_string()));
+        let mut cut = answer(path);
+        cut.pop();
+        for (code, bytes) in [
+            (EXIT_CHOSEN, Vec::new()),
+            (EXIT_CHOSEN, cut),
+            (EXIT_CHOSEN, answer("C:\\chosen\0skills")),
+            (EXIT_CHOSEN, answer("chosen\\skills")),
+            (EXIT_FAILED, Vec::new()),
+            (EXIT_UNWRITTEN, answer(path)),
+            (0xC000_0005, Vec::new()),
+        ] {
+            assert_eq!(outcome(code, &bytes), Err(STOPPED.to_string()), "exit code {code:#x} with {} bytes", bytes.len());
+        }
+    }
+
+    #[test]
+    fn an_ended_picker_is_no_longer_waited_on() {
+        let process = 0x7c as HANDLE;
+        ACTIVE.with(|slot| slot.set(Some(Waiting { process, exited: false })));
+        let _clear = ClearActive;
+        assert!(!signalled(0x80 as HANDLE), "another handle is the tray's own");
+        assert_eq!(waiting(), Some(process));
+        assert!(signalled(process));
+        assert_eq!(waiting(), None, "a signalled process stays signalled, so waiting on it again would spin");
+    }
 
     #[test]
     fn folder_picker_cancel_is_not_a_failure() {

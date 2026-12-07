@@ -58,7 +58,9 @@ impl Form {
 }
 
 pub(super) fn check_original(cfg: &Config, dest: &DestinationInfo) -> Result<(), String> {
-    if cfg.destination_list().iter().any(|current| current == dest && current.kind == DestKind::Custom) {
+    // The page shows the worker's list, which adds what it found on the disk; only a change of the settings counts.
+    let shown = DestinationInfo { problem: None, ..dest.clone() };
+    if cfg.destination_list().iter().any(|current| *current == shown && current.kind == DestKind::Custom) {
         Ok(())
     } else {
         Err("This destination changed. Close this window and open it again.".into())
@@ -209,10 +211,6 @@ impl Editor {
         let pick = Pick { generation: self.generation, row };
         self.pick = Some(pick);
         Some((pick, folder_action(row, folder.is_some())))
-    }
-
-    pub(super) fn wants_pick(&self, pick: Pick) -> bool {
-        !self.cancelled && self.pick == Some(pick)
     }
 
     pub(super) fn complete_pick(&mut self, pick: Pick, outcome: Result<Option<PathBuf>, String>) -> bool {
@@ -601,10 +599,8 @@ mod tests {
         choose(&mut editor, 0, r"C:\chosen\skills");
         let before = editor.saved().unwrap();
         let (pick, _) = editor.begin_pick(0).unwrap();
-        assert!(editor.wants_pick(pick));
         assert!(editor.cancel(), "the picker must close first");
-        assert!(!editor.cancelled(), "the dialog cannot close inside Show");
-        assert!(!editor.wants_pick(pick), "do not enter Show if COM pumped Cancel during setup");
+        assert!(!editor.cancelled(), "the dialog waits for the picker's process to end");
         assert!(editor.cancel(), "a repeated Quit can retry closing a picker that is still running");
         assert!(!editor.complete_pick(pick, Ok(Some(r"C:\stale\skills".into()))));
         assert!(editor.cancelled());
@@ -618,10 +614,8 @@ mod tests {
         let mut editor = add();
         let (first, _) = editor.begin_pick(0).unwrap();
         let (second, _) = editor.begin_pick(0).unwrap();
-        assert!(!editor.wants_pick(first));
         assert!(!editor.complete_pick(first, Ok(Some(r"C:\stale\skills".into()))));
         assert!(editor.form.folders[0].is_none());
-        assert!(editor.wants_pick(second));
         assert!(editor.complete_pick(second, Ok(Some(r"C:\chosen\skills".into()))));
         assert!(!editor.complete_pick(first, Err("old failure".into())));
         assert_eq!(editor.form.folders[0], Some(r"C:\chosen\skills".into()));
@@ -704,6 +698,23 @@ mod tests {
         assert_eq!(cfg.destinations.defaults[&id].skills, Some(false));
         assert_eq!(cfg.destinations.defaults[&id].agents, None);
         assert!(form.apply(&mut cfg, Some(&original)).is_err(), "an older modal must not overwrite a newer edit");
+    }
+
+    #[test]
+    fn a_destination_with_a_problem_can_still_be_edited_and_removed() {
+        use crate::source::SourceKind::Skills;
+        let mut cfg = Config::default();
+        let id = cfg.add_custom_destination("Team library").unwrap();
+        cfg.set_custom_folder(&id, Skills, Some(r"Z:\gone\skills")).unwrap();
+        // As the worker lists it for the page: the same settings, and why the folder cannot be used today.
+        let mut shown = cfg.destination_list().pop().unwrap();
+        shown.problem = Some(r"The Skills folder (Z:\gone\skills) cannot be checked: the drive is not connected.".into());
+        assert_eq!(check_original(&cfg, &shown), Ok(()), "a problem found on the disk is not a change of the settings");
+        let mut form = Form::from_destination(&shown);
+        form.folders[0] = Some(r"D:\team\skills".into());
+        assert_eq!(form.apply(&mut cfg, Some(&shown)), Ok(id.clone()));
+        assert_eq!(cfg.destinations.custom(&id).unwrap().folder(Skills), Some(r"D:\team\skills"));
+        assert!(check_original(&cfg, &shown).is_err(), "a window opened before that edit is still refused");
     }
 
     #[test]

@@ -26,12 +26,15 @@
     autodetect    a bare branch with every kind mixed in, and folders the rules leave out: preview, add, approve, a folder
     changes       six kinds of upstream change reach the disk through the tray's "Sync now"
     local-edit    an edit made while the app runs, then an upstream change to the same skill
+    destinations  one source to Copilot, Claude Code, Codex and a custom folder: each copy held and settled on its own,
+                  the Settings pages from the keyboard, and the folder picker in its short-lived copy of the app
     converged     an edit made here that GitHub has too is marked as in sync; one GitHub does not have stays held
     edit-stopped  edits made while the app was not running, including ones that keep the file's size and time
     holds         a skill deleted locally, a skill deleted upstream after being edited, every skill deleted upstream
     unmanaged     folders and files that were there before the app: left alone, or adopted only when identical
     private       a real private repository, with and without sign-in; an extra canned check scans for its canary
-    hostile       a branch full of hostile shapes: nothing may be written outside the skills folder
+    hostile       a branch full of hostile shapes: nothing may be written outside the skills folder, and nothing
+                  reaches Claude Code or Codex, which are off by default
     names         upstream names with control and direction characters are shown escaped
     failures      a bad network, bad answers, a bad token: the skills folder must not change
     stale         GitHub answering with a tree that is newer than its commit
@@ -698,7 +701,11 @@ function Test-Mixed {
             $items.Count -eq 1 -and $items[0].Name -like 'review*' -and $items[0].Tag -match '^(Installed|Up to date)$'
         ) (($items | ForEach-Object { "$($_.Name) / $($_.Tag)" }) -join ' ;; ')
         $pic = Save-Shot $win 'mixed-agent-page'
-        Test-Painted $pic $win 'a mixed source page' @(@($UiPanel.Page, $UiId.Title), @($UiPanel.Page, ($UiId.SourceType + 2)), @($UiPanel.Page, $UiId.Skill))
+        Test-Painted $pic $win 'a mixed source page' @(@($UiPanel.Page, $UiId.Title), @($UiPanel.Page, ($UiId.SourceType + 2)))
+        # With What to sync open, its Destinations card can put the items below the bottom of the window.
+        Show-PageControl $win $UiId.Skill
+        Test-Painted (Save-Shot $win 'mixed-agent-page-items') $win 'a mixed source page, scrolled to its items' (,@($UiPanel.Page, $UiId.Skill))
+        Show-PageControl $win $UiId.Title
         Test-Layout $win 'a mixed source page'
 
         $shared = & $readShared
@@ -1280,10 +1287,12 @@ function Test-Hostile {
             Check "the check names $bad as refused" ($first.Text -match "(?mi)^\s*!\s+$bad\b") ''
         }
 
-        $allowed = @('home', 'skills', 'agents', 'instructions', 'bin', 'out', '.tss-work', '.tss-leaf-work')
+        $allowed = @('home', 'skills', 'agents', 'instructions', 'claude-skills', 'codex-skills', 'bin', 'out', '.tss-work', '.tss-leaf-work')
         $top = @(Get-ChildItem -LiteralPath $c.Root -Force | ForEach-Object { $_.Name })
         $extra = @($top | Where-Object { $allowed -notcontains $_ })
         Check 'nothing was written outside the skills, settings and work folders' ($extra.Count -eq 0) ('top level: ' + ($top -join ', '))
+        $offCopies = @(foreach ($d in 'claude-skills', 'codex-skills') { Get-ChildItem -LiteralPath (Join-Path $c.Root $d) -Force -ErrorAction Stop | ForEach-Object { "$d\$($_.Name)" } })
+        Check 'Claude Code and Codex, off by default, received nothing' ($offCopies.Count -eq 0) ($offCopies -join ', ')
         $all = @(Get-ChildItem -LiteralPath $c.Root -Recurse -Force -ErrorAction SilentlyContinue)
         $links = @($all | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
         Check 'there is no link, junction or submodule anywhere' ($links.Count -eq 0) (($links | ForEach-Object { $_.FullName.Substring($c.Root.Length) }) -join ', ')
@@ -2387,7 +2396,11 @@ function Test-Ui {
             [math]::Abs(($sourceBox[3] - $sourceBox[1]) - 36 * $sourceDpi / 96) -le 1 -and
             [math]::Abs(($sourceBox[1] - $listBox[1]) - 5 * $sourceDpi / 96) -le 1
         ) "$($sourceBox[3] - $sourceBox[1]) px at $sourceDpi dpi"
-        Test-Painted $pic $win 'a repository added' @(@($UiPanel.Hero, $UiId.HeroTitle), @($UiPanel.Hero, $UiId.Sync), @($UiPanel.Nav, $UiId.NavRepo), @($UiPanel.Nav, $UiId.NavSettings), @($UiPanel.Page, $UiId.Title), @($UiPanel.Page, $UiId.Every), @($UiPanel.Page, $UiId.Skill))
+        Test-Painted $pic $win 'a repository added' @(@($UiPanel.Hero, $UiId.HeroTitle), @($UiPanel.Hero, $UiId.Sync), @($UiPanel.Nav, $UiId.NavRepo), @($UiPanel.Nav, $UiId.NavSettings), @($UiPanel.Page, $UiId.Title), @($UiPanel.Page, $UiId.Every))
+        # With What to sync open, its Destinations card puts the skills below the bottom of the window.
+        Show-PageControl $win $UiId.Skill
+        Test-Painted (Save-Shot $win '05a-installed-skills') $win 'a repository added, scrolled to its skills' (,@($UiPanel.Page, $UiId.Skill))
+        Show-PageControl $win $UiId.Title
         Test-Layout $win 'a repository added'
         Test-TabOrder $win 'a repository added'
         Test-ListSplitter $c $win
@@ -2764,6 +2777,8 @@ function Test-Ui {
         $why = Read-Ui $win $UiPanel.Page $UiId.InfoText
         Check 'its page says it can not be read and why, with Open Settings and Try again' ($lead -match '^Can.t read this repository\.$' -and $why -match 'connection' -and $null -ne (Read-Ui $win $UiPanel.Page $UiId.Retry) -and $null -ne (Read-Ui $win $UiPanel.Page $UiId.OpenSettings)) "$lead $why"
         Check 'the skills are still listed and on disk' (@(Read-Skills $win).Count -eq 3 -and @(Get-SkillNames $c).Count -eq 3)
+        # The message is at the top of the page, which earlier steps left scrolled down.
+        Show-PageControl $win $UiId.Retry
         $pic = Save-Shot $win '12-no-connection'
         Test-Painted $pic $win 'a failed check' @(@($UiPanel.Hero, $UiId.HeroTitle), @($UiPanel.Page, $UiId.InfoLead), @($UiPanel.Page, $UiId.InfoText), @($UiPanel.Page, $UiId.Retry))
         Test-Layout $win 'a failed check'
@@ -2818,6 +2833,7 @@ function Test-Ui {
         $want = '{0} {1} {2}' -f [math]::Floor([int]$client[0] * 96 / $dpi), [math]::Floor([int]$client[1] * 96 / $dpi), $listDips
         $saved = Wait-Maybe { $t = Read-WindowSizeFile $c; if ($t -eq $want) { $t } } 5
         Check 'the window saves its new size without losing the third value, the list width in DIP' ($null -ne $saved) "window.txt: $(Read-WindowSizeFile $c); wanted $want at $dpi dpi"
+        Show-PageControl $win $UiId.More
         $pic = Save-Shot $win '14-smaller'
         Test-Painted $pic $win 'a smaller window' @(@($UiPanel.Hero, $UiId.Sync), @($UiPanel.Nav, $UiId.NavSettings), @($UiPanel.Page, $UiId.More))
         Test-Layout $win 'a smaller window'
@@ -4497,9 +4513,369 @@ function Test-Destinations {
         Click-Ui $win $UiPanel.Page $UiId.CancelSource
         [void](Wait-Live { $null -eq (Read-Ui $win $UiPanel.Page $UiId.ConfirmSource) } 'the preview to close')
         Check 'the preview and Cancel save nothing and copy nothing into any destination' ((& $written) -eq $before) ''
+
+        # ---- The destination screens from the keyboard: a destination's page in Settings, its default switch, Esc back
+        # to its row, and the custom destination window (Tab, Enter, the Windows folder picker, Cancel, Esc, a rename).
+        # The picker is only ever cancelled: Windows remembers its folder and size by program name, which this copy
+        # shares with an installed app.
+        Add-Type -AssemblyName System.Windows.Forms
+        $cfgText = {
+            $stream = $null
+            try {
+                $stream = [IO.File]::Open($settingsFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                (New-Object IO.StreamReader($stream)).ReadToEnd()
+            } catch { '' } finally { if ($null -ne $stream) { $stream.Dispose() } }
+        }
+        $usage = { $p = Get-Process -Id $c.Tray.Id; [pscustomobject]@{ Handles = $p.HandleCount; Threads = $p.Threads.Count; Private = $p.PrivateMemorySize64; Working = $p.WorkingSet64 } }
+        # The DLLs loaded in the app, in lower case. The folder picker's Windows code (ExplorerFrame.dll and what it
+        # brings) belongs in the picker's own process.
+        $modules = { @((Get-Process -Id $c.Tray.Id).Modules | ForEach-Object { $_.ModuleName.ToLowerInvariant() } | Sort-Object -Unique) }
+        # What wakes the app: its CPU cycles, I/O operations and page faults, and each thread's context switches.
+        $counters = {
+            $p = Get-Process -Id $c.Tray.Id
+            [uint64]$cy = 0
+            [void][TssLive]::QueryProcessCycleTime($p.Handle, [ref]$cy)
+            $q = Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -Filter ('IDProcess={0}' -f $c.Tray.Id)
+            $t = @{}
+            foreach ($x in @(Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Thread -Filter ('IDProcess={0}' -f $c.Tray.Id))) { $t[[int]$x.IDThread] = [int64]$x.ContextSwitchesPersec }
+            [pscustomobject]@{
+                Cycles = [int64]$cy; Faults = [int64]$q.PageFaultsPersec; Switches = $t
+                Io = [int64]$q.IOReadOperationsPersec + [int64]$q.IOWriteOperationsPersec + [int64]$q.IOOtherOperationsPersec
+            }
+        }
+        # What woke the app between two readings of $counters.
+        $woke = {
+            param($Before, $After)
+            $n = [int64]0
+            $busy = 0
+            foreach ($thread in $After.Switches.Keys) {
+                $d = $After.Switches[$thread] - $(if ($Before.Switches.ContainsKey($thread)) { $Before.Switches[$thread] } else { 0 })
+                if ($d -ne 0) { $n += $d; $busy++ }
+            }
+            [pscustomobject]@{
+                Switches = $n; Busy = $busy; Threads = $After.Switches.Count; Cycles = $After.Cycles - $Before.Cycles
+                Io = $After.Io - $Before.Io; Faults = $After.Faults - $Before.Faults
+            }
+        }
+        # The app's use 40 s after its window closed, once it is quiet, then what woke it in the next 30 s: what the
+        # folder picker leaves behind shows as the difference between an app that opened it and one that never did.
+        # Returns the use.
+        $closedUsage = {
+            param([string]$Who)
+            [void](Wait-Maybe { (Find-LiveWindow $c.Tray.Id $WINDOW_CLASS -Visible) -eq [IntPtr]::Zero } 5)
+            [void](Wait-Quiet $c.Report 3 60)
+            Start-Sleep -Seconds 40
+            $u = & $usage
+            Note ('40 s after the window closed, {0}: {1} handles, {2} threads, {3:N1} MB private, {4:N1} MB working set' -f $Who, $u.Handles, $u.Threads, ($u.Private / 1MB), ($u.Working / 1MB))
+            $before = & $counters
+            Start-Sleep -Seconds 30
+            $w = & $woke $before (& $counters)
+            Note ('then in 30 s idle, {0}: {1} context switches in {2} of {3} threads, {4:N0} CPU cycles, {5} I/O operations, {6} page faults' -f $Who, $w.Switches, $w.Busy, $w.Threads, $w.Cycles, $w.Io, $w.Faults)
+            $u
+        }
+        # Waits until a save has changed the settings file and the app has finished the job that saved it.
+        $waitSaved = {
+            param([string]$Was, [int]$Plans)
+            $ok = $null -ne (Wait-Maybe { (& $cfgText) -cne $Was -and (Get-MarkCount $c.Report 'job-plan') -gt $Plans } 15)
+            [void](Wait-Quiet $c.Report 2 20)
+            $ok
+        }
+        # What Windows remembers about its pickers for this program name, as hashes: never what is in it.
+        $readMru = {
+            param([string]$Leaf)
+            $found = New-Object System.Collections.Generic.List[string]
+            $key = $null
+            try {
+                $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\$Leaf", $false)
+                if ($null -ne $key) {
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    foreach ($n in $key.GetValueNames()) {
+                        $v = $key.GetValue($n)
+                        if ($v -isnot [byte[]] -or $v.Length -lt 40 -or $v[38] -ne 0 -or $v[39] -ne 0) { continue }
+                        if ([Text.Encoding]::Unicode.GetString($v, 0, 38) -ine 'tiny-skill-sync.exe') { continue }
+                        $found.Add("$n=" + [BitConverter]::ToString($sha.ComputeHash($v)))
+                    }
+                    $sha.Dispose()
+                }
+            } catch { } finally { if ($null -ne $key) { $key.Close() } }
+            [pscustomobject]@{ Count = $found.Count; Key = (@($found | Sort-Object) -join ';') }
+        }
+        $wCodexRow = $UiId.DestRow + 2
+        $wTeamRow = $UiId.DestRow + 3
+        $wCodexSrc = $UiId.SourceDestRow + 2
+        $wTeamSrc = $UiId.SourceDestRow + 3
+        $focusId = { param([IntPtr]$Window) [TssLive]::IdOf([TssLive]::Focused($Window)) }
+        $openDest = {
+            param([int]$Row, [string]$Name)
+            [void](Wait-Live { (Find-Ui $win $UiPanel.Page $Row) -ne [IntPtr]::Zero } "the row of $Name" 10)
+            Click-Ui $win $UiPanel.Page $Row
+            [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.DestHeading) -ceq $Name } "the page of $Name" 10)
+            Start-Sleep -Milliseconds 300
+        }
+        # Esc on the focused control of a destination's page: true once Settings shows with the keyboard on the row.
+        $escBack = {
+            param([int]$Row)
+            if (-not [TssLive]::Foreground($win)) { return $false }
+            try { Send-FocusedKeys $win ([TssLive]::Focused($win)) '{ESC}' } catch { return $false }
+            $null -ne (Wait-Maybe { $null -eq (Read-Ui $win $UiPanel.Page $UiId.DestHeading) -and (& $focusId $win) -eq $Row } 10)
+        }
+        # Clicks a default switch: true once the settings file changed and the switch shows the new state.
+        $flip = {
+            param([int]$Id, [bool]$On)
+            $was = & $cfgText
+            $plans = Get-MarkCount $c.Report 'job-plan'
+            Click-Ui $win $UiPanel.Page $Id
+            (& $waitSaved $was $plans) -and (Get-Checked $win $UiPanel.Page $Id) -eq $On
+        }
+        $waitDest = { Wait-Live { $d = Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible; if ($d -ne [IntPtr]::Zero) { $d } } 'the custom destination window' 10 }
+        $openEdit = {
+            [void](Wait-Maybe { [TssLive]::IsWindowEnabled($win) } 5)
+            Click-Ui $win $UiPanel.Page $UiId.DestFolders
+            $d = & $waitDest
+            Start-Sleep -Milliseconds 300
+            $d
+        }
+        $destGone = { $null -ne (Wait-Maybe { (Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible) -eq [IntPtr]::Zero } 5) }
+        # A long page makes its controls only near what it shows, so scroll down from the top until the control is made
+        # and wholly in view. True when it is there.
+        $reveal = {
+            param([int]$Id)
+            $pane = [TssLive]::GetDlgItem($win, $UiPanel.Page)
+            $bottom = ([int[]]([TssLive]::Bounds($pane) -split ','))[3]
+            [void][TssLive]::SendMessageW($pane, 0x115, [IntPtr]6, [IntPtr]::Zero) # WM_VSCROLL, SB_TOP
+            for ($i = 0; $i -lt 200; $i++) {
+                $h = Find-Ui $win $UiPanel.Page $Id
+                if ($h -ne [IntPtr]::Zero -and ([int[]]([TssLive]::Bounds($h) -split ','))[3] -le $bottom) { break }
+                [void][TssLive]::SendMessageW($pane, 0x115, [IntPtr]1, [IntPtr]::Zero) # SB_LINEDOWN
+                Start-Sleep -Milliseconds 30
+            }
+            Start-Sleep -Milliseconds 300
+            (Find-Ui $win $UiPanel.Page $Id) -ne [IntPtr]::Zero
+        }
+        # After a failure: cancel a folder picker and close the custom destination window, if either is open.
+        $recover = {
+            try {
+                $p = Find-FolderPicker ([IntPtr]::Zero) $c.Tray.Id
+                if ($p -ne [IntPtr]::Zero) { [void](Close-FolderPicker $p) }
+                $d = Find-LiveWindow $c.Tray.Id $DEST_CLASS -Visible
+                if ($d -ne [IntPtr]::Zero) { [void][TssLive]::PostMessageW($d, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero); [void](& $destGone) }
+            } catch { Note "could not close the destination windows: $($_.Exception.Message)" }
+        }
+
+        $wPart = 'the destination screens from the keyboard'
+        $wReadings = $null
+        try {
+            Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+            & $openDest $wCodexRow 'Codex'
+            [void][TssLive]::Foreground($win)
+            $wKinds = @(for ($k = 0; $k -lt 4; $k++) { [string](Read-Ui $win $UiPanel.Page ($UiId.DestKind + $k)) })
+            Check 'the Codex page offers a default only for Skills, off, and says the other types are not available' (
+                $wKinds[0] -ceq 'Default sync for Skills: Off' -and -not (Get-Checked $win $UiPanel.Page $UiId.DestKind) -and
+                @($wKinds[1..3] | Where-Object { $_ -match 'not available$' }).Count -eq 3) (($wKinds -join ' | ') -replace '[^\x20-\x7E]', '-')
+            $wFolder = [string](Read-Ui $win $UiPanel.Page $UiId.DestFoldersText) -replace '[\s\u200B]', ''
+            Check 'the Codex page names the folder it delivers to' ($wFolder -ieq (('Skills:' + $codex) -replace '[\s\u200B]', '')) $wFolder
+            Check 'opening a destination page puts the keyboard on Back' ((& $focusId $win) -eq $UiId.DestBack) "focus on $(& $focusId $win)"
+            $wShot = Save-Shot $win 'destinations-codex'
+            Test-Painted $wShot $win 'the Codex page' @(@($UiPanel.Page, $UiId.DestBack), @($UiPanel.Page, $UiId.DestHeading), @($UiPanel.Page, $UiId.DestKind))
+            Test-Layout $win 'the Codex page'
+
+            Check 'turning Codex Skills on by default saves at once' (& $flip $UiId.DestKind $true) (Read-Ui $win $UiPanel.Page $UiId.DestKind)
+            $r = Tss $c @('destination', 'codex')
+            Check 'the command line agrees that Codex Skills are on by default' ($r.Code -eq 0 -and $r.Text -match 'Skills: on by default') "exit $($r.Code)"
+            Check 'Esc goes back to Settings with the keyboard on the Codex row' (& $escBack $wCodexRow) "focus on $(& $focusId $win)"
+            & $openDest $wCodexRow 'Codex'
+            Check 'turning it off again saves at once' (& $flip $UiId.DestKind $false) (Read-Ui $win $UiPanel.Page $UiId.DestKind)
+            $r = Tss $c @('destination', 'codex')
+            Check 'the command line agrees that Codex Skills are off by default' ($r.Code -eq 0 -and $r.Text -match 'Skills: off by default') "exit $($r.Code)"
+            Check 'Esc goes back to the Codex row a second time' (& $escBack $wCodexRow) "focus on $(& $focusId $win)"
+
+            & $openDest $wTeamRow 'Team library'
+            $wBase = & $usage
+            $wPidl = & $readMru 'LastVisitedPidlMRU'
+            $wSize = & $readMru 'CIDSizeMRU'
+            $wCfg = & $cfgText
+            $wSame = & $written
+            $wDlg = & $openEdit
+            $wPath = [string](Read-Ui $wDlg $AskPanel $DestId.SkillsPath)
+            $wHead = [string](Read-Ui $wDlg $AskPanel $DestId.Heading)
+            $wOk = [string](Read-Ui $wDlg $AskPanel $DestId.Ok)
+            Check 'Folders... opens the edit window filled in: the name, the Skills folder, its switch on, and Save' (
+                $wHead -ceq 'Edit custom destination' -and (Read-Ui $wDlg $AskPanel $DestId.Name) -ceq 'Team library' -and $wPath -ieq $team -and
+                (Get-Checked $wDlg $AskPanel $DestId.SkillsSwitch) -and $wOk -ceq 'Save') "$wHead / $wPath / $wOk"
+            Check 'the edit window opens with the keyboard in the Name box' ((& $focusId $wDlg) -eq $DestId.Name) "focus on $(& $focusId $wDlg)"
+            $wShot = Save-Shot $wDlg 'destinations-custom-edit'
+            Test-Painted $wShot $wDlg 'the edit window' @(@($AskPanel, $DestId.Name), @($AskPanel, $DestId.SkillsPath), @($AskPanel, $DestId.SkillsSwitch), @($AskPanel, $DestId.Ok))
+            Test-Layout $wDlg 'the edit window'
+            Test-TabOrder $wDlg 'the edit window'
+
+            # Tab from Name must visit what the window draws, in the order it draws it, and come back to Name.
+            $wTabs = @(Get-Layout ([TssLive]::GetDlgItem($wDlg, $AskPanel)) | Where-Object { $_.Tab -and $_.Shown -and $_.On } | ForEach-Object { $_.Id })
+            $wAt = -1
+            for ($k = 0; $k -lt $wTabs.Count; $k++) { if ($wTabs[$k] -eq $DestId.Name) { $wAt = $k; break } }
+            $wOrder = if ($wAt -le 0) { $wTabs } else { @($wTabs[$wAt..($wTabs.Count - 1)]) + @($wTabs[0..($wAt - 1)]) }
+            [void](Focus-WizardControl $wDlg $DestId.Name)
+            $wWalk = New-Object System.Collections.Generic.List[int]
+            $wWalk.Add((& $focusId $wDlg))
+            for ($k = 0; $k -lt 12; $k++) {
+                Send-FocusedKeys $wDlg ([TssLive]::Focused($wDlg)) '{TAB}'
+                Start-Sleep -Milliseconds 80
+                $wId = & $focusId $wDlg
+                if ($wId -eq $DestId.Name) { break }
+                $wWalk.Add($wId)
+            }
+            Check 'Tab goes through the edit window in the order it is drawn and comes back to Name' (($wWalk -join ' ') -ceq ($wOrder -join ' ')) "Tab: $($wWalk -join ' '); drawn: $($wOrder -join ' ')"
+
+            $wWas = & $cfgText
+            Send-WizardKey $wDlg $DestId.SkillsSwitch '{ENTER}'
+            $wFlipped = Wait-Maybe { -not (Get-Checked $wDlg $AskPanel $DestId.SkillsSwitch) } 3
+            Check 'Enter on a switch flips only the switch: the window stays open and nothing is saved' ($null -ne $wFlipped -and [TssLive]::Shown($wDlg) -and (& $cfgText) -ceq $wWas) "shown: $([TssLive]::Shown($wDlg))"
+            Send-WizardKey $wDlg $DestId.SkillsSwitch '{ENTER}'
+            Check 'Enter again turns it back on' ($null -ne (Wait-Maybe { Get-Checked $wDlg $AskPanel $DestId.SkillsSwitch } 3)) ''
+
+            $wReadings = New-Object System.Collections.Generic.List[object]
+            $wClosedAt = Get-Date
+            $wOwned = $true
+            $wApart = 0
+            $wFront = 0
+            $wEnded = 0
+            $wBack = 0
+            $wAfter = New-Object System.Collections.Generic.List[string]
+            $wOpen = $null
+            $wFirst = & $usage
+            $wModsBefore = & $modules
+            for ($k = 0; $k -lt 3; $k++) {
+                Send-WizardKey $wDlg $DestId.SkillsPick '{ENTER}'
+                $wPick = Wait-FolderPicker $wDlg $c.Tray.Id
+                if ($wPick -eq [IntPtr]::Zero) { break }
+                if ([TssLive]::OwnerOf($wPick) -ne $wDlg) { $wOwned = $false }
+                if ([TssLive]::GetForegroundWindow() -eq $wPick) { $wFront++ }
+                $wHelperId = [int][TssLive]::ProcessOf($wPick)
+                $wHelper = $null
+                if ($wHelperId -ne $c.Tray.Id -and @(Get-PickerHelpers $c.Tray.Id) -contains $wHelperId) {
+                    $wApart++
+                    # An open handle keeps the exit code readable once the helper has ended.
+                    try { $wHelper = Get-Process -Id $wHelperId -ErrorAction Stop; [void]$wHelper.Handle } catch { $wHelper = $null }
+                }
+                if ($k -eq 2) {
+                    $wA = & $counters
+                    Start-Sleep -Seconds 3
+                    $wOpen = & $woke $wA (& $counters)
+                }
+                $wClosed = Close-FolderPicker $wPick
+                $wClosedAt = Get-Date
+                if (-not $wClosed) { break }
+                if ($null -ne $wHelper -and $wHelper.WaitForExit(5000) -and $wHelper.ExitCode -eq 1) { $wEnded++ }
+                [void](Wait-Maybe { [TssLive]::IsWindowEnabled($wDlg) -and [TssLive]::Shown($wDlg) } 5)
+                Start-Sleep -Milliseconds 300
+                $wInFront = [TssLive]::GetForegroundWindow() -eq $wDlg
+                $wKeys = & $focusId $wDlg
+                if ($wInFront -and $wKeys -eq $DestId.SkillsPick) { $wBack++ }
+                $wAfter.Add(('{0} in front, keyboard on {1}' -f $(if ($wInFront) { 'edit window' } else { 'another window' }), $wKeys))
+                Start-Sleep -Milliseconds 1200
+                $wReadings.Add((& $usage))
+            }
+            Check 'Enter on Choose folder opens the Windows folder picker over the edit window, and Cancel closes it, three times' ($wReadings.Count -eq 3 -and $wOwned) "$($wReadings.Count) of 3; owned by the edit window: $wOwned"
+            Check 'the picker runs in a helper process the app started, and comes to the front' ($wApart -eq 3 -and $wFront -eq 3) "$wApart of 3 in a helper; $wFront of 3 in front"
+            Check 'each helper ends as soon as its picker is cancelled' ($wEnded -eq 3) "$wEnded of 3 ended within 5 s, reporting a cancel"
+            Check 'after each picker closes, the edit window is in front with the keyboard back on Choose folder' ($wBack -eq 3) ('{0} (Choose folder is {1})' -f ($wAfter -join '; '), $DestId.SkillsPick)
+            if ($null -ne $wOpen) {
+                Note ('while the third picker was open, in 3 s: the app had {0} context switches in {1} of {2} threads and {3:N0} CPU cycles' -f $wOpen.Switches, $wOpen.Busy, $wOpen.Threads, $wOpen.Cycles)
+            }
+            Check 'cancelling the picker changes neither the folder shown nor the settings' ((Read-Ui $wDlg $AskPanel $DestId.SkillsPath) -ceq $wPath -and (& $cfgText) -ceq $wWas) ''
+            if ($wReadings.Count -eq 3) {
+                $wModsAfter = & $modules
+                $wNewMods = @($wModsAfter | Where-Object { $wModsBefore -notcontains $_ })
+                Check "the picker's Windows code never loads into the app" ($wModsAfter -notcontains 'explorerframe.dll') $(if ($wNewMods.Count) { 'loaded meanwhile: ' + ($wNewMods -join ', ') } else { 'nothing new loaded' })
+                $wGrowH = $wReadings[2].Handles - $wFirst.Handles
+                $wGrowT = $wReadings[2].Threads - $wFirst.Threads
+                $wGrowMb = ($wReadings[2].Private - $wFirst.Private) / 1MB
+                Check 'using the picker three times leaves the app as it was' ($wGrowH -le 30 -and $wGrowT -le 1 -and $wGrowMb -le 1) ('{0:+0;-0;0} handles, {1:+0;-0;0} threads, {2:+0.0;-0.0;0.0} MB private, 1.5 s after the third picker closed' -f $wGrowH, $wGrowT, $wGrowMb)
+            }
+
+            Set-UiText (Get-Ui $wDlg $AskPanel $DestId.Name) 'Changed name'
+            Send-WizardKey $wDlg $DestId.Cancel '{ENTER}'
+            Check 'Enter on Cancel closes the window and saves nothing' ((& $destGone) -and (& $cfgText) -ceq $wCfg -and (Read-Ui $win $UiPanel.Page $UiId.DestHeading) -ceq 'Team library') ''
+
+            $wDlg = & $openEdit
+            Set-UiText (Get-Ui $wDlg $AskPanel $DestId.Name) 'Changed name'
+            Send-WizardKey $wDlg $DestId.Name '{ESC}'
+            $wGone = & $destGone
+            Check 'Esc closes the edit window and saves nothing' ($wGone -and (& $cfgText) -ceq $wCfg) ''
+            if (-not $wGone) { & $recover }
+
+            $wDlg = & $openEdit
+            $wWas = & $cfgText
+            $wPlans = Get-MarkCount $c.Report 'job-plan'
+            Set-UiText (Get-Ui $wDlg $AskPanel $DestId.Name) 'Team library 2'
+            Send-WizardKey $wDlg $DestId.Name '{ENTER}'
+            $wGone = & $destGone
+            $wSaved = & $waitSaved $wWas $wPlans
+            $wNamed = Wait-Maybe { (Read-Ui $win $UiPanel.Page $UiId.DestHeading) -ceq 'Team library 2' } 10
+            $r = Tss $c @('destination', $teamId)
+            Check 'Enter in the Name box saves a new name, shown on the page and by the command line' ($wGone -and $wSaved -and $null -ne $wNamed -and $r.Text -match "(?m)^Team library 2 \[$teamId\]\s*$") "page: $(Read-Ui $win $UiPanel.Page $UiId.DestHeading)"
+
+            $wDlg = & $openEdit
+            $wWas = & $cfgText
+            $wPlans = Get-MarkCount $c.Report 'job-plan'
+            Set-UiText (Get-Ui $wDlg $AskPanel $DestId.Name) 'Team library'
+            Click-Ui $wDlg $AskPanel $DestId.Ok
+            $wGone = & $destGone
+            $wSaved = & $waitSaved $wWas $wPlans
+            $wNow = & $cfgText
+            $wHow = if ($wNow -ceq $wCfg) { 'byte for byte' } else {
+                try { if (($wNow | ConvertFrom-Json | ConvertTo-Json -Depth 30 -Compress) -ceq ($wCfg | ConvertFrom-Json | ConvertTo-Json -Depth 30 -Compress)) { 'the same settings, written differently' } else { '' } } catch { '' }
+            }
+            Check 'renaming it back restores the settings' ($wGone -and $wSaved -and $wHow) $(if ($wHow) { $wHow } else { 'the settings differ' })
+            Check 'none of this copied anything into a folder' ((((& $written) -split '\|', 2)[1]) -eq (($wSame -split '\|', 2)[1])) ''
+
+            $wLeft = 30 - ((Get-Date) - $wClosedAt).TotalSeconds
+            if ($wLeft -gt 0) { Start-Sleep -Milliseconds ([int]($wLeft * 1000)) }
+            $wLate = & $usage
+            Note ('the app before the picker, then 30 s after it last closed: {0} -> {1} handles, {2} -> {3} threads, {4:N1} -> {5:N1} MB private' -f $wBase.Handles, $wLate.Handles, $wBase.Threads, $wLate.Threads, ($wBase.Private / 1MB), ($wLate.Private / 1MB))
+            $wPidl2 = & $readMru 'LastVisitedPidlMRU'
+            $wSize2 = & $readMru 'CIDSizeMRU'
+            Check "cancelling the picker left Windows' last chosen folder for this program unchanged" ($wPidl2.Key -ceq $wPidl.Key) "$($wPidl.Count) -> $($wPidl2.Count) entries"
+            Note ("Windows' remembered picker size for this program: {0} ({1} -> {2} entries)" -f $(if ($wSize2.Key -ceq $wSize.Key) { 'unchanged' } else { 'changed' }), $wSize.Count, $wSize2.Count)
+            Check 'Esc from the Team library page goes back to its row' (& $escBack $wTeamRow) "focus on $(& $focusId $win)"
+        } catch {
+            Check "$wPart ran to the end" $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            & $recover
+        }
         Close-Window $c.Tray
+        $wOpenedIdle = $null
+        if ($wReadings.Count -gt 0) { $wOpenedIdle = & $closedUsage 'the app that opened the folder picker' }
+
+        # ---- Quit from the tray while the folder picker is open: the picker closes, its helper ends, the app quits and
+        # nothing is saved.
+        $wPart = 'Quit while the folder picker is open'
+        try {
+            $win = Open-Window $c.Tray
+            Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+            & $openDest $wTeamRow 'Team library'
+            $wCfg = & $cfgText
+            $wDlg = & $openEdit
+            Send-WizardKey $wDlg $DestId.SkillsPick '{ENTER}'
+            $wPick = Wait-FolderPicker $wDlg $c.Tray.Id
+            if ($wPick -eq [IntPtr]::Zero) { throw 'the folder picker did not show' }
+            $wHelper = Get-Process -Id ([int][TssLive]::ProcessOf($wPick))
+            [void]$wHelper.Handle
+            Send-LiveCommand $c.Tray $CMD_QUIT
+            $wQuit = $c.Tray.WaitForExit(10000)
+            $wHelperGone = $wHelper.WaitForExit(5000)
+            Check 'Quit while the picker is open closes the picker, ends its helper and quits, saving nothing' (
+                $wQuit -and $wHelperGone -and -not [TssLive]::IsWindow($wPick) -and (& $cfgText) -ceq $wCfg) "app quit: $wQuit; helper ended: $wHelperGone"
+        } catch {
+            Check "$wPart ran to the end" $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            & $recover
+        }
         Stop-LiveTray $c.Tray
         $c.Tray = $null
+
+        # Put back what the keyboard checks changed, in case they stopped half way.
+        $r = Tss $c @('destination', 'codex', 'default', 'skills=default')
+        Check 'Codex Skills go back to the built-in default (off)' ($r.Code -eq 0) "exit $($r.Code)"
+        $r = Tss $c @('destination', $teamId)
+        if ($r.Text -notmatch "(?m)^Team library \[$teamId\]") { [void](Tss $c @('destination', $teamId, 'rename', 'Team library')) }
 
         Start-Installed $c
         foreach ($d in @(@{ Name = 'Claude Code'; Dir = $claude }, @{ Name = 'Team library'; Dir = $team })) {
@@ -4512,6 +4888,114 @@ function Test-Destinations {
         }
         Check 'Codex is off by default and received nothing' ((Get-Entries $codex) -eq '') (Get-Entries $codex)
         Check 'no work folder or record lands inside a destination folder' ((Get-Entries $claude) -eq 'alpha,beta,gamma' -and (Get-Entries $team) -eq 'alpha,beta,gamma') "claude: $(Get-Entries $claude); team: $(Get-Entries $team)"
+
+        # ---- A destination switch pressed while a check runs is refused: the switch stays off and nothing is saved.
+        $wPart = 'a destination switch during a check'
+        $wCfg = $null
+        try {
+            $win = Open-Window $c.Tray
+            Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+            & $openDest $wCodexRow 'Codex'
+            [void](Wait-Quiet $c.Report 3 60)
+            $wCfg = & $cfgText
+            $wChecks = Get-MarkCount $c.Report 'job-check'
+            $wHeroBefore = Read-Hero $win
+            $wSwitch = Get-Ui $win $UiPanel.Page $UiId.DestKind
+            # The tray and the window share one thread, which takes posted messages in order: the check is queued
+            # before the click arrives.
+            Send-LiveCommand $c.Tray $CMD_CHECK
+            [void][TssLive]::PostMessageW($wSwitch, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 400
+            $wHero = Read-Hero $win
+            $wOnDuring = Get-Checked $win $UiPanel.Page $UiId.DestKind
+            $wEnabled = [TssLive]::IsWindowEnabled((Find-Ui $win $UiPanel.Page $UiId.DestKind))
+            [void](Save-Shot $win 'destinations-refused-during-check')
+            [void](Wait-Live { (Get-MarkCount $c.Report 'job-check') -gt $wChecks } 'the check to finish' 120)
+            [void](Wait-Quiet $c.Report 3 60)
+            $wAsk = Find-Ask $c.Tray
+            if ($wAsk -ne [IntPtr]::Zero) {
+                Note "a question showed after the refused switch: $(Read-Panel $wAsk $AskPanel)"
+                [void][TssLive]::PostMessageW($wAsk, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            }
+            $wOnAfter = Get-Checked $win $UiPanel.Page $UiId.DestKind
+            $r = Tss $c @('destination', 'codex')
+            Check 'a destination switch pressed while a check runs is refused: it stays off and nothing is saved' (
+                -not $wOnDuring -and -not $wOnAfter -and (& $cfgText) -ceq $wCfg -and $r.Text -match 'Skills: off by default') "during: $wOnDuring; after: $wOnAfter"
+            Note (("during the check the switch was {0}; the heading read '{1} / {2}' (before: '{3} / {4}')" -f $(if ($wEnabled) { 'enabled' } else { 'disabled' }), $wHero.Title, $wHero.Sub, $wHeroBefore.Title, $wHeroBefore.Sub) -replace '[^\x20-\x7E]', '-')
+        } catch {
+            Check "$wPart ran to the end" $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+        }
+        if ($null -eq $wCfg -or (& $cfgText) -cne $wCfg) {
+            $r = Tss $c @('destination', 'codex', 'default', 'skills=default')
+            Check 'Codex Skills go back to the built-in default after the check' ($r.Code -eq 0) "exit $($r.Code)"
+        }
+
+        # ---- The destination screens in the smallest window the app allows (640 by 480): the Codex page, the
+        # Destinations list in Settings and a source's Destinations card, each drawn whole with nothing over anything.
+        $wPart = 'the destination screens in the smallest window'
+        $wWide = $null
+        try {
+            $win = Open-Window $c.Tray
+            if ((Read-Ui $win $UiPanel.Page $UiId.DestHeading) -cne 'Codex') {
+                Click-Ui $win $UiPanel.Nav $UiId.NavSettings
+                & $openDest $wCodexRow 'Codex'
+            }
+            $wDpi = [int][TssLive]::GetDpiForWindow($win)
+            if ($wDpi -le 0) { throw "the window's DPI is $wDpi" }
+            $wWide = [TssLive]::Bounds($win)
+            $wB = [int[]]($wWide -split ',')
+            $wC = [int[]](([TssLive]::Client($win)) -split ',')
+            $wW = [int](640 * $wDpi / 96)
+            $wH = [int](480 * $wDpi / 96)
+            [void][TssLive]::SetWindowPos($win, [IntPtr]::Zero, 0, 0, $wW + ($wB[2] - $wB[0] - $wC[0]), $wH + ($wB[3] - $wB[1] - $wC[1]), 0x16)
+            [void][TssLive]::PostMessageW($win, $WM_EXITSIZEMOVE, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 600
+            $wNow = [int[]](([TssLive]::Client($win)) -split ',')
+            Check 'the window goes down to its smallest size, 640 by 480' ([math]::Abs($wNow[0] - $wW) -le 1 -and [math]::Abs($wNow[1] - $wH) -le 1) ('client {0} x {1} px, expected {2} x {3} px at {4} DPI ({5}%)' -f $wNow[0], $wNow[1], $wW, $wH, $wDpi, ([int]($wDpi * 100 / 96)))
+            $wShot = Save-Shot $win 'destinations-codex-narrow'
+            Test-Painted $wShot $win 'the Codex page in the smallest window' @(@($UiPanel.Page, $UiId.DestBack), @($UiPanel.Page, $UiId.DestHeading), @($UiPanel.Page, $UiId.DestKind))
+            Test-Layout $win 'the Codex page in the smallest window'
+            if (& $reveal $UiId.DestFoldersText) {
+                $wShot = Save-Shot $win 'destinations-codex-narrow-folder'
+                Test-Painted $wShot $win 'the Codex folder line in the smallest window' @(, @($UiPanel.Page, $UiId.DestFoldersText))
+            } else { Check 'the Codex page in the smallest window shows its folder line' $false '' }
+            Check 'Esc from the Codex page in the smallest window goes back to its row' (& $escBack $wCodexRow) "focus on $(& $focusId $win)"
+            if (& $reveal $wTeamRow) {
+                $wShot = Save-Shot $win 'destinations-settings-narrow'
+                Test-Painted $wShot $win 'the Destinations list in the smallest window' @(, @($UiPanel.Page, $wTeamRow))
+                Test-Layout $win 'Settings in the smallest window'
+            } else { Check 'Settings in the smallest window shows the Team library row' $false '' }
+            Open-Repo $win 0
+            Expand-SourceSections $win
+            if (& $reveal $wTeamSrc) {
+                $wShot = Save-Shot $win 'destinations-source-card-narrow'
+                Test-Painted $wShot $win "a source's Destinations card in the smallest window" @(@($UiPanel.Page, $wCodexSrc), @($UiPanel.Page, $wTeamSrc))
+                Test-Layout $win "a source's page in the smallest window"
+            } else { Check "a source's page in the smallest window shows its Destinations card" $false '' }
+        } catch {
+            Check "$wPart ran to the end" $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+        } finally {
+            if ($wWide) {
+                $wB = [int[]]($wWide -split ',')
+                [void][TssLive]::SetWindowPos($win, [IntPtr]::Zero, 0, 0, $wB[2] - $wB[0], $wB[3] - $wB[1], 0x16)
+                [void][TssLive]::PostMessageW($win, $WM_EXITSIZEMOVE, [IntPtr]::Zero, [IntPtr]::Zero)
+                $wBack = Wait-Maybe {
+                    $now = [int]((([TssLive]::Client($win)) -split ',')[0])
+                    $saved = (Read-WindowSizeFile $c) -split ' '
+                    if ([TssLive]::Bounds($win) -eq $wWide -and [math]::Abs([int]$saved[0] - [math]::Floor($now * 96 / $wDpi)) -le 1) { $true }
+                } 5
+                Check 'the window goes back to its size after the smallest-window pictures, and saves it' ($null -ne $wBack) "window $([TssLive]::Bounds($win)), was $wWide; window.txt: $(Read-WindowSizeFile $c)"
+            }
+            Close-Window $c.Tray
+        }
+        $wNeverIdle = & $closedUsage 'an app that never opened the folder picker'
+        if ($null -ne $wOpenedIdle -and $null -ne $wNeverIdle) {
+            $wDiffH = $wOpenedIdle.Handles - $wNeverIdle.Handles
+            $wDiffT = $wOpenedIdle.Threads - $wNeverIdle.Threads
+            $wDiffMb = ($wOpenedIdle.Private - $wNeverIdle.Private) / 1MB
+            Check 'an app that used the folder picker settles like one that never did' ($wDiffH -le 60 -and $wDiffT -le 3 -and $wDiffMb -le 1.5) (
+                '{0:+0;-0;0} handles, {1:+0;-0;0} threads, {2:+0.0;-0.0;0.0} MB private, 40 s after the window closed' -f $wDiffH, $wDiffT, $wDiffMb)
+        }
 
         $r = Tss $c @('source', $c.Id, 'destination', 'codex', 'skills=on')
         Check 'one source can turn Codex on for itself' ($r.Code -eq 0) ''
@@ -4547,13 +5031,13 @@ function Test-Destinations {
         $texts = @($alphaRow.Buttons | ForEach-Object { $_.Text })
         $alphaCount = @(Read-Skills $win | Where-Object { $_.Name -eq 'alpha' }).Count
         # A grouped row's choices name the copy they act on, as the comparison page does.
-        Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Use GitHub for Codex' -and $texts -contains 'Keep Codex copy') "$($alphaRow.Tag) / $($texts -join ', ')"
+        Check 'the source page lists alpha once, names the Codex copy, and offers its choices' ($null -ne $alphaRow -and $alphaCount -eq 1 -and $texts -contains 'Show changes' -and $texts -contains 'Use GitHub for Codex' -and $texts -contains 'Keep Codex copy') ("$($alphaRow.Tag) / $($texts -join ', ')" -replace '[^\x20-\x7E]', '-')
         # The row has one line per copy ("Codex: edited on this PC ..."): only the Codex one may say it needs you.
         $lines = @("$($alphaRow.Detail)" -split '\r?\n')
         $copyLine = @{}
         foreach ($n in 'Copilot', 'Claude Code', 'Codex', 'Team library') { $copyLine[$n] = @($lines | Where-Object { $_ -match ('^' + [regex]::Escape($n) + '( \(Custom\))?: ') }) -join ' ' }
         $fine = @('Copilot', 'Claude Code', 'Team library' | Where-Object { $copyLine[$_] -and $copyLine[$_] -notmatch 'edited|held|attention|missing' }).Count -eq 3
-        Check 'the alpha row marks only its Codex copy; Copilot, Claude Code and Team library read as fine' ($copyLine['Codex'] -match 'edited|held' -and $fine) ($lines -join ' | ')
+        Check 'the alpha row marks only its Codex copy; Copilot, Claude Code and Team library read as fine' ($copyLine['Codex'] -match 'edited|held' -and $fine) (($lines -join ' | ') -replace '[^\x20-\x7E]', '-')
         $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Sub -match 'Codex') { $h } } 10
         Check 'the window heading names the Codex copy and says the other destinations are up to date' ($hero.Sub -match 'Codex: alpha was edited locally' -and $hero.Sub -match 'other destinations are up to date') "$($hero.Title) / $($hero.Sub)"
         [void](Save-Shot $win 'destinations-held')
@@ -4562,7 +5046,7 @@ function Test-Destinations {
             $head = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t -match 'Keep Codex copy') { $t } } 15
             $crumb = [string][char]0x203A
             $named = $head -match [regex]::Escape("Skills $crumb alpha $crumb Codex") -and $head -match 'Comparing GitHub with your Codex copy' -and $head -match 'Use GitHub for Codex'
-            Check 'Show changes compares only the Codex copy and names Codex in both choices' $named $head
+            Check 'Show changes compares only the Codex copy and names Codex in both choices' $named ("$head" -replace '[^\x20-\x7E]', '-')
             [void](Save-Shot $win 'destinations-compare')
             Send-Key (Get-Ui $win $UiPanel.Head $UiId.Back) $VK_ESCAPE
         }

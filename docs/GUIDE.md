@@ -2,17 +2,16 @@
 
 [Back to the short introduction](../README.md)
 
-A tiny Windows tray app that keeps your user-level Copilot skills, agents, modular instructions and GitHub Copilot CLI
-plugins in sync with GitHub.
+A tiny Windows tray app that keeps skills in sync with GitHub across Copilot, Claude Code, Codex and custom folders. Copilot and custom folders also take agents and modular instructions, and Copilot installs GitHub Copilot CLI plugins.
 
 You give it a GitHub location: a repository, a branch, or a folder in one. It finds the skills, agents, instruction
-files and plugins there, installs them into your Copilot folders, checks GitHub on a schedule, and installs, updates
+files and plugins there, installs compatible types into your selected destinations, checks GitHub on a schedule, and installs, updates
 and removes them as they change upstream. It adopts an
 existing copy only after proving it matches upstream history, and never overwrites or deletes an edited skill without
 your choice. It removes from your PC only
 what came from GitHub and was later removed there; files you add are yours, and the app does not even show them.
 
-- **Small and quiet.** The tray app is about 1.8 MiB, with no runtime to install. In benchmarks, its icon appeared in
+- **Small and quiet.** The tray app is about 2.0 MiB, with no runtime to install. In benchmarks, its icon appeared in
   7.8 ms (median). While idle, its working set after trimming was 0.2 MiB (Task Manager showed 0.1 MiB), with no CPU,
   disk or network activity.
 - **Starts with Windows, without slowing it down.** Turn on **Start with Windows** (the app offers it when you add your
@@ -121,6 +120,46 @@ allows the same current-or-historical adoption checks.
    If a source attempt is rejected (for example, because it is already set up), the next **Add source** attempt
    keeps the address you entered. Esc does not cancel a save already in progress. The app also asks whether to
    start with Windows.
+
+### Destinations
+
+Open **Settings > Destinations** to choose where sources go by default. Each destination has its own row; open it to see its supported types and settings. Existing Copilot installations keep their locations and choices when you upgrade. Claude Code, Codex and new custom destinations are opt-in.
+
+| Destination | Supported content | Default user-level skills folder |
+| --- | --- | --- |
+| Copilot | Skills, agents, instructions and explicitly approved CLI plugins | `%USERPROFILE%\.copilot\skills` |
+| Claude Code | Skills | `%USERPROFILE%\.claude\skills` |
+| Codex | Skills | `%USERPROFILE%\.agents\skills` |
+| Custom folder | Compatible files copied without conversion; no plugin installer | The folder you choose |
+
+These are delivery formats, not a promise that every skill's instructions work with every assistant. A skill can depend on a particular tool or assistant feature. Copilot's loose agent and instruction files are not automatically Claude Code or Codex configuration files; unavailable types cannot be enabled. The built-in skills locations follow the [Claude Code documentation](https://code.claude.com/docs/en/skills) and [Codex documentation](https://developers.openai.com/codex/skills/).
+
+**Add a custom destination** opens a pop-up. Enter a name, then choose folders for the compatible content types. **Choose folder...** selects an empty setting; **...** changes an existing folder choice. Creating the destination alone does not install files. Different destinations must use separate, non-overlapping folders. The app checks that after the pop-up has closed: a folder that overlaps another destination's is not saved, and the window's status line says *Settings could not be saved* and why; choose another folder with **Folders…**.
+
+A destination that can't be used says why on the second line of its row, for example *The Skills folder overlaps the Copilot skills folder.* If you open Settings while a check is running, that line appears once the check has finished.
+Turning a destination on, in Settings or for one source, checks the sources that now reach it right away, so their items arrive without waiting for the next scheduled check. Adding, renaming or removing a destination, moving its folder or turning it off checks nothing.
+
+While the Windows folder picker is open, Task Manager shows a second `tiny-skill-sync.exe`. The picker runs in a short-lived copy of the app, so what Windows loads for it doesn't stay in the tray app after it closes.
+
+Destination choices, like other settings, can't be changed while a check is queued or running: a switch you press then stays as it was and nothing is saved. The heading says **Checking for updates…** while a check runs; try again when it has finished.
+
+#### Change destinations for one source
+
+The add-source preview shows the destinations and what each would receive. Each supported type can follow Settings, be **On**, or be **Off** for this source only. For example, if Codex skills are off in Settings, choosing **On** here sends this source's skills to Codex without enabling other sources there. Resetting that choice follows Settings again.
+
+Previewing or cancelling does not install anything. Review the choices before adding the source. A saved source keeps its own choices; changing a default affects the choices that still follow Settings.
+
+#### When only one copy needs you
+
+A skill is listed once, with one line for each destination's copy, such as **Copilot: Up to date** and **Codex: Edited on this PC · update held**. If you edit only its Codex copy, Copilot and Claude Code can still receive an upstream update while Codex waits, and the window's heading says so: *Codex: alpha was edited locally. The other destinations are up to date.*
+
+Open the skill to see the choices for the copy that needs you. They say which copy they affect; when several copies need you, choose one under **Copy to repair** first.
+
+- **Show changes** compares only that copy with GitHub.
+- **Keep Codex copy** leaves that copy yours and stops managing it; the other copies stay in sync.
+- **Use GitHub for Codex** replaces only that copy, preserving the replaced files as a backup.
+
+The Copilot copy's choices keep their usual names, **Keep my version** and **Use the GitHub version**. **Open folder** and **Copy path** use the chosen copy's folder. If the compared files or the destination's folder change, compare again before deciding. Turning off a destination, removing its configuration or choosing a different folder does not prove that GitHub removed anything and does not delete the previous copies.
 
 ### Updating the app
 
@@ -666,18 +705,25 @@ also use the token to retry release details after an anonymous rate limit; app u
 ```text
 tss status                                   what is installed and what needs attention (no network)
 tss update status                            app versions and preferences (not a skill check)
-tss check [REPO] [--dry-run] [--full-listing] [--delete-all]   check GitHub now and apply what is safe
+tss check [REPO] [--dry-run] [--full-listing] [--delete-all [--destination ID]]   check GitHub now and apply what is safe
 tss add LOCATION [--preview] [--approve-plugins] [--every 6h] [--use-token] [--yes]
 tss source REPO                              one source's types and folder rules
 tss source REPO types skills=on|off|default [agents=...] [instructions=...] [plugins=...]
 tss source REPO ignore add|allow|remove FOLDER
 tss source REPO repo-items on|off|default
+tss source REPO destination DEST skills=on|off|default [agents=...] [instructions=...]
 tss settings                                 the defaults every source follows
 tss settings types skills=on|off [agents=on|off] [...]
 tss settings ignore add|remove FOLDER
 tss settings repo-items on|off
+tss destination [ID]                         where items go besides Copilot, and their defaults
+tss destination ID default skills=on|off|default [agents=...] [instructions=...]
+tss destination add NAME [--skills DIR] [--agents DIR] [--instructions DIR]
+tss destination ID folder skills|agents|instructions DIR|none
+tss destination ID rename NAME
+tss destination remove ID
 tss remove REPO [--delete-skills] [--uninstall-plugins]
-tss resolve REPO ITEM replace|restore|keep|leave|manage|pause|resume
+tss resolve REPO ITEM replace|restore|keep|leave|manage|pause|resume [--destination ID]
 tss resolve REPO PLUGIN approve [PUBLISHER]
 tss resolve REPO PLUGIN reinstall|uninstall|forget
 tss token [status|set|clear]                 gh auth token | tss token set
@@ -693,6 +739,23 @@ When a type that has items installed suddenly lists none, its removals wait for 
 confirms them for that one type only, using the type ID that `tss status` shows; the source ID (or `owner/repo`)
 confirms only its skills, and confirms nothing for a source that does not sync skills.
 `--full-listing` reads the whole listing again even when GitHub says nothing changed.
+
+`tss destination` lists the [destinations](#destinations): `copilot`, `claude` (Claude Code), `codex` (Codex), and
+`custom-1`, `custom-2` and so on for the folders you add. A custom destination's ID is never reused. Copilot follows the
+type switches in `tss settings` and `tss source REPO types`. For the others, `default` sets what every source sends
+there, and `tss source REPO destination DEST` overrides that for one source (`default` follows the destination's
+default again). Each type's folder is listed, and a destination that can't be used gets a `Problem:` line saying why,
+for example a folder that overlaps another destination's. `add` and `folder` are refused, with nothing saved, when they
+would cause such a problem. Adding, renaming or removing a destination, or changing its folder, deletes nothing.
+These commands only save; the next check delivers.
+
+`tss status` and `tss check` show each other destination's copy in its own section, whose heading ends like
+`in Codex [codex]: Needs attention (1)`. Its rows name the destination after the item, as in
+`! alpha (Codex): Update held: edited locally`, and the commands they suggest include `--destination`. Settle one
+copy with `tss resolve REPO ITEM ACTION --destination ID`; without `--destination`, the Copilot copy is settled.
+A destination that does not receive that source's type is refused, and the message names the ones that do.
+An empty listing is confirmed for each destination on its own: plain `--delete-all` confirms only the Copilot copy, and
+`tss check REPO --delete-all --destination ID` confirms that destination's.
 
 `tss add` takes the same locations as the window (see [A source is a location](#a-source-is-a-location)); there is no
 `--type`. It shows the same preview, then asks you to type `yes`. When its input is not a terminal it refuses unless
@@ -904,9 +967,12 @@ updating and removing a skill, taking over a folder of yours, and **Show changes
 
 ## Measured cost
 
-The tray measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and **1.81 MiB (1,901,568 bytes)** with it,
-an increase of 119,808 bytes (117 KiB). The tray budget is 1.90 MiB or less. The command line went from
-1.42 MiB (1,486,848 bytes) to **1.44 MiB (1,515,008 bytes)**. An earlier mixed-sources tray build measured
+The tray measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and 1.81 MiB (1,901,568 bytes) with it,
+an increase of 119,808 bytes (117 KiB). Destinations (Claude Code, Codex and custom folders) took it to
+2,092,032 bytes, a further 190,464 bytes (186 KiB), and moving the folder picker into a separate copy of the app took it
+to **2,095,616 bytes**. The tray budget is 2.00 MiB (2,097,152 bytes) or less. The
+command line went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in and to
+**1.57 MiB (1,647,616 bytes)** with destinations. An earlier mixed-sources tray build measured
 1,711,104 bytes (1.63 MiB).
 
 In three runs on the public fixture (three skills, five files), the tray icon appeared in 7.8 ms median in every
@@ -936,7 +1002,7 @@ historical adoption; the larger install is an earlier baseline.
 | Window open: working set | 13.6 MiB | 14.4 MiB | 40 MiB |
 | Window closed: working set (trimmed) | 1.5 MiB | 1.5 MiB | 2 MiB |
 | Unchanged check: CPU, file reads and writes | 0 ms, 0, 0 | 16 ms, 0, 0 | 50 ms, 0 |
-| Exe size | 1,057,280 bytes (1.01 MiB) | 0.93 MiB | 1.90 MiB or less |
+| Exe size | 1,057,280 bytes (1.01 MiB) | 0.93 MiB | 2.00 MiB or less |
 
 Every budget row passed in those earlier runs. The 442-file startup check took 48.2 microseconds per file; an unchanged poll took 438 ms
 wall time and changed no files. The eight-candidate historical quick slice took 11.4 seconds in the live fixture
@@ -957,6 +1023,18 @@ Before the second trim, a closed window left the working set at 1.5 MiB, because
 hundred milliseconds after the first trim. For that half second the working set is still about 1.4 MiB, and while the
 window is open or a check is running the app does not trim at all. Private bytes are what the app has asked Windows
 for; almost none of it is in RAM once trimmed.
+
+**The folder picker.** Windows' folder picker loads code that stays loaded after it closes, so the app shows it from a
+short-lived copy of itself. In the live test (`scripts\dev.ps1 e2e -Only destinations`), which opens and cancels the
+picker three times, starting from 392 handles, 9 threads and about 6.6 MB of private memory:
+
+| Measure | Picker shown by the tray (before) | Picker in a separate copy (now) | Never opened |
+| --- | --- | --- | --- |
+| 30 s after the third picker closed: handles, threads, private memory | 795, 13, 15.0 MB | 389, 6, 6.6 MB | |
+| 40 s after the window closed | 796, 13, 12.6 MB | 389, 6, 4.1 MB | 396, 6, 4.3 MB |
+| The next 30 idle seconds: wake-ups, CPU cycles, page faults | 13, 10.0 million, 830 | 9, 3.5 million, 323 | 8, 0.7 million, 0 |
+
+While a picker was open, the app woke once in 3 seconds.
 
 The exe is built for size: in the earlier comparison, building for speed made the 0.89 MiB exe 1.01 MiB,
 and hashed files about 13% faster (384 instead of 339 MB/s). A list of 463 skills opens almost as fast
@@ -1041,7 +1119,7 @@ read or written between checks. Changes reached disk after 120, 60 and 305 s. No
   64 MiB or a skill with more than 10,000 files is refused. There is no limit on what all the installed skills add up
   to.
 - The window opens at 980 by 680 at 100% scale (smaller if the screen has less room) and can be made as small as 640
-  by 480. It has been tried only at 100% scale.
+  by 480. It and its pop-up windows have been tried only at 100% scale.
 - The window's controls are drawn by the app. Section text names the heading, count and expanded/collapsed state,
   and whether a collapsed type needs your attention;
   section controls can be opened with Enter or Space. Most custom-drawn controls do not tell a screen reader what

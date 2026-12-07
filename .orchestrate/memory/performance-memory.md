@@ -256,3 +256,6 @@
   reload changed cfg (or moved). Still re-listed on each Settings/Destination navigation (window.rs:765) and `judge` still
   parses Copilot's state.json from disk (roots.rs:284), separate from the engine cache. `App::destination_list` clones the
   cached list per snapshot (window update only).
+- Bench regression (2026-12-07): listing at App::new AND again after the first settings load (default cfg != loaded) put
+  two `judge` runs on the start path: job-startup median 7.5 -> 15.9 ms (budget 10), sign-in read 573 -> 5,002 bytes.
+  Fixed: `destinations_wanted` starts false and a reload re-lists only when `App.destinations` is Some (a list exists).

@@ -9,9 +9,9 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DefWindowProcW, DestroyWindow, GetDlgCtrlID, GetDlgItem, HC_ACTION, IsChild, IsWindow, MSG, PM_REMOVE, PostMessageW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_GETMESSAGE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 
 use super::control::{self, BN_CLICKED};
@@ -31,6 +31,7 @@ struct State {
     editor: Editor,
     saved: Option<Form>,
     quit_tray: Option<HWND>,
+    focus: i32,
 }
 
 thread_local! {
@@ -63,7 +64,7 @@ pub(super) fn run(owner: HWND, request: Request) -> Outcome {
         unsafe { DestroyWindow(hwnd) };
         return Outcome::Cancelled;
     }
-    STATE.with(|slot| *slot.borrow_mut() = Some(State { hwnd, panel, editor, saved: None, quit_tray: None }));
+    STATE.with(|slot| *slot.borrow_mut() = Some(State { hwnd, panel, editor, saved: None, quit_tray: None, focus: id::NAME }));
     dialogs::set_active(hwnd);
     draw(hwnd);
     let name = control::child(panel, id::NAME);
@@ -130,7 +131,7 @@ fn enter_command(focused_id: Option<i32>) -> Option<i32> {
     dialogs::default_enter_from(focused_id, &[id::NAME]).then_some(id::OK)
 }
 
-// Buttons and switches handle their own Enter. The native folder picker's window is not a child of this frame.
+// Buttons and switches handle their own Enter. The folder picker runs in its own process.
 unsafe extern "system" fn default_enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wp == PM_REMOVE as usize {
         let msg = unsafe { &mut *(lp as *mut MSG) };
@@ -178,10 +179,31 @@ fn cancel(hwnd: HWND) {
 
 fn pick(hwnd: HWND, row: usize) {
     let Some((pick, title)) = state(hwnd, |s| (s.saved.is_none() && s.editor.editable()).then(|| s.editor.begin_pick(row)).flatten()).flatten() else { return };
-    let outcome = folder_pick::choose_while(hwnd, &title, || state(hwnd, |s| s.editor.wants_pick(pick)).unwrap_or(false));
+    let outcome = folder_pick::choose(hwnd, &title, |done| {
+        shell::pump(Some(done));
+    });
     if state(hwnd, |s| s.editor.complete_pick(pick, outcome)).unwrap_or(false) {
         draw(hwnd);
     }
+}
+
+/// Like a dialog box, gives the keyboard back to the control that had it (such as Choose folder once the folder picker
+/// has closed) instead of to the window itself, where Enter saves.
+fn activate(hwnd: HWND, active: bool) -> bool {
+    if !active {
+        let focus = unsafe { GetFocus() };
+        if !focus.is_null() && unsafe { IsChild(hwnd, focus) } != 0 {
+            let focus = unsafe { GetDlgCtrlID(focus) };
+            state(hwnd, |s| s.focus = focus);
+        }
+        return false;
+    }
+    let control = state(hwnd, |s| unsafe { GetDlgItem(s.panel, s.focus) }).unwrap_or(null_mut());
+    if control.is_null() || unsafe { IsWindowEnabled(control) } == 0 {
+        return false;
+    }
+    unsafe { SetFocus(control) };
+    true
 }
 
 fn command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
@@ -230,6 +252,7 @@ fn command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
         WM_COMMAND => command(hwnd, wp, lp),
+        WM_ACTIVATE if activate(hwnd, (wp & 0xFFFF) as u32 != WA_INACTIVE) => {}
         WM_CLOSE | WM_DESTROY => cancel(hwnd),
         WM_ERASEBKGND => return 1,
         WM_SIZE => dialogs::fit_panel(hwnd),
@@ -266,5 +289,28 @@ mod tests {
         for focused in [id::CANCEL, picker, switch, id::OK] {
             assert_eq!(enter_command(Some(focused)), None, "control {focused} handles Enter itself");
         }
+    }
+
+    #[test]
+    fn coming_back_to_the_window_gives_the_keyboard_to_the_control_that_had_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WA_ACTIVE};
+
+        // Such as Choose folder once the folder picker has closed, not the window itself, where Enter saves.
+        let (hwnd, panel) = dialogs::make_frame(null_mut(), CLASS, Some(window_proc), 400).expect("the window");
+        let request = Request { mode: Mode::Add, initial: Form::default(), existing_names: Vec::new(), error: None };
+        STATE.with(|slot| *slot.borrow_mut() = Some(State { hwnd, panel, editor: Editor::new(request), saved: None, quit_tray: None, focus: id::NAME }));
+        draw(hwnd);
+        let choose = control::child(panel, id::row(0)[2]);
+        assert!(!choose.is_null());
+        unsafe {
+            SetFocus(choose);
+            SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as WPARAM, 0);
+            SetFocus(hwnd);
+            SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
+        }
+        let focus = unsafe { GetFocus() };
+        STATE.with(|slot| slot.borrow_mut().take());
+        unsafe { DestroyWindow(hwnd) };
+        assert_eq!(focus, choose, "the window itself is {hwnd:?}");
     }
 }

@@ -535,6 +535,44 @@ public static class TssLive {
         if (!GetExitCodeProcess(process, out code)) return -1;
         return code;
     }
+
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr lparam);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+
+    static string ClassOf(IntPtr hwnd) {
+        StringBuilder sb = new StringBuilder(256);
+        GetClassNameW(hwnd, sb, 256);
+        return sb.ToString();
+    }
+
+    public static IntPtr OwnerOf(IntPtr hwnd) { return GetWindow(hwnd, 4); }
+    public static int IdOf(IntPtr hwnd) { return GetDlgCtrlID(hwnd); }
+    public static uint ProcessOf(IntPtr hwnd) { uint pid; GetWindowThreadProcessId(hwnd, out pid); return pid; }
+
+    // The visible top-level windows of this class that the window owns, such as a Windows dialog it opened.
+    public static IntPtr[] Owned(IntPtr owner, string cls) {
+        System.Collections.Generic.List<IntPtr> list = new System.Collections.Generic.List<IntPtr>();
+        if (owner == IntPtr.Zero) return list.ToArray();
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            if (IsWindowVisible(h) && GetWindow(h, 4) == owner && ClassOf(h) == cls) list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
+    // The Folder box of a Windows folder picker: the Edit inside its combo box (control 1148), or zero.
+    public static IntPtr PickerEdit(IntPtr picker) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(picker, delegate (IntPtr h, IntPtr l) {
+            if (ClassOf(h) != "Edit") return true;
+            for (IntPtr p = GetParent(h); p != IntPtr.Zero && p != picker; p = GetParent(p)) {
+                if (ClassOf(p) == "ComboBoxEx32" && GetDlgCtrlID(p) == 1148) { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 '@
 
@@ -588,6 +626,11 @@ $UiId = @{
     SectionWhat = 470; SectionKind = 471; SectionNever = 475
     # Plus the index of the destination: its two-line row in Settings, and in a source's page or preview.
     AddDestination = 432; DestRow = 600; SourceDestRow = 700
+    # A destination's page in Settings (DestKind plus the type index is its default switch), and a source's
+    # Destinations card with its detail for one destination (SourceDestKind plus the type index is its choice).
+    DestBack = 435; DestHeading = 436; DestKind = 439; DestFoldersText = 444; DestFolders = 445; RemoveDestination = 457
+    DestProblem = 458
+    DestinationsCard = 446; SourceDestBack = 447; SourceDestReset = 449; SourceDestKind = 452
     Back = 330; DiffAction = 333; Note = 100000; File = 200000; Gap = 300000
     # Plus 16 per skill: 0 row ("name`ntag"), 1 explanation, 8 facts; 2 Show changes, 4 to 7 repair choices.
     # Everyday actions are drawn inside the row, not separate child windows.
@@ -596,9 +639,11 @@ $UiId = @{
 # A question (src\win\ui\page.rs, mod ask_id): its controls are on one panel.
 $AskPanel = 100
 $AskId = @{ Ok = 1; Cancel = 2; Edit = 10; Heading = 11; Text = 12; Label = 13; Hint = 14; ComboLabel = 15; Combo = 16; Note = 17; Choice = 20 }
-# The Add custom destination pop-up uses the same panel as a question.
+# The Add custom destination pop-up uses the same panel as a question (src\win\ui\destination_form.rs, mod id). Each
+# file type has a row of five ids from 610 (Skills), 615 (Agents) and 620 (Instructions): its name, its folder, the
+# button that opens the Windows folder picker, a dash, and its default switch (only once the type has a folder).
 $DEST_CLASS = 'TinySkillSyncDestinationDialog'
-$DestId = @{ Ok = 1; Cancel = 2; Heading = 600; Name = 603 }
+$DestId = @{ Ok = 1; Cancel = 2; Heading = 600; Name = 603; SkillsPath = 611; SkillsPick = 612; SkillsSwitch = 614 }
 
 # The sign-in wizard uses the same panel. Names and ids match page.rs, mod wizard_id.
 $WizardId = @{
@@ -1224,6 +1269,70 @@ function Show-TrayMenu([Diagnostics.Process]$P) {
 function Hide-TrayMenu([Diagnostics.Process]$P) {
     $tray = Find-LiveWindow $P.Id $TRAY_CLASS
     if ($tray -ne [IntPtr]::Zero) { [void][TssLive]::PostMessageW($tray, $WM_CANCELMODE, [IntPtr]::Zero, [IntPtr]::Zero) }
+}
+
+# ---------------------------------------------------------------- the Windows folder picker
+
+# The helper copies (tiny-skill-sync.exe --choose-folder) that the app with this process ID started to show the folder
+# picker: their process IDs.
+function Get-PickerHelpers([int]$ProcId) {
+    @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId={0}' -f $ProcId) -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'tiny-skill-sync.exe' -and $_.CommandLine -match '\s--choose-folder\s' } | ForEach-Object { [int]$_.ProcessId })
+}
+
+# The Windows folder picker (a #32770 dialog) that a window of the app opened and owns, or zero. The picker runs in a
+# helper copy that the app started, so with $ProcId one that is not owned as expected is found too, in the app or in
+# its helper (check its owner and its process).
+function Find-FolderPicker([IntPtr]$Owner, [int]$ProcId = 0) {
+    $owned = @([TssLive]::Owned($Owner, '#32770'))
+    if ($owned.Count -ge 1) { return $owned[0] }
+    if ($ProcId -gt 0) {
+        foreach ($id in @($ProcId) + @(Get-PickerHelpers $ProcId)) {
+            $p = Find-LiveWindow $id '#32770' -Visible
+            if ($p -ne [IntPtr]::Zero) { return $p }
+        }
+    }
+    [IntPtr]::Zero
+}
+
+# Waits until the folder picker shows, then until its Folder box is there and a little longer, so that it has finished
+# loading. Returns the picker even when its Folder box never shows; zero when no picker shows in time.
+function Wait-FolderPicker([IntPtr]$Owner, [int]$ProcId = 0, [int]$TimeoutSec = 15) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = [IntPtr]::Zero
+    while ($p -eq [IntPtr]::Zero -and $sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        $p = Find-FolderPicker $Owner $ProcId
+        if ($p -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 150 }
+    }
+    if ($p -eq [IntPtr]::Zero) { return $p }
+    $sw.Restart()
+    while ([TssLive]::PickerEdit($p) -eq [IntPtr]::Zero -and $sw.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 150 }
+    Start-Sleep -Milliseconds 800
+    $p
+}
+
+# Presses a button of the folder picker (1 Select Folder, 2 Cancel) the way its own keyboard handling does: the picker
+# is told the button was pressed. Nothing is typed on the real keyboard.
+function Push-PickerButton([IntPtr]$Picker, [int]$Id) {
+    [void][TssLive]::PostMessageW($Picker, $WM_COMMAND, [IntPtr]$Id, [TssLive]::GetDlgItem($Picker, $Id))
+}
+
+function Wait-PickerClosed([IntPtr]$Picker, [int]$TimeoutMs) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (-not [TssLive]::IsWindow($Picker) -or -not [TssLive]::Shown($Picker)) { return $true }
+        Start-Sleep -Milliseconds 100
+    } while ($sw.ElapsedMilliseconds -lt $TimeoutMs)
+    $false
+}
+
+# Cancels the folder picker as its Cancel button does. True once it has closed.
+function Close-FolderPicker([IntPtr]$Picker) {
+    if ($Picker -eq [IntPtr]::Zero -or -not [TssLive]::IsWindow($Picker)) { return $true }
+    Push-PickerButton $Picker 2
+    if (Wait-PickerClosed $Picker 4000) { return $true }
+    [void][TssLive]::PostMessageW($Picker, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-PickerClosed $Picker 4000
 }
 
 # ---------------------------------------------------------------- Start with Windows

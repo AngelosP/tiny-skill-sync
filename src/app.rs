@@ -1241,7 +1241,7 @@ impl App {
             quitting: false,
             state_stamp: None,
             restart_note: None,
-            destinations_wanted: true,
+            destinations_wanted: false,
             destinations: None,
             saves_sent: false,
         }
@@ -1614,7 +1614,8 @@ impl App {
             self.invalidate_draft();
         }
         self.retain_current_work(&loaded.config, moved);
-        self.destinations_wanted |= moved || self.cfg != loaded.config;
+        // Only a list already made can go stale; until Settings is first shown, nothing needs one.
+        self.destinations_wanted |= self.destinations.is_some() && (moved || self.cfg != loaded.config);
         self.cfg = loaded.config;
         self.skills_dir = loaded.skills_dir;
         self.portable_mode = loaded.portable;
@@ -3049,8 +3050,6 @@ mod tests {
     #[test]
     fn a_poll_never_lists_the_destinations_but_a_save_it_carried_gets_a_plan_that_does() {
         let mut app = App::new(Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]), "unused".into());
-        assert!(app.next_order().unwrap().list_destinations, "the first job lists them");
-        app.busy = None;
         app.queue.clear();
         app.want(Job::Poll);
         assert!(app.edit_destinations(|cfg| cfg.add_custom_destination("Team").map(drop)).is_ok());
@@ -3082,13 +3081,51 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_settings_reload_does_not_list_the_destinations() {
-        let mut app = App::new(Config::default(), "unused".into());
-        assert!(app.next_order().unwrap().list_destinations);
+    fn a_reload_lists_the_destinations_again_only_when_it_changed_the_settings_they_were_listed_for() {
+        let listed = Config::default();
+        let loaded =
+            |config: &Config| LoadedSettings { config: config.clone(), skills_dir: "unused".into(), portable: false, first_run: false, local_stamp: None };
+        let mut app = App::new(listed.clone(), "unused".into());
+        app.queue.clear();
+        app.list_destinations();
+        let order = app.next_order().unwrap();
+        let mut done = app_update_done(order.job, order.update_generation, Ok(Answer::Planned));
+        done.destinations = Some((listed.clone(), listed.destination_list()));
+        app.finish(done, 10);
+        app.request_settings_reload();
+        let order = app.next_order().unwrap();
+        assert!(!order.list_destinations, "asking for a reload lists nothing by itself");
+        app.settings_reloaded(loaded(&listed), &order.job);
         app.busy = None;
         app.queue.clear();
-        app.request_settings_reload();
-        assert!(!app.next_order().unwrap().list_destinations);
+        app.want(Job::Plan);
+        assert!(!app.next_order().unwrap().list_destinations, "an unchanged reload keeps the list");
+        app.busy = None;
+        let mut changed = listed.clone();
+        changed.add_custom_destination("Team").unwrap();
+        app.settings_reloaded(loaded(&changed), &Job::Plan);
+        app.queue.clear();
+        app.want(Job::Plan);
+        assert!(app.next_order().unwrap().list_destinations, "a changed one lists them again");
+    }
+
+    #[test]
+    fn starting_up_lists_no_destinations_until_settings_asks_for_them() {
+        let mut app = App::new(Config::default(), "unused".into());
+        app.queue_initial_settings_load();
+        let order = app.next_order().unwrap();
+        assert_eq!(order.job, Job::LoadSettings);
+        assert!(!order.list_destinations, "loading the settings lists nothing");
+        // The settings on disk name a source and another skills folder: neither is what the app started with.
+        let config = Config::from_lanes(vec![RepoConfig { id: "s".into(), repo: "o/s".into(), ..RepoConfig::default() }]);
+        app.settings_reloaded(LoadedSettings { config, skills_dir: "elsewhere".into(), portable: false, first_run: false, local_stamp: None }, &order.job);
+        app.finish(app_update_done(order.job, order.update_generation, Ok(Answer::Planned)), 10);
+        let order = app.next_order().unwrap();
+        assert_eq!(order.job, Job::Startup);
+        assert!(!order.list_destinations, "nor does the first look");
+        app.busy = None;
+        app.list_destinations();
+        assert!(app.next_order().unwrap().list_destinations, "Settings shown lists them");
     }
 
     #[test]

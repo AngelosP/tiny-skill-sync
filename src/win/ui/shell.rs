@@ -2,8 +2,9 @@
 //!
 //! The UI thread sleeps in `MsgWaitForMultipleObjectsEx` on window messages and three handles: a waitable timer set
 //! to the next check, and change notifications on the app's folder (`config.json`, `state.json`) and on the skills
-//! folder. Nothing polls. A change in the skills folder only leads to a read-only look, two seconds after the last
-//! change; safety never depends on it, because every check compares the disk with the record first.
+//! folder. While a folder picker is open, it also waits for the picker's process to end. Nothing polls. A change in the
+//! skills folder only leads to a read-only look, two seconds after the last change; safety never depends on it, because
+//! every check compares the disk with the record first.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -54,7 +55,7 @@ use crate::interval::{Interval, UnixSecs, now_secs};
 use crate::replacement::VerifiedTray;
 use crate::signin::{ActionOrigin, AutoOpenKey, Opened};
 use crate::sources::{GlobalSettings, SourceConfig};
-use crate::win::{proc, wide, wide_os};
+use crate::win::{folder_pick, proc, wide, wide_os};
 
 /// Tray menu and remote-control commands, sent as `WM_COMMAND`.
 pub const CMD_SETTINGS: usize = 1001;
@@ -214,9 +215,13 @@ fn start_of(args: &[String]) -> Option<Start> {
 
 /// Runs the tray app until it quits. The process exit code.
 pub fn run() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The folder picker's copy only shows the picker: no app folder, no single-copy check, no tray.
+    if let Some(code) = folder_pick::helper(&args) {
+        return code;
+    }
     let home = Paths::home_dir();
     let title = format!("{APP_NAME} {}", instance_tag(&home));
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(start) = start_of(&args) else {
         message_box(&format!(
             "'{}' is not understood. {APP_NAME} takes no options, except {BACKGROUND} to start in the tray without opening its window, and --quit to close the copy that is running.",
@@ -1102,8 +1107,8 @@ fn on_kick() {
 }
 
 /// The handles the UI thread waits on. The folders are not watched while a job runs: the job changes them itself.
-fn wait_handles() -> ([HANDLE; 3], usize) {
-    let mut handles = [null_mut(); 3];
+fn wait_handles() -> ([HANDLE; 4], usize) {
+    let mut handles = [null_mut(); 4];
     let mut count = 0;
     with_shell(|s| {
         let busy = s.app.busy().is_some();
@@ -1113,6 +1118,10 @@ fn wait_handles() -> ([HANDLE; 3], usize) {
             count += 1;
         }
     });
+    if let Some(picker) = folder_pick::waiting() {
+        handles[count] = picker;
+        count += 1;
+    }
     (handles, count)
 }
 
@@ -1161,8 +1170,11 @@ pub fn pump(done: Option<&dyn Fn() -> bool>) -> i32 {
         let (handles, count) = wait_handles();
         let woke = unsafe { MsgWaitForMultipleObjectsEx(count as u32, handles.as_ptr(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if (WAIT_OBJECT_0..WAIT_OBJECT_0 + count as u32).contains(&woke) {
-            on_signal(handles[(woke - WAIT_OBJECT_0) as usize]);
-            kick();
+            let handle = handles[(woke - WAIT_OBJECT_0) as usize];
+            if !folder_pick::signalled(handle) {
+                on_signal(handle);
+                kick();
+            }
         } else if woke == WAIT_FAILED {
             // A handle went bad. The folders are watched again after the next job.
             with_shell(|s| {
@@ -1424,7 +1436,7 @@ fn on_command(hwnd: HWND, id: usize) {
         CMD_CHECK => {
             want(Job::Check(None), ActionOrigin::TraySyncNow);
         }
-        // Let the destination dialog resume Quit after its native picker returns, even if Close fails.
+        // Let the destination dialog resume Quit once it has closed. Its Cancel first ends an open folder picker.
         CMD_QUIT if !ask.is_null() => {
             let deferred = destination_dialog::defer_quit(ask, hwnd);
             unsafe {
