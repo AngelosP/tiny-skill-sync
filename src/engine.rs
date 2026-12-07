@@ -21,6 +21,7 @@ mod root;
 mod roots;
 mod source_preview;
 pub use probe::probe_token;
+pub use roots::{check_destination_change, destination_list};
 pub use source_preview::LocationPreview;
 pub(crate) use source_preview::fresh_lane_ids;
 
@@ -1389,7 +1390,7 @@ impl Engine {
             std::mem::take(&mut self.cache.state)
         } else {
             self.plugin_attention_rows.clear();
-            let loaded = State::load_sources_with(&path, access == Access::Write).map_err(|e| failed(format!("cannot read {}: {e}", path.display())))?;
+            let loaded = State::load_sources_with(&path, access == Access::Write).map_err(|e| failed(roots::cannot_read(&path, e)))?;
             let mut state = loaded.state;
             suspect = loaded.warning.is_some() && access == Access::ReadOnly;
             warnings.extend(loaded.warning);
@@ -1488,7 +1489,7 @@ impl Engine {
         primary: &State,
         warnings: &mut Vec<String>,
     ) -> (Vec<Slot>, Vec<(String, String)>) {
-        use crate::destination::{self, COPILOT, leaf_work_dir, leaf_work_name, skill_work_dir};
+        use crate::destination::{self, COPILOT, leaf_work_name, skill_work_dir};
         let mut slots = Vec::new();
         let mut blocked = Vec::new();
         if !cfg.uses_destinations() {
@@ -1496,20 +1497,15 @@ impl Engine {
             return (slots, blocked);
         }
         struct Loaded {
-            id: String,
             name: String,
-            /// The skills folder, or for a destination with no skills folder a stand-in under TSS_HOME that is never made
-            /// and never registered: it only gives the record a name for "no skills folder here".
-            root: PathBuf,
-            skills: bool,
-            files: Vec<(SourceKind, PathBuf)>,
+            folders: roots::Folders,
             state: State,
             must_save: bool,
             suspect: bool,
             moved: bool,
         }
         let mut loaded = Vec::new();
-        'dest: for id in cfg.destinations.ids().into_iter().filter(|d| d != COPILOT) {
+        for id in cfg.destinations.ids().into_iter().filter(|d| d != COPILOT) {
             let wanted = cfg.repos().iter().any(|r| r.kind != SourceKind::Plugins && cfg.delivers(&r.source, &id, r.kind));
             let path = self.paths.state_file_for(&id);
             let stamp = stamp_of(&path);
@@ -1518,28 +1514,15 @@ impl Engine {
                 continue;
             }
             let name = cfg.destinations.name_of(&id).unwrap_or_else(|| id.clone());
-            // Every folder this destination can receive into must be usable, or none of it is used.
-            let mut skills = true;
-            let mut root = PathBuf::new();
-            let mut files = Vec::new();
-            for kind in [SourceKind::Skills, SourceKind::Agents, SourceKind::Instructions] {
-                if !cfg.destinations.supports(&id, kind) {
-                    if kind == SourceKind::Skills {
-                        skills = false;
-                        root = destination::no_skills_stand_in(&self.paths.home, &id);
-                    }
+            let folders = match roots::resolve(&self.paths, cfg, &id) {
+                Ok(folders) => folders,
+                Err(why) => {
+                    self.parked.remove(&id);
+                    blocked.push((id, why));
                     continue;
                 }
-                match self.paths.destination_root(cfg, &id, kind) {
-                    Ok(folder) if kind == SourceKind::Skills => root = folder,
-                    Ok(folder) => files.push((kind, folder)),
-                    Err(why) => {
-                        self.parked.remove(&id);
-                        blocked.push((id, why));
-                        continue 'dest;
-                    }
-                }
-            }
+            };
+            let (root, skills) = (&folders.root, folders.skills);
             let (mut state, mut must_save, mut suspect) = match self.parked.remove(&id).filter(|c| c.stamp.is_some() && c.stamp == stamp) {
                 Some(cache) => (cache.state, false, false),
                 None => match State::load_sources_with(&path, access == Access::Write) {
@@ -1553,7 +1536,7 @@ impl Engine {
                         (state, must_save, suspect)
                     }
                     Err(e) => {
-                        blocked.push((id, format!("cannot read {}: {e}", path.display())));
+                        blocked.push((id, roots::cannot_read(&path, e)));
                         continue;
                     }
                 },
@@ -1598,38 +1581,23 @@ impl Engine {
                     }
                 }
             }
-            loaded.push(Loaded { id, name, root, skills, files, state, must_save, suspect, moved });
+            loaded.push(Loaded { name, folders, state, must_save, suspect, moved });
         }
-        // A folder that still holds an interrupted change of some destination stays that destination's: nobody else may
-        // be set up there until it is finished.
-        let held = |state: &State| -> Vec<String> {
-            state.set_aside.iter().filter(|a| a.repos.values().any(|r| r.has_pending())).map(|a| a.skills_dir.clone()).collect()
-        };
-        let mut claims: Vec<(String, Vec<String>)> = vec![(COPILOT.to_string(), held(primary))];
-        claims.extend(loaded.iter().map(|l| (l.id.clone(), held(&l.state))));
-        for (owner, dirs) in claims {
-            for dir in dirs {
-                let _ = roots.reserve_recorded(&owner, Path::new(&dir));
-                let _ = roots.reserve_recorded(&owner, &skill_work_dir(Path::new(&dir), &owner));
-            }
+        roots.claim_unfinished(COPILOT, primary);
+        for l in &loaded {
+            roots.claim_unfinished(&l.folders.id, &l.state);
         }
         for l in loaded {
-            let skills = l.skills.then(|| (l.root.clone(), skill_work_dir(&l.root, &l.id)));
-            let files: Vec<(SourceKind, PathBuf, PathBuf)> = l.files.iter().map(|(kind, root)| (*kind, root.clone(), leaf_work_dir(root, &l.id))).collect();
-            if let Err(why) = roots.add_destination(&l.id, skills, &files) {
-                blocked.push((l.id, why));
+            if let Err(why) = roots.place(&l.folders, &l.state, cfg) {
+                blocked.push((l.folders.id, why));
                 continue;
             }
-            if let Err(why) = roots.validate_state(&l.id, &l.state, cfg) {
-                roots.release(&l.id);
-                blocked.push((l.id, why));
-                continue;
-            }
-            let path = self.paths.state_file_for(&l.id);
-            let work = skill_work_dir(&l.root, &l.id);
+            let roots::Folders { id, root, .. } = l.folders;
+            let path = self.paths.state_file_for(&id);
+            let work = skill_work_dir(&root, &id);
             slots.push(Slot {
-                applier: Applier::new(l.root, work, path, self.now()).with_leaf_work(leaf_work_name(&l.id)),
-                id: l.id,
+                applier: Applier::new(root, work, path, self.now()).with_leaf_work(leaf_work_name(&id)),
+                id,
                 name: l.name,
                 state: l.state,
                 vol: None,
