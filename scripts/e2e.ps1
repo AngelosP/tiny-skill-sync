@@ -4595,6 +4595,68 @@ function Test-Destinations {
         do { $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report); $moved = (Read-Skill $c 'beta\SKILL.md') -match 'moved on'; if (-not $moved) { Start-Sleep 5 } } while (-not $moved -and $tries -lt 4)
         Check 'after Codex is turned off, the other copies still update' $moved "$tries check(s)"
         Check 'turning Codex off deleted and changed nothing there' ((Get-DiskStamp $codex) -eq $codexStamp) ''
+
+        # ---- Agents in a custom folder. A custom destination takes Agents once it has a folder for them, and its copy
+        # of an agent file is owned and held on its own, as a skill's copy is.
+        $teamAgents = Join-Path $c.Root 'team-agents'
+        New-Item -ItemType Directory -Force $teamAgents | Out-Null
+        $copilotAgent = Join-Path $c.Root 'agents\review.agent.md'
+        $teamAgent = Join-Path $teamAgents 'review.agent.md'
+        $agentV1 = "---`ndescription: Destinations live fixture`n---`nReview v1.`n"
+        $agentV2 = "---`ndescription: Destinations live fixture`n---`nReview v2.`n"
+        $mine = "Mine, in the Team library.`n"
+        $readText = { param([string]$Path) if (Test-Path -LiteralPath $Path) { [IO.File]::ReadAllText($Path) } }
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/review.agent.md'; Text = $agentV1 }) 'live: an agent file')
+        $r = Tss $c @('destination', $teamId, 'folder', 'agents', $teamAgents)
+        Check 'the custom destination can be given an Agents folder' ($r.Code -eq 0) "exit $($r.Code)"
+        $r = Tss $c @('destination', $teamId, 'default', 'agents=on')
+        Check 'its Agents can be turned on in Settings' ($r.Code -eq 0) "exit $($r.Code)"
+        $r = Tss $c @('source', $c.Id, 'types', 'agents=on')
+        $agentsLane = [string](@((Get-Config $c).sources) | Where-Object { $_.id -eq $c.Id } | Select-Object -First 1).lanes.agents
+        Check 'the source has its Agents on' ($r.Code -eq 0 -and $agentsLane) "exit $($r.Code); lane '$agentsLane'"
+        $tries = 0
+        do {
+            $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report)
+            $there = (& $readText $copilotAgent) -ceq $agentV1 -and (& $readText $teamAgent) -ceq $agentV1
+            if (-not $there) { Start-Sleep 5 }
+        } while (-not $there -and $tries -lt 4)
+        Check 'the agent file reaches Copilot and the custom Agents folder, equal to GitHub' $there "$tries check(s)"
+        Check 'no work folder or record lands inside the custom Agents folder' ((Get-Entries $teamAgents) -eq 'review.agent.md') (Get-Entries $teamAgents)
+
+        [IO.File]::WriteAllText($teamAgent, $mine)
+        [void](Push-Upstream $c.Repo $c.Branch @(@{ Path = 'skills/review.agent.md'; Text = $agentV2 }) 'live: the agent file changes')
+        $tries = 0
+        do {
+            $tries++; [void](Invoke-TrayCheck $c.Tray $c.Report)
+            $moved = (& $readText $copilotAgent) -ceq $agentV2
+            if (-not $moved) { Start-Sleep 5 }
+        } while (-not $moved -and $tries -lt 4)
+        Check 'Copilot''s copy of the agent takes the update' $moved "$tries check(s)"
+        Check 'the edited Team library copy of the agent keeps the edit' ((& $readText $teamAgent) -ceq $mine) ''
+        Wait-Settled $c
+        $r = Tss $c @('status')
+        $teamHead = "[$agentsLane] in Team library [$teamId]: "
+        $at = $r.Text.IndexOf($teamHead, [StringComparison]::Ordinal)
+        $teamPart = if ($at -ge 0) { $r.Text.Substring($at) } else { '' }
+        $firstCopy = [regex]::Match($r.Text, '(?m)^.* \[[^\]\r\n]+\] in .+ \[(claude|codex|custom-\d+)\]: ')
+        $copilotPart = if ($firstCopy.Success) { $r.Text.Substring(0, $firstCopy.Index) } else { $r.Text }
+        $named = $teamPart.StartsWith("$($teamHead)Needs attention", [StringComparison]::Ordinal) -and $teamPart -match 'review\.agent\.md: (Update held: )?edited locally' -and
+            $teamPart.Contains("tss resolve $agentsLane review.agent.md replace --destination $teamId")
+        Check 'status names only the Team library copy of the agent and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
+
+        $copilotBlob = Get-BlobId $copilotAgent
+        $r = Tss $c @('resolve', $agentsLane, 'review.agent.md', 'replace', '--destination', $teamId)
+        $backup = if ($r.Text -match '(?m)^Backup: (.+?)\r?$') { $Matches[1].Trim() } else { '' }
+        Check 'replace the Team library copy of the agent with GitHub''s: ok, with a backup' ($r.Code -eq 0 -and $backup) "exit $($r.Code)"
+        Check 'the Team library copy of the agent now equals GitHub, and Copilot''s was not touched' ((& $readText $teamAgent) -ceq $agentV2 -and (Get-BlobId $copilotAgent) -eq $copilotBlob) ''
+        $kept = $backup -and (Test-Path -LiteralPath $backup) -and
+            @(Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue | Select-String -SimpleMatch $mine.Trim() -List).Count -ge 1
+        $outside = $backup -and -not $backup.StartsWith("$teamAgents\", [StringComparison]::OrdinalIgnoreCase)
+        Check 'the replaced edit is in a backup outside the Agents folder, which holds only the agent' ($kept -and $outside -and (Get-Entries $teamAgents) -eq 'review.agent.md') $backup
+        [void](Invoke-TrayCheck $c.Tray $c.Report)
+        Wait-Settled $c
+        $r = Tss $c @('status')
+        Check 'after the next check, the Team library copy of the agent is up to date' ($r.Text.Contains("$($teamHead)Up to date")) "exit $($r.Code)"
     } finally { Close-Env $c }
 }
 
