@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f3f3f3" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#202020" media="(prefers-color-scheme: dark)">
-  <title>Tiny Skill Sync: keep your Copilot skills in sync with GitHub</title>
-  <meta name="description" content="A tiny Windows tray app that keeps your user-level Copilot skills in sync with GitHub repositories, and never touches what you wrote yourself.">
+  <title>Tiny Skill Sync: keep skills in sync across Copilot, Claude Code, Codex and your own folders</title>
+  <meta name="description" content="A tiny Windows tray app that keeps skills from GitHub repositories in sync across Copilot, Claude Code, Codex and your own folders, and never touches what you wrote yourself.">
   <link rel="canonical" href="https://angelosp.github.io/tiny-skill-sync/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Tiny Skill Sync">
-  <meta property="og:description" content="A tiny Windows tray app that keeps your user-level Copilot skills in sync with GitHub repositories.">
+  <meta property="og:description" content="A tiny Windows tray app that keeps skills from GitHub repositories in sync across Copilot, Claude Code, Codex and your own folders.">
   <meta property="og:url" content="https://angelosp.github.io/tiny-skill-sync/">
   <meta property="og:image" content="https://angelosp.github.io/tiny-skill-sync/logo-256.png">
   <link rel="icon" href="logo.svg" type="image/svg+xml">
@@ -37,10 +37,11 @@
 
   <main id="main" tabindex="-1">
     <section class="wrap hero" aria-labelledby="title">
-      <h1 id="title">Keep your Copilot skills in sync with GitHub</h1>
+      <h1 id="title">Keep skills in sync across Copilot, Claude Code, Codex and your own folders</h1>
       <p class="lead">Tiny Skill Sync is a tiny Windows tray app. Give it one GitHub location: a repository, a branch
-        or a folder in it. It finds the skills, agents, instructions and plugins there, installs them into your
-        Copilot folders, checks GitHub on a schedule, and installs, updates and removes them as they change there.
+        or a folder in it. It finds the skills, agents, instructions and plugins there, installs them into the
+        destinations you choose, checks GitHub on a schedule, and installs, updates and removes them as they change
+        there. Claude Code and Codex get skills; Copilot and your own folders also take agents and instructions.
         Plugins are installed by GitHub Copilot CLI, and only after you approve them.</p>
       <p>It never touches a skill it did not install, and it never overwrites or deletes a skill you edited. It removes
         from your PC only what came from GitHub and was later removed there.</p>
@@ -62,7 +63,7 @@
       <ul class="cards" role="list">
         <li class="card">
           <h3>Under 1 MiB of RAM while idle</h3>
-          <p>The tray app is about 1.8 MiB on disk. We measured 0.2 MiB of RAM after closing the window and 0.4 MiB
+          <p>The tray app is about 2.0 MiB on disk. We measured 0.2 MiB of RAM after closing the window and 0.4 MiB
             after a background check found no changes. Over 10 idle seconds it used no CPU time and did no disk reads
             or writes. Opening the window or running a check uses more memory.</p>
         </li>
@@ -96,7 +97,7 @@
 
     <section id="safety" class="wrap" aria-labelledby="safety-title">
       <h2 id="safety-title">Safety promises</h2>
-      <p>Your skills folder holds work you care about. These are the rules the app follows, and each one is covered by
+      <p>Your skills folders hold work you care about. These are the rules the app follows, and each one is covered by
         tests.</p>
       <ol class="promises" role="list">
         <li>
@@ -109,7 +110,7 @@
           <h3>Your edits win</h3>
           <p>If you change or delete a file the app installed and the skill changes on GitHub too, the app changes
             nothing and asks you what to do. If you delete a whole skill, it stays deleted unless you ask for it
-            back.</p>
+            back. With several destinations, only the copy you edited waits; the others keep updating.</p>
         </li>
         <li>
           <h3>A failure is never a deletion</h3>
@@ -133,7 +134,8 @@
           <h3>Skills are never run</h3>
           <p>Skills often contain scripts. The app only copies them. The programs it does start are GitHub Copilot CLI
             for plugins you approved, the GitHub CLI or Git for your GitHub sign-in, File Explorer for a folder or link
-            you open, and its own tray after an update from the official release whose SHA-256 digest it checked.</p>
+            you open, a short-lived copy of itself to show the Windows folder picker, and its own tray after an update
+            from the official release whose SHA-256 digest it checked.</p>
         </li>
       </ol>
       <p>The <a href="https://github.com/AngelosP/tiny-skill-sync/blob/main/docs/GUIDE.md#safety-promises">user guide</a>
@@ -170,6 +172,8 @@
           <p>Choose <strong>Add and keep in sync</strong> to save the source and start its first check. The default
             interval is one day. Plugin approval is a separate, explicit choice; without it, plugins wait for your
             approval. The app also asks whether to start with Windows.</p>
+          <p>Copilot is on by default. To send skills to Claude Code, Codex or a folder of your own as well, turn it
+            on under <strong>Destinations</strong> in Settings, or for one source in its preview.</p>
         </li>
       </ol>
       <p>Copies with <strong>App updates</strong> in Settings can check the official stable release and replace
