@@ -4446,6 +4446,65 @@ function Test-TokenWizard {
 
 # ---------------------------------------------------------------- destinations
 
+# What a Preview's file list says under a text file's name: how many lines it has, counted as the app counts them
+# (text.rs, numbered_lines; page.rs, summary), where a line break at the very end makes no line.
+function Get-PreviewSummary([string]$Path) {
+    $text = [IO.File]::ReadAllText($Path)
+    $n = 0
+    if ($text.Length -gt 0) {
+        if ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
+        $n = $text.Split([char]10).Count
+    }
+    if ($n -eq 0) { 'Empty' } elseif ($n -eq 1) { '1 line' } else { "$n lines" }
+}
+
+# Hovers a row that groups the copies of one item (a line per destination) and reads what it paints: the icons that
+# appear after its name, and the tip of each, which must be the label naming the copy it acts on. Returns the row, its
+# icons (from the row's left edge), their tips and the row's middle on screen; $null when a check failed, so that
+# nothing unidentified is clicked.
+function Test-GroupedRowHover($c, [IntPtr]$Window, [int]$Id, [string[]]$Labels, [string]$Shot) {
+    [void][TssLive]::Foreground($Window)
+    if (-not (Wait-Maybe { [TssLive]::CoveredBy($Window) -eq '' } 2)) {
+        Check "${Shot}: the row has an unobstructed view" $false ([TssLive]::CoveredBy($Window))
+        return $null
+    }
+    $dpi = [int][TssLive]::GetDpiForWindow($Window)
+    $px = { param([int]$Dips) [int][math]::Round($Dips * $dpi / 96) }
+    Show-PageControl $Window $Id
+    Move-Pointer ([TssLive]::GetDlgItem($Window, $UiPanel.Hero))
+    $rowH = Get-Ui $Window $UiPanel.Page $Id
+    $focused = [TssLive]::Focused($Window) -eq $rowH
+    $wb = ([TssLive]::Bounds($Window)) -split ','
+    $away = Save-Shot $Window "$Shot-row-away"
+    $at = [TssLive]::Bounds($rowH)
+    $rb = $at -split ','
+    $cy = [int](([int]$rb[1] + [int]$rb[3]) / 2)
+    $w = [int]$rb[2] - [int]$rb[0]; $h = [int]$rb[3] - [int]$rb[1]
+    $x = [int]$rb[0] - [int]$wb[0]; $y = [int]$rb[1] - [int]$wb[1]
+    [void][TssLive]::SetCursorPos([int]$rb[0] + (& $px 48), $cy) # over the name, before the icons
+    $onRow = Save-Shot $Window "$Shot-row-hovered"
+    $icons = @(if ($away -and $onRow -and $away.Screen -and $onRow.Screen -and [TssLive]::Bounds($rowH) -eq $at) {
+            [TssLive]::NewGlyphs($away.Path, $onRow.Path, $x, $y, $w, $h, (& $px 6))
+        })
+    $least = [math]::Min(2, $Labels.Count)
+    $fits = $icons.Count -ge $least -and $icons.Count -le $Labels.Count
+    Check "${Shot}: hovering the row shows its icons after its name" ($fits -and $icons[0] -lt ($w / 2)) "expected $least to $($Labels.Count); new glyph centres: $($icons -join ', ') in $w px; the row had keyboard focus: $focused"
+    if (-not $fits) { return $null }
+    $tips = @(for ($i = 0; $i -lt $icons.Count; $i++) { if ($i -eq $icons.Count - 1 -and $icons.Count -lt $Labels.Count) { 'More actions' } else { $Labels[$i] } })
+    $last = @{ Tip = '' }
+    for ($i = 0; $i -lt $icons.Count; $i++) {
+        $expected = $tips[$i]
+        [void][TssLive]::SetCursorPos([int]$rb[0] + $icons[$i], $cy)
+        $tip = Wait-Maybe {
+            $t = Find-LiveWindow $c.Tray.Id 'tooltips_class32' -Visible
+            if ($t -ne [IntPtr]::Zero) { $last.Tip = [TssLive]::Text($t); if ($last.Tip -ceq $expected) { $last.Tip } }
+        } 5 50
+        Check "${Shot}: icon $($i + 1) is labeled $expected on hover" ($null -ne $tip) $(if ($tip) { $tip } else { "the last tip read: $($last.Tip)" -replace '[^\x20-\x7E]', '-' })
+        if (-not $tip) { return $null } # never click an icon that was not identified
+    }
+    [pscustomobject]@{ Handle = $rowH; Icons = $icons; Tips = $tips; Left = [int]$rb[0]; Cy = $cy }
+}
+
 # One source delivered to Copilot, Claude Code, Codex and a custom folder. Each copy is owned and held on its own: an
 # edit to the Codex copy holds only that copy while the others update, a decision about it touches nothing else, and
 # turning a destination off deletes nothing there.
@@ -5189,6 +5248,75 @@ function Test-Destinations {
             [void](Save-Shot $win 'destinations-compare')
             Send-Key (Get-Ui $win $UiPanel.Head $UiId.Back) $VK_ESCAPE
         }
+        if ($alphaRow) {
+            # The row's own actions act on one copy and say which: here the Codex copy, the one that needs attention.
+            # Each icon's tip, the menu and Copy path name it, and Preview shows that copy's files, not Copilot's.
+            $gWas = ([TssLive]::CursorAt()) -split ','
+            $gClip = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+            try {
+                $gBack = Wait-Maybe { if ([TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Page)) -and -not [TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Head))) { $true } } 5
+                Check 'Esc leaves the comparison for the source page' ($null -ne $gBack) ''
+                $gLabels = @('Open Codex folder', 'Preview Codex copy', 'Copy Codex path', 'Copy GitHub link', 'Open on GitHub')
+                $gRow = Test-GroupedRowHover $c $win $alphaRow.Id $gLabels 'destinations-alpha'
+                if ($gRow) {
+                    $gPath = Join-Path $codex 'alpha'
+                    $gPaths = @($gPath, [TssLive]::LongPath($gPath) | Where-Object { $_ })
+                    [void][TssLive]::ClearClipboard()
+                    $gAt = [array]::IndexOf([string[]]$gRow.Tips, 'Copy Codex path')
+                    if ($gAt -ge 0) {
+                        [void][TssLive]::SetCursorPos($gRow.Left + $gRow.Icons[$gAt], $gRow.Cy)
+                        Click-RowAt $gRow.Handle $gRow.Icons[$gAt]
+                    } else {
+                        # A narrow row keeps Copy path under More.
+                        Click-RowAt $gRow.Handle $gRow.Icons[-1]
+                        $gMenu = Wait-Menu $c.Tray
+                        if ($gMenu -eq [IntPtr]::Zero) { throw 'More did not open its menu' }
+                        $gItems = @([TssLive]::MenuItems($gMenu) | ForEach-Object { ($_ -replace '&', '') -replace ' \(default\)$', '' })
+                        $gIndex = [array]::IndexOf([string[]]$gItems, 'Copy Codex path')
+                        if ($gIndex -lt 0) { throw "More has no Copy Codex path: $($gItems -join ' | ')" }
+                        Choose-MenuItem $gMenu $gIndex
+                        [void](Wait-Live { (Find-LiveWindow $c.Tray.Id $MENU_CLASS -Visible) -eq [IntPtr]::Zero } 'More to close' 5)
+                    }
+                    $gCopied = Wait-Maybe { $t = Get-Clipboard -Raw; if ($gPaths -ccontains $t) { $t } } 5
+                    $gSaid = Wait-Maybe { $s = (Read-Hero $win).Sub; if ($s -like 'Copied: *') { $s } } 5
+                    Check 'Copy Codex path puts the Codex copy''s folder on the clipboard, and says so' ($gCopied -and $gSaid -ceq "Copied: $gCopied") "clipboard: $(Get-Clipboard -Raw) / $gSaid"
+
+                    # The menu key lists the same actions, named the same way, in the same order.
+                    $gRowH = Get-Ui $win $UiPanel.Page $alphaRow.Id
+                    $gFocus = Wait-Maybe { [TssLive]::Focused($win) -eq $gRowH } 3
+                    Send-Key $gRowH $VK_APPS
+                    $gMenu = Wait-Menu $c.Tray
+                    $gItems = @(if ($gMenu -ne [IntPtr]::Zero) { [TssLive]::MenuItems($gMenu) | ForEach-Object { ($_ -replace '&', '') -replace ' \(default\)$', '' } })
+                    Check 'the row''s menu lists the same actions as its icons, each naming the Codex copy' (($gItems -join ' | ') -ceq ($gLabels -join ' | ')) "$($gItems -join ' | '); the row had keyboard focus: $([bool]$gFocus)"
+                    $gIndex = [array]::IndexOf([string[]]$gItems, 'Preview Codex copy')
+                    if ($gMenu -ne [IntPtr]::Zero -and $gIndex -ge 0) {
+                        Choose-MenuItem $gMenu $gIndex
+                        [void](Wait-Live { (Find-LiveWindow $c.Tray.Id $MENU_CLASS -Visible) -eq [IntPtr]::Zero } 'the row menu to close' 5)
+                        $gHead = Wait-Maybe { $t = Read-Panel $win $UiPanel.Head; if ($t.Contains('The files GitHub put in the Codex copy. Files you added are not shown.')) { $t } } 15
+                        $gTitle = Read-Ui $win $UiPanel.Head $UiId.Title
+                        $gCrumb = [string][char]0x203A
+                        $gEntries = @(for ($gi = 0; $gi -lt 500; $gi++) { $gt = Read-Ui $win $UiPanel.Files ($UiId.File + $gi); if ($null -eq $gt) { break }; $gt })
+                        $gSkill = @($gEntries | Where-Object { ($_ -split "`n", 2)[0] -ceq 'SKILL.md' } | ForEach-Object { ($_ -split "`n", 2)[1] })
+                        $gCodexLines = Get-PreviewSummary $codexMd
+                        $gCopilotLines = Get-PreviewSummary (Join-Path $c.Skills 'alpha\SKILL.md')
+                        Check 'Preview Codex copy shows the Codex copy of alpha: its SKILL.md has my extra lines' ($gHead -and $gTitle -ceq "Skills $gCrumb alpha $gCrumb Codex" -and $gSkill.Count -eq 1 -and $gSkill[0] -ceq $gCodexLines -and $gCodexLines -cne $gCopilotLines) (
+                            ("title '$gTitle'; SKILL.md: $($gSkill -join ', ') (the Codex copy has $gCodexLines, Copilot's $gCopilotLines); $gHead") -replace '[^\x20-\x7E]', '-')
+                        $gPic = Save-Shot $win 'destinations-alpha-preview'
+                        Test-Painted $gPic $win 'the Preview of the Codex copy' @(@($UiPanel.Head, $UiId.Title), @($UiPanel.Files, $UiId.File))
+                        Send-Key (Get-Ui $win $UiPanel.Head $UiId.Back) $VK_ESCAPE
+                        $gBack = Wait-Maybe { if ([TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Page)) -and -not [TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Head))) { $true } } 5
+                        Check 'Esc goes back to the source page from the Preview' ($null -ne $gBack) ''
+                    }
+                }
+            } catch {
+                Check 'the checks of the alpha row ran to the end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+            } finally {
+                $gMenu = Find-LiveWindow $c.Tray.Id $MENU_CLASS -Visible
+                if ($gMenu -ne [IntPtr]::Zero) { Send-Key $gMenu $VK_ESCAPE }
+                if ($gClip) { Set-Clipboard -Value $gClip } else { [void][TssLive]::ClearClipboard() }
+                [void][TssLive]::SetCursorPos([int]$gWas[0], [int]$gWas[1])
+            }
+        }
         Close-Window $c.Tray
 
         $r = Tss $c @('resolve', $c.Id, 'alpha', 'keep', '--destination', 'codex')
@@ -5267,6 +5395,57 @@ function Test-Destinations {
         $named = $teamPart.StartsWith("$($teamHead)Needs attention", [StringComparison]::Ordinal) -and $teamPart -match 'review\.agent\.md \(Team library\): (Update held: )?edited locally' -and
             $teamPart.Contains("tss resolve $agentsLane review.agent.md replace --destination $teamId")
         Check 'status names only the Team library copy of the agent and offers its way out' ($r.Code -eq 1 -and $named -and $copilotPart -notmatch 'Edited locally') "exit $($r.Code)"
+
+        # The window lists the agent once, with a line per copy. Its one action, Preview, names the Team library copy
+        # (the one that needs attention), shows that copy as it is on this PC, and changes nothing.
+        $agWas = ([TssLive]::CursorAt()) -split ','
+        try {
+            $agWin = Open-Window $c.Tray
+            Open-Repo $agWin 0
+            $agRow = Wait-Maybe { $rows = @(Read-Skills $agWin | Where-Object { $_.Name -ceq 'review.agent.md' }); if ($rows.Count -eq 1) { $rows[0] } } 10
+            if (-not $agRow) { throw "the source page has no single row for review.agent.md: $((@(Read-Skills $agWin) | ForEach-Object { $_.Name }) -join ', ')" }
+            $agLines = @("$($agRow.Detail)" -split '\r?\n')
+            $agCopilot = @($agLines | Where-Object { $_ -match '^Copilot: ' }) -join ' '
+            $agTeam = @($agLines | Where-Object { $_ -match '^Team library( \(Custom\))?: ' }) -join ' '
+            Check 'the agent row has a line per copy, and only the Team library one is marked' ($agCopilot -and $agCopilot -notmatch 'edited|held|attention|missing' -and $agTeam -match 'edited|held') (($agLines -join ' | ') -replace '[^\x20-\x7E]', '-')
+            $agHover = Test-GroupedRowHover $c $agWin $agRow.Id @('Preview Team library copy') 'destinations-agent'
+            if ($agHover) {
+                Click-RowAt $agHover.Handle $agHover.Icons[0]
+                $agHead = Wait-Maybe { $t = Read-Panel $agWin $UiPanel.Head; if ($t.Contains('The installed file in Team library. Nothing is changed.')) { $t } } 15
+                $agTitle = Read-Ui $agWin $UiPanel.Head $UiId.Title
+                $agCrumb = [string][char]0x203A
+                $agEntries = @(for ($agI = 0; $agI -lt 50; $agI++) { $agT = Read-Ui $agWin $UiPanel.Files ($UiId.File + $agI); if ($null -eq $agT) { break }; $agT })
+                $agTeamLines = Get-PreviewSummary $teamAgent
+                $agCopilotLines = Get-PreviewSummary $copilotAgent
+                Check 'its Preview shows the Team library copy of the agent, as it is on this PC' ($agHead -and $agTitle -ceq "Agents $agCrumb review.agent.md $agCrumb Team library" -and $agEntries.Count -eq 1 -and $agEntries[0] -ceq "review.agent.md`n$agTeamLines" -and $agTeamLines -cne $agCopilotLines) (
+                    ("title '$agTitle'; entries: $(($agEntries -join ' / ') -replace "`n", ' - ') (the Team library copy has $agTeamLines, Copilot's $agCopilotLines); $agHead") -replace '[^\x20-\x7E]', '-')
+                $agPic = Save-Shot $agWin 'destinations-agent-preview'
+                Test-Painted $agPic $agWin 'the Preview of the Team library copy of the agent' @(@($UiPanel.Head, $UiId.Title), @($UiPanel.Files, $UiId.File))
+                Send-Key (Get-Ui $agWin $UiPanel.Head $UiId.Back) $VK_ESCAPE
+                $agBack = Wait-Maybe { if ([TssLive]::Shown([TssLive]::GetDlgItem($agWin, $UiPanel.Page)) -and -not [TssLive]::Shown([TssLive]::GetDlgItem($agWin, $UiPanel.Head))) { $true } } 5
+                Check 'Esc goes back to the source page from the agent''s Preview' ($null -ne $agBack) ''
+
+                # Back on the page, the row has keyboard focus again, and its menu offers the same one action.
+                $agRowH = Get-Ui $agWin $UiPanel.Page $agRow.Id
+                $agFocus = Wait-Maybe { [TssLive]::Focused($agWin) -eq $agRowH } 3
+                Send-Key $agRowH $VK_APPS
+                $agMenu = Wait-Menu $c.Tray
+                $agItems = @(if ($agMenu -ne [IntPtr]::Zero) { [TssLive]::MenuItems($agMenu) | ForEach-Object { ($_ -replace '&', '') -replace ' \(default\)$', '' } })
+                Check 'the agent row''s menu offers the same one action, naming the Team library copy' (($agItems -join ' | ') -ceq 'Preview Team library copy') "$($agItems -join ' | '); the row had keyboard focus: $([bool]$agFocus)"
+                if ($agMenu -ne [IntPtr]::Zero) {
+                    Send-Key $agMenu $VK_ESCAPE
+                    [void](Wait-Live { (Find-LiveWindow $c.Tray.Id $MENU_CLASS -Visible) -eq [IntPtr]::Zero } 'the row menu to close' 5)
+                }
+            }
+            Check 'looking at the agent in the window changed nothing: the Team library copy keeps my edit' ((& $readText $teamAgent) -ceq $mine) ''
+        } catch {
+            Check 'the checks of the agent row ran to the end' $false "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+        } finally {
+            $agMenu = Find-LiveWindow $c.Tray.Id $MENU_CLASS -Visible
+            if ($agMenu -ne [IntPtr]::Zero) { Send-Key $agMenu $VK_ESCAPE }
+            [void][TssLive]::SetCursorPos([int]$agWas[0], [int]$agWas[1])
+            Close-Window $c.Tray
+        }
 
         $copilotBlob = Get-BlobId $copilotAgent
         $r = Tss $c @('resolve', $agentsLane, 'review.agent.md', 'replace', '--destination', $teamId)
