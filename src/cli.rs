@@ -14,7 +14,8 @@ use std::sync::atomic::AtomicBool;
 use crate::app::same_location;
 use crate::autostart::{Exe, Keys, Startup, Via};
 use crate::board::{
-    Action, Board, Level, RepoView, Row, SourceView, capitalized, preview_lines, previewed_plugins, recorded_plugin_rows, source_folder, source_label,
+    Action, Board, DESTINATION_OFF_TAG, Level, RepoView, Row, SourceView, capitalized, preview_lines, previewed_plugins, recorded_plugin_rows, source_folder,
+    source_label,
 };
 use crate::config::{CONFIG_FILE, Config, Paths, RepoConfig, UpdateInterval, UpdatePrefs, UpdateTiming};
 use crate::destination::{DestKind, DestinationInfo, RouteFrom, TypeInfo};
@@ -1576,12 +1577,17 @@ fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyR
             }
             board.note_kept(&repo.id, &engine.kept_at(dest, &repo.id));
         }
-        for view in board.views(&shown, now) {
+        for mut view in board.views(&shown, now) {
             let Some(lane) = cfg.find(&view.id).filter(|r| r.kind != SourceKind::Plugins) else { continue };
             let Some(source) = cfg.find_source(&lane.source) else { continue };
             let delivered = cfg.delivers(&source.id, dest, lane.kind);
             if !delivered && view.skills.is_empty() {
                 continue;
+            }
+            if !delivered {
+                // As in the window: `tss resolve` refuses a destination that is off for the source, so nothing is offered.
+                view.status = DESTINATION_OFF_TAG.to_string();
+                view.skills.iter_mut().for_each(|row| row.actions.clear());
             }
             gap(out);
             copy_header(out, &view, lane.kind, dest, name);

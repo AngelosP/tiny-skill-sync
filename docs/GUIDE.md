@@ -159,7 +159,7 @@ Open the skill to see the choices for the copy that needs you. They say which co
 - **Keep Codex copy** leaves that copy yours and stops managing it; the other copies stay in sync.
 - **Use GitHub for Codex** replaces only that copy, preserving the replaced files as a backup.
 
-The Copilot copy's choices keep their usual names, **Keep my version** and **Use the GitHub version**. **Open folder** and **Copy path** use the chosen copy's folder. If the compared files or the destination's folder change, compare again before deciding. Turning off a destination, removing its configuration or choosing a different folder does not prove that GitHub removed anything and does not delete the previous copies.
+The Copilot copy's choices keep their usual names, **Keep my version** and **Use the GitHub version**. **Open folder** and **Copy path** use the chosen copy's folder. If the compared files or the destination's folder change, compare again before deciding. Turning off a destination, removing its configuration or choosing a different folder does not prove that GitHub removed anything and does not delete the previous copies. Copies left in a destination that is now off for their source stay as they are: they are no longer updated, nothing can be chosen for them, and where one is still listed it reads **Off for this source**.
 
 ### Updating the app
 
@@ -754,6 +754,8 @@ These commands only save; the next check delivers.
 `! alpha (Codex): Update held: edited locally`, and the commands they suggest include `--destination`. Settle one
 copy with `tss resolve REPO ITEM ACTION --destination ID`; without `--destination`, the Copilot copy is settled.
 A destination that does not receive that source's type is refused, and the message names the ones that do.
+`tss check` leaves out a destination that is off for the source. `tss status` can still list items you kept as yours
+there; their section says **Off for this source** and suggests no command.
 An empty listing is confirmed for each destination on its own: plain `--delete-all` confirms only the Copilot copy, and
 `tss check REPO --delete-all --destination ID` confirms that destination's.
 

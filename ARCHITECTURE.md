@@ -412,7 +412,10 @@ destination that is already on counts as reaching it.
 
 **Per-copy addressing.** Each lane report and each look at the disk has one entry per destination copy
 (`RepoReport::copies` holds `CopyReport`s, `VerifyReport::copies` holds `CopyVerify`s: destination ID, name and
-outcome or rows). Choosing on a copy is addressed by
+outcome or rows). A lane has entries only in the destinations the source delivers it to: a check runs it only there,
+and a look at the disk walks a destination only for the lanes delivered there (and skips a destination no lane
+reaches). A destination that is off for a source has no entry for it, even while a record of that source remains there.
+Choosing on a copy is addressed by
 (lane ID, destination ID): `resolve_at`, `diff_at` and `preview_at`; the shorter calls mean Copilot. A comparison made
 with Show changes is kept with the destination it was made of (`SkillComparison::dest`, `FileReview::dest`) next to the
 root-bound binding and the file identity, and an overwrite of another destination's copy is refused with "The
@@ -434,6 +437,11 @@ confirms one copy's empty listing, and `tss resolve REPO ITEM ACTION --destinati
 another destination's copy carries that destination's name after the item (`! alpha (Codex): Update held: edited
 locally`); Copilot's rows keep today's wording. A destination that is unknown, or that does not receive the source's
 type (its route is off), is a bad command line (exit 3) and names the destinations that do; nothing is written.
+So `tss check` never shows a destination that is off for the source. `tss status` also adds each lane's last check and
+kept items from that destination's records (`last_check_at`, `kept_at`), so when another lane brings it to look at a
+destination, a lane that is off there but still has kept items gets a section headed "Off for this source"
+(`board::DESTINATION_OFF_TAG`, as in the window). Its rows suggest no command, since `resolve_at` would refuse it, and
+it never raises the exit code.
 
 ## Deciding: the reconcile table
 

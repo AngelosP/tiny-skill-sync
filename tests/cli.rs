@@ -979,6 +979,24 @@ fn a_copy_cannot_be_settled_in_a_destination_that_is_off_for_its_source() {
 }
 
 #[test]
+fn a_copy_kept_in_a_destination_that_is_off_for_its_source_is_shown_without_a_command() {
+    let host = TestHost::new("cli-off-kept");
+    host.remote.put("o/one", "skills/mine/SKILL.md", "upstream\n");
+    expect(&tss(&host, "add https://github.com/o/one/tree/main/skills --yes"), 0, &[]);
+    expect(&tss(&host, "destination claude default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &["[fx] in Claude Code [claude]: Up to date"]);
+    std::fs::write(host.world.claude_skills().join("alpha").join("SKILL.md"), "mine, in Claude Code\n").unwrap();
+    expect(&tss(&host, "resolve fx alpha keep --destination claude"), 0, &["is now yours"]);
+    expect(&tss(&host, "source fx destination claude skills=off"), 0, &[]);
+
+    // o/one still sends its skills to Claude Code, so status looks there and lists the copy fx left as off. It offers
+    // no command, because `tss resolve` refuses a destination that is off for the source.
+    let ran = tss(&host, "status");
+    expect(&ran, 0, &["[fx] in Claude Code [claude]: Off for this source", "This destination is off for this source", "alpha (Claude Code): Kept as yours"]);
+    assert!(!ran.out.contains("tss resolve fx alpha"), "a command that is refused is suggested:\n{ran:?}");
+}
+
+#[test]
 fn status_shows_one_entry_per_source_grouped_by_type_from_what_was_seen() {
     use tiny_skill_sync::inventory::{Summary, SummaryNote};
     let host = TestHost::new("cli-status-seen");
