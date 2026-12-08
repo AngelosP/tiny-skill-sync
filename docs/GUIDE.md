@@ -506,9 +506,8 @@ number in `window.txt`). Hovering alone does not resize either pane.
     (skills you edited are kept, and files you added stay where they are); agents, instruction files and plugins stay
     installed either way.
 - **What it holds,** grouped under **Skills**, **Agents**, **Instructions** and **Plugins**. Each type shows its
-  detected count, including zero; a type that is off also says **Sync off**. Sections can be expanded or collapsed; a
-  collapsed one is a white card of its own, like the **Sync every** card above it, and an open one is a plain heading
-  above its items. Each type's header has an **On** or **Off** switch at its right end. It is the same setting as
+  detected count, including zero; a type that is off also says **Sync off**. On a saved source or a preview, click a section header to show or hide the rows below it. The header stays where you clicked it, even near the bottom of the page.
+  Each type's header has a separate **On** or **Off** switch at its right end. It is the same setting as
   that type's choice in **What to sync**, so the two always agree: switching it sets **On** or **Off** for this
   source, and **Default** is chosen in **What to sync**.
   Type-section text names the type, its detected count and expanded/collapsed state. **What to sync** also collapses;

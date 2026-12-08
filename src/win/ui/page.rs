@@ -14,7 +14,7 @@ use destinations::{MAX_DESTINATIONS, SourceDestinations};
 
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 
-use super::control::{CopyChoice, Deco, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, radio_detail_parts, section_summary_fits, two_lines};
+use super::control::{CopyChoice, Deco, HeaderMetrics, Item, Kind, Look, Mark, RowBand, RowCmd, Surface, radio_detail_parts, two_lines};
 use super::paint::{BandArt, Font, Rect, Tone, glyph};
 use super::sentence;
 use super::theme::{self, Role};
@@ -1461,12 +1461,19 @@ fn preview_banner(o: &mut Out, draft: &SourceDraft, global: &GlobalSettings, x: 
 /// Which types the source syncs, whether it takes repository-specific items, and its folder rules.
 fn what_to_sync(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i32, y: i32, cw: i32) -> i32 {
     let open = SectionKey::WhatToSync.is_open(p.sections, p.draft.is_some());
-    let marks = KINDS.into_iter().map(|kind| (kind_glyph(kind), if type_enabled(p, kind) { Role::Text } else { Role::Text3 })).collect::<Vec<_>>();
-    let states =
-        KINDS.into_iter().map(|kind| format!("{} {}", kind.heading(), if type_enabled(p, kind) { "on" } else { "off" })).collect::<Vec<_>>().join("; ");
-    let summary = if open { None } else { destinations::collapsed_summary(destinations.catalogue) };
-    let mut text = format!("What to sync, {}. {states}", expanded_text(open));
-    if let Some(s) = &summary {
+    let mut marks = Vec::with_capacity(KINDS.len());
+    let mut text = format!("What to sync, {}. ", expanded_text(open));
+    for kind in KINDS {
+        if !marks.is_empty() {
+            text.push_str("; ");
+        }
+        let on = type_enabled(p, kind);
+        text.push_str(kind.heading());
+        text.push_str(if on { " on" } else { " off" });
+        marks.push((kind_glyph(kind), if on { Role::Text } else { Role::Text3 }));
+    }
+    let summary = destinations::collapsed_summary(destinations.catalogue);
+    if let Some(s) = summary.as_ref().filter(|_| !open) {
         text.push_str(" · ");
         text.push_str(s);
     }
@@ -1559,10 +1566,12 @@ fn sections(o: &mut Out, p: &SourcePage, destinations: &SourceDestinations, x: i
         let open = SectionKey::Kind(k.kind).is_open(p.sections, p.draft.is_some());
         let detected = v.detected.map(|found| found[kind_index(k.kind)]).unwrap_or(k.found.unwrap_or(k.rows.len() as u32));
         let on = kind_is_on(p, k);
-        let count = if on { detected.to_string() } else { format!("{detected} · Sync off") };
-        let heading = format!("{} ({count})", k.kind.heading());
-        let warn = !open && on && kind_badge(k).1;
-        let mut text = if warn { format!("{heading}, collapsed. Needs your attention.") } else { format!("{heading}, {}.", expanded_text(open)) };
+        let heading = format!("{} ({detected}{})", k.kind.heading(), if on { "" } else { " · Sync off" });
+        let warn = on && kind_badge(k).1;
+        let mut text = format!("{heading}, {}.", expanded_text(open));
+        if !open && warn {
+            text.push_str(" Needs your attention.");
+        }
         let summary = if on && k.kind != SourceKind::Plugins {
             let n = if destinations.catalogue.is_empty() {
                 k.rows.iter().flat_map(|r| &r.copies).map(|c| c.destination_id.as_str()).collect::<HashSet<_>>().len()
@@ -1643,10 +1652,6 @@ fn expanded_text(open: bool) -> &'static str {
     if open { "expanded" } else { "collapsed" }
 }
 
-fn section_height(open: bool) -> i32 {
-    if open { 28 } else { CARD_ROW_H }
-}
-
 /// Whether the settings of a source can be changed now: not while its preview is being read or saved.
 fn is_editable(p: &SourcePage) -> bool {
     p.draft.is_none_or(|draft| !matches!(draft.stage, DraftStage::Loading | DraftStage::Saving | DraftStage::AlreadySetUp(_)))
@@ -1668,29 +1673,29 @@ struct Header {
     switch: Option<HeaderSwitch>,
 }
 
-/// A section's header, which has a card of its own while the section is closed and none while it is open. Whichever
-/// part of it the pointer is over, all of it lights up. Returns its bottom.
-fn section_header(o: &mut Out, [x, y, cw]: [i32; 3], header: Header) -> i32 {
-    let open = matches!(header.look, Look::Section { open: true, .. });
+/// Opening a section changes only what is below this card, not its bounds or either click target.
+fn section_header(o: &mut Out, [x, y, cw]: [i32; 3], mut header: Header) -> i32 {
     let room = if header.switch.is_some() { cw - 16 - TOGGLE_W - 8 } else { cw };
-    let stacked = match &header.look {
-        Look::Section { title, summary: Some(s), warn, marks, .. } if open => {
-            !section_summary_fits(room, o.width(title, Font::Strong), o.width(s, Font::Caption) + 2, *warn, marks.len())
+    let hh = CARD_ROW_H;
+    let at = [x, y, room, hh];
+    if let Look::Section { title, open, warn, summary, .. } = &mut header.look {
+        // Lay out the closed hints before hiding them. A missing warning must not pull the caption onto the title line.
+        let title_w = if *warn || summary.is_some() { o.width(title, Font::Strong) } else { 0 };
+        let summary_w = summary.as_ref().map_or(0, |s| o.width(s, Font::Caption) + 2);
+        o.s.headers[(header.id - id::SECTION_WHAT) as usize] = HeaderMetrics { title: title_w, summary: summary_w, warn: *warn };
+        if *open {
+            *warn = false;
+            if header.id == id::SECTION_WHAT {
+                *summary = None;
+            }
         }
-        _ => false,
-    };
-    let hh = section_height(open) + if stacked { 16 } else { 0 };
-    let at = if open { [x, y, cw, hh] } else { [x + 1, y + 1, cw - 2, hh - 2] };
-    let radius = if open { 4 } else { 5 };
-    o.s.row_bands.push(RowBand { at, round: (radius, radius) });
-    let mark = o.s.decos.len();
-    o.item(header.id, [x, y, room, hh], header.text, header.look, true);
+    }
+    o.fill([x, y, cw, hh], 6, Role::Card, Role::CardBorder);
+    o.s.row_bands.push(RowBand { at: [x + 1, y + 1, cw - 2, hh - 2], round: (5, 5) });
+    o.item(header.id, at, header.text, header.look, true);
     if let Some(switch) = header.switch {
         let look = Look::Toggle { on: switch.on };
         o.item(switch.id, [x + cw - 16 - TOGGLE_W, y + (hh - 32) / 2, TOGGLE_W, 32], switch.text, look, switch.enabled);
-    }
-    if !open {
-        o.card(mark, [x, y, cw, hh]);
     }
     y + hh
 }
@@ -3035,6 +3040,8 @@ fn question_button(o: &mut Out, id: i32, at: Rect, text: &str, kind: Kind, enabl
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod section_toggle;
+
     use super::destinations::*;
     use super::*;
     use crate::config::DEFAULT_INTERVAL;
@@ -4516,7 +4523,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_section_header_is_a_card_only_while_closed_and_the_type_headers_have_their_icons() {
+    fn closed_sections_have_their_own_cards_and_the_headers_identify_their_contents() {
         let mut v = four_types();
         v.notes.push(crate::inventory::SummaryNote { kind: None, path: "AGENTS.md".into(), reason: "it is never synced".into() });
         let mut cfg = source_cfg("o/a");
@@ -4528,8 +4535,8 @@ pub(super) mod tests {
                 fits_in(&s, w);
                 let (head, skills) = (item(&s, id::SECTION_WHAT), item(&s, id::SECTION_KIND));
                 let [x, y, hw, hh] = head.at;
-                assert_eq!([x, hw, hh], [PAD_X, w - 2 * PAD_X, if open { 28 } else { 56 }]);
-                assert_eq!((skills.at[0], skills.at[2], skills.at[3]), (x, hw - 16 - TOGGLE_W - 8, 28), "a type's header leaves room for its switch");
+                assert_eq!([x, hw], [PAD_X, w - 2 * PAD_X]);
+                assert_eq!((skills.at[0], skills.at[2]), (x, hw - 16 - TOGGLE_W - 8), "a type's header leaves room for its switch");
                 let state = if open { "expanded" } else { "collapsed" };
                 assert_eq!(head.text, format!("What to sync, {state}. Skills on; Agents off; Instructions on; Plugins on"));
                 assert_eq!(
@@ -4549,25 +4556,25 @@ pub(super) mod tests {
                         _ => None,
                     })
                     .collect();
-                let on_header = |[cx, cy, cw, ch]: Rect| cx < x + hw && x < cx + cw && cy < y + hh && y < cy + ch;
-                if open {
-                    assert!(!cards.iter().any(|&c| on_header(c)), "at {w}: an open header is drawn on a card: {cards:?}");
-                } else {
-                    assert_eq!(cards.iter().filter(|&&c| on_header(c)).collect::<Vec<_>>(), [&[x, y, hw, hh]], "at {w}: a closed header is a card of its own");
-                }
                 if !open {
+                    assert_eq!(hh, 56);
+                    assert_eq!(cards.iter().filter(|&&c| overlaps(c, head.at)).collect::<Vec<_>>(), [&head.at], "at {w}: a closed header is a card of its own");
                     assert_eq!(skills.at[1], y + hh + GAP, "at {w}: a closed What to sync is spaced like a type section");
                     assert!(!s.items.iter().any(|i| [id::SOURCE_TYPE, id::REPO_ITEMS, id::FOLDER_RULES].contains(&i.id)));
                     continue;
                 }
-                let card = [x, y + 32, hw, skills.at[1] - GAP - (y + 32)];
-                assert!(cards.contains(&card), "at {w}: no card {card:?} under the header in {cards:?}");
+                let list = item(&s, id::SOURCE_TYPE).at;
+                let card = cards.iter().find(|&&c| overlaps(c, list)).expect("the type choices have a card");
+                assert_eq!(card[1] + card[3] + GAP, skills.at[1], "at {w}: the choices end before the next section");
                 let drawn = s.decos.iter().filter_map(|d| match d {
                     Deco::Glyph { at, .. } | Deco::Text { at, .. } => Some(at[1]),
                     Deco::Fill { .. } | Deco::BandPrint { .. } | Deco::Logo { .. } => None,
                 });
-                let first = s.items.iter().map(|i| i.at[1]).chain(drawn).filter(|&t| t > y && t < card[1] + card[3]).min();
-                assert_eq!(first, Some(y + if w == 900 { 40 } else { 48 }), "at {w}: the card's contents start 8 below its top");
+                let first = s.items.iter().map(|i| i.at[1]).chain(drawn).filter(|&t| t > y && t < card[1] + card[3]).min().unwrap();
+                assert!(first >= y + hh, "at {w}: the contents start below the header");
+                if card[1] >= y + hh {
+                    assert_eq!(first - card[1], if w == 900 { 8 } else { 16 }, "at {w}: the first choice is inset in its card");
+                }
             }
         }
     }
@@ -4857,23 +4864,21 @@ pub(super) mod tests {
                 let s = page_with(&v, &cfg, &HashSet::new(), &sections, w);
                 // `row_pointer` looks a band up by its bottom edge.
                 assert!(s.row_bands.windows(2).all(|pair| pair[0].at[1] + pair[0].at[3] <= pair[1].at[1]), "at {w}: bands in order, apart: {:?}", s.row_bands);
-                // Where a band touches the corner of its card it is round like the card, and nowhere else. A band
-                // that is in no card is an open header's, which is round on its own.
+                let band_of = |i: &Item| s.row_bands.iter().find(|b| b.at[1] <= i.at[1] + i.at[3] / 2 && i.at[1] + i.at[3] / 2 < b.at[1] + b.at[3]).copied();
+                // Where a band touches the corner of its card it is round like the card, and nowhere else.
                 let cards: Vec<Rect> = s.decos.iter().filter_map(|d| if let Deco::Fill { at, fill: Role::Card, .. } = d { Some(*at) } else { None }).collect();
-                let (mut in_cards, mut open_headers) = (0, 0);
                 for band in &s.row_bands {
                     let [bx, by, bw, bh] = band.at;
                     let Some(card) = cards.iter().find(|c| c[0] <= bx && bx + bw <= c[0] + c[2] && c[1] <= by && by + bh <= c[1] + c[3]) else {
-                        assert_eq!((band.round, bh), ((4, 4), section_height(true)), "at {w}: the band {:?} is in no card, so it is an open header's", band.at);
-                        open_headers += 1;
+                        assert!(
+                            s.items.iter().any(|i| matches!(i.look, Look::Section { open: true, .. }) && band_of(i) == Some(*band)),
+                            "only an open header may be outside a card"
+                        );
                         continue;
                     };
                     let want = (if by == card[1] + 1 { 5 } else { 0 }, if by + bh == card[1] + card[3] - 1 { 5 } else { 0 });
                     assert_eq!(band.round, want, "at {w}: the corners of the band {:?} in its card {card:?}", band.at);
-                    in_cards += 1;
                 }
-                assert!(in_cards > 0 && open_headers > 0, "at {w}: bands in cards: {in_cards}, open headers: {open_headers}; both kinds are on this page");
-                let band_of = |i: &Item| s.row_bands.iter().find(|b| b.at[1] <= i.at[1] + i.at[3] / 2 && i.at[1] + i.at[3] / 2 < b.at[1] + b.at[3]).copied();
                 for i in s.items.iter().filter(|i| matches!(i.look, Look::Section { .. } | Look::Row { .. })) {
                     let band = band_of(i).unwrap_or_else(|| panic!("at {w}: {} ({:?}) lights nothing up", i.id, i.text)).at;
                     let section = matches!(i.look, Look::Section { .. });

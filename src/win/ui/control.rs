@@ -336,6 +336,8 @@ pub struct Surface {
     /// Full item rows and section headers in page order, including any details and buttons below a row's heading.
     /// Sorted from the top and never overlapping.
     pub row_bands: Vec<RowBand>,
+    /// Section ink is laid out with the closed hints even when those hints are not painted.
+    pub(super) headers: [HeaderMetrics; (page::id::SECTION_NEVER - page::id::SECTION_WHAT + 1) as usize],
     /// The height of everything, in DIPs; more than the panel shows makes it scroll.
     pub height: i32,
 }
@@ -362,6 +364,8 @@ struct Panel {
     children: Vec<HWND>,
     bg: Role,
     scroll: i32,
+    /// A visible header just collapsed. Keep only the trailing space needed at the current offset.
+    hold_scroll: bool,
     dpi: u32,
     row_tip: HWND,
 }
@@ -697,6 +701,13 @@ fn row_parts([x, y, w, h]: Rect, name_w: i32, pill_w: i32, commands: &[RowCmd]) 
     RowParts { mark: [x + 16, y, 16, h], name, icons, pill, clipped_pill: pw != pill_w }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HeaderMetrics {
+    pub title: i32,
+    pub summary: i32,
+    pub warn: bool,
+}
+
 struct SectionParts {
     chevron: Rect,
     icon: Rect,
@@ -711,7 +722,7 @@ fn section_marks_width(n_marks: usize) -> i32 {
     if n_marks > 0 { 12 + 22 * n_marks as i32 } else { 0 }
 }
 
-pub(super) fn section_summary_fits(w: i32, title_w: i32, summary_w: i32, warn: bool, n_marks: usize) -> bool {
+fn section_summary_fits(w: i32, title_w: i32, summary_w: i32, warn: bool, n_marks: usize) -> bool {
     w - section_marks_width(n_marks) - 52 - 8 >= title_w + 2 + if warn { 22 } else { 0 } + summary_w + 8
 }
 
@@ -1004,19 +1015,19 @@ fn draw_ctl(hwnd: HWND) {
         Look::Section { title, icon, open, marks, warn, summary } => {
             // The panel lights the whole header under the pointer; only a press is drawn here.
             if tint == Role::Sel {
-                let [sx, sy, sw, sh] = if *open { c.at } else { [x + 1, y + 1, w - 2, h - 2] };
-                paint::fill([sx, sy, sw, sh], if *open { 4 } else { 5 }, tint, Role::None);
+                paint::fill([x + 1, y + 1, w - 2, h - 2], 5, tint, Role::None);
             }
-            let title_w = if *warn || summary.is_some() { paint::measure(title, Font::Strong, 0, dpi).0 } else { 0 };
-            let summary_w = summary.as_ref().map_or(0, |s| paint::measure(s, Font::Caption, 0, dpi).0 + 2);
-            let parts = section_parts(c.at, title_w, *warn, marks.len(), summary_w);
+            let Some(Ok(panel)) = panel_of(unsafe { GetParent(hwnd) }).map(RefCell::try_borrow) else { return };
+            let slot = (unsafe { GetDlgCtrlID(hwnd) } - page::id::SECTION_WHAT) as usize;
+            let Some(m) = panel.surface.headers.get(slot) else { return };
+            let parts = section_parts(c.at, m.title, m.warn, marks.len(), m.summary);
             if let (Some(at), Some(text)) = (parts.summary, summary) {
                 paint::line(at, text, Font::Caption, Role::Text2);
             }
             paint::glyph(parts.chevron, if *open { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }, 14, Role::Text2);
             paint::glyph(parts.icon, *icon, 16, Role::Text);
             paint::line(parts.title, title, Font::Strong, Role::Text);
-            if let Some(at) = parts.warn {
+            if let Some(at) = parts.warn.filter(|_| *warn) {
                 paint::glyph(at, glyph::WARN, 14, Tone::Warn.ink());
             }
             for (&at, &(mark, ink)) in parts.marks.iter().zip(marks) {
@@ -1219,7 +1230,6 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            unsafe { SetFocus(hwnd) };
             if let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) {
                 if matches!(c.look, Look::Splitter) {
                     c.drag_offset = Some(i32::from(lp as i16));
@@ -1231,6 +1241,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     remove_tools(hwnd, &mut c);
                 }
             }
+            unsafe { SetFocus(hwnd) };
             unsafe { SetCapture(hwnd) };
             if unsafe { GetCapture() } != hwnd {
                 if let Some(Ok(mut c)) = ctl_of(hwnd).map(RefCell::try_borrow_mut) {
@@ -1349,7 +1360,16 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 0;
         }
         WM_SETFOCUS => {
-            unsafe { SendMessageW(GetParent(hwnd), WM_REVEAL, hwnd as usize, 0) };
+            // Clicking the visible part of a clipped header must not scroll it out from under the pointer.
+            let pointer_header = ctl_of(hwnd).is_some_and(|c| {
+                c.try_borrow().is_ok_and(|c| {
+                    let switch = page::id::KIND_SWITCH..page::id::KIND_SWITCH + 4;
+                    c.down && (matches!(c.look, Look::Section { .. }) || switch.contains(&unsafe { GetDlgCtrlID(hwnd) }))
+                })
+            });
+            if !pointer_header {
+                unsafe { SendMessageW(GetParent(hwnd), WM_REVEAL, hwnd as usize, 0) };
+            }
             invalidate(hwnd);
         }
         WM_KILLFOCUS | WM_ENABLE => {
@@ -1401,6 +1421,7 @@ pub fn panel(parent: HWND, id: i32, bg: Role) -> HWND {
         children: Vec::new(),
         bg,
         scroll: 0,
+        hold_scroll: false,
         dpi: dpi_of(parent),
         row_tip: null_mut(),
     })));
@@ -1462,10 +1483,9 @@ pub fn set(panel: HWND, surface: Surface) {
     let dpi = dpi_of(panel);
     let moved_dpi = dpi != p.dpi;
     p.dpi = dpi;
-    let mut changed = moved_dpi || p.surface.decos != surface.decos || p.surface.height != surface.height;
-    if (moved_dpi || p.surface.row_bands != surface.row_bands || p.surface.source_id != surface.source_id) && p.hot_band.take().is_some() {
-        changed = true;
-    }
+    let same_page = !moved_dpi && p.surface.source_id == surface.source_id;
+    let mut changed = moved_dpi || p.surface.decos != surface.decos || p.surface.headers != surface.headers || p.surface.height != surface.height;
+    let mut keep_hover = false;
     let old_items = std::mem::take(&mut p.surface.items);
     let index: HashMap<i32, usize> = old_items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
     let captured = unsafe { GetCapture() };
@@ -1480,6 +1500,15 @@ pub fn set(panel: HWND, surface: Surface) {
             Some((pos, (hwnd, before))) if !hwnd.is_null() => {
                 reorder |= pos < last;
                 last = pos;
+                if same_page
+                    && before.at == item.at
+                    && let (Look::Section { open: was, .. }, Look::Section { open, .. }) = (&before.look, &item.look)
+                    && was != open
+                {
+                    let (_, top, _, h) = pixels(item.at, p.scroll, dpi);
+                    p.hold_scroll |= !open && top < page && top + h > 0;
+                    keep_hover |= p.hot_band.is_some_and(|(_, band)| band.at[1] == item.at[1] + 1);
+                }
                 // Row ids are positional. Even identical-looking items may be from different
                 // repositories, so don't carry a captured press across a new surface.
                 if matches!(before.look, Look::Row { .. }) && (hwnd == captured || moved_dpi || before != *item) {
@@ -1534,6 +1563,10 @@ pub fn set(panel: HWND, surface: Surface) {
             after = hwnd;
         }
         children.push(hwnd);
+    }
+    p.hold_scroll &= same_page && p.scroll > (scale(surface.height, dpi) - page).max(0);
+    if (!same_page || !keep_hover && p.surface.row_bands != surface.row_bands) && p.hot_band.take().is_some() {
+        changed = true;
     }
     p.children = children.clone();
     p.surface = surface;
@@ -1737,8 +1770,8 @@ fn client_height(hwnd: HWND) -> i32 {
 }
 
 fn update_scrollbar(panel: HWND) {
-    let Some((height, scroll)) = panel_of(panel).and_then(|c| c.try_borrow().ok().map(|p| (scale(p.surface.height, p.dpi), p.scroll))) else { return };
     let page = client_height(panel);
+    let Some((height, scroll)) = panel_of(panel).and_then(|c| c.try_borrow().ok().map(|p| (p.scroll_height(page), p.scroll))) else { return };
     let si = SCROLLINFO {
         cbSize: size_of::<SCROLLINFO>() as u32,
         fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
@@ -1759,14 +1792,16 @@ fn update_scrollbar(panel: HWND) {
 fn scroll_to(panel: HWND, to: i32) {
     let Some(cell) = panel_of(panel) else { return };
     let page = client_height(panel);
-    let (delta, now, redraw) = {
+    let (delta, now, redraw, held) = {
         let Ok(mut p) = cell.try_borrow_mut() else { return };
-        let max = (scale(p.surface.height, p.dpi) - page).max(0);
+        let max = (p.scroll_height(page) - page).max(0);
         let to = to.clamp(0, max);
         let delta = p.scroll - to;
+        let held = p.hold_scroll;
         p.scroll = to;
+        p.hold_scroll &= to > (scale(p.surface.height, p.dpi) - page).max(0);
         let had_hover = delta != 0 && p.hot_band.take().is_some();
-        (delta, to, p.bg == Role::None || had_hover)
+        (delta, to, p.bg == Role::None || had_hover, held)
     };
     if delta == 0 {
         return;
@@ -1774,7 +1809,12 @@ fn scroll_to(panel: HWND, to: i32) {
     let si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_POS, nMin: 0, nMax: 0, nPage: 0, nPos: now, nTrackPos: 0 };
     unsafe {
         ScrollWindowEx(panel, 0, delta, null(), null(), null_mut(), null_mut(), SW_SCROLLCHILDREN | SW_INVALIDATE);
-        SetScrollInfo(panel, SB_VERT, &si, 1);
+        if held {
+            // Drop the borrowed space as the user scrolls back; they cannot scroll down into it again.
+            update_scrollbar(panel);
+        } else {
+            SetScrollInfo(panel, SB_VERT, &si, 1);
+        }
         if redraw {
             // Neither the parent's background nor the pointer moves with the scrolled pixels.
             RedrawWindow(panel, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -1792,9 +1832,16 @@ fn scroll_by(panel: HWND, delta: i32) {
     scroll_to(panel, scroll_offset(panel) + delta);
 }
 
+impl Panel {
+    fn scroll_height(&self, page: i32) -> i32 {
+        let height = scale(self.surface.height, self.dpi);
+        if self.hold_scroll { height.max(self.scroll + page) } else { height }
+    }
+}
+
 /// Can it scroll at all?
 fn scrolls(panel: HWND) -> bool {
-    panel_of(panel).and_then(|c| c.try_borrow().ok().map(|p| scale(p.surface.height, p.dpi) > client_height(panel))).unwrap_or(false)
+    panel_of(panel).and_then(|c| c.try_borrow().ok().map(|p| p.hold_scroll || scale(p.surface.height, p.dpi) > client_height(panel))).unwrap_or(false)
 }
 
 fn on_vscroll(panel: HWND, code: i32) {
@@ -2130,7 +2177,7 @@ pub fn tip(ctl: HWND, text: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow, WS_OVERLAPPEDWINDOW};
 
@@ -2420,7 +2467,7 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
-    fn test_panel() -> (HWND, HWND) {
+    pub(in crate::win::ui) fn test_panel() -> (HWND, HWND) {
         register();
         assert!(register_class("TinySkillSyncTestTop", Some(record), null_mut()));
         let top = unsafe {
@@ -2578,7 +2625,7 @@ mod tests {
         unsafe { DestroyWindow(top) };
     }
 
-    fn printed_colors(child: HWND, points: &[(i32, i32)]) -> Vec<u32> {
+    pub(in crate::win::ui) fn printed_colors(child: HWND, points: &[(i32, i32)]) -> Vec<u32> {
         use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject};
 
         let dpi = dpi_of(child);

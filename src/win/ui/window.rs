@@ -559,13 +559,16 @@ type Plan = Vec<(HWND, Option<(Rect, Surface)>)>;
 fn lay_out(st: &Win, preferred: i32, w: i32, h: i32, bar: i32, fit: Fit) -> Plan {
     let p = st.p;
     let Some(snap) = &st.snap else { return Vec::new() };
-    // Laid out again without the scroll bar's width when it does not fit.
-    let fitted = |at: Rect, make: &dyn Fn(i32) -> Surface| {
+    let fitted = |at: Rect, reserve_bar: bool, make: &dyn Fn(i32) -> Surface| {
         if at[2] == 0 || at[3] == 0 {
             return None;
         }
+        let narrow = (at[2] - bar).max(0);
+        if reserve_bar {
+            return Some((at, make(narrow)));
+        }
         let surface = make(at[2]);
-        let surface = if surface.height > at[3] { make((at[2] - bar).max(0)) } else { surface };
+        let surface = if surface.height > at[3] { make(narrow) } else { surface };
         Some((at, surface))
     };
     let splitter = |at: Rect| (at[2] > 0 && at[3] > 0).then(|| (at, page::splitter(at[2], at[3])));
@@ -576,9 +579,9 @@ fn lay_out(st: &Win, preferred: i32, w: i32, h: i32, bar: i32, fit: Fit) -> Plan
             (p.nav, None),
             (p.page, None),
             (p.head, Some((l.head, page::diff_head(d, &l, fit)))),
-            (p.files, fitted(l.split.list, &|w| page::diff_files(d, w, fit))),
+            (p.files, fitted(l.split.list, false, &|w| page::diff_files(d, w, fit))),
             (p.splitter, splitter(l.split.splitter)),
-            (p.code, fitted(l.split.page, &|w| page::diff_code(d, w, fit))),
+            (p.code, fitted(l.split.page, false, &|w| page::diff_code(d, w, fit))),
         ];
     }
     let body = (h - HERO_H).max(0);
@@ -587,11 +590,13 @@ fn lay_out(st: &Win, preferred: i32, w: i32, h: i32, bar: i32, fit: Fit) -> Plan
     let can_sync = snap.cfg.repos().iter().any(|r| r.enabled);
     let welcome = Page::Repo(String::new());
     let shown = st.page.as_ref().unwrap_or(&welcome);
+    // Opening a section can add a scroll bar. Keep the cards above it at the same width in either state.
+    let source = matches!(st.page, Some(Page::Repo(_))) || st.page == Some(Page::Add) && snap.draft.is_some();
     vec![
         (p.hero, Some(([0, 0, w, HERO_H], page::hero(&hero, snap.health, can_sync, w, fit)))),
-        (p.nav, fitted(l.list, &|w| page::nav(&snap.sources, shown, w, body, fit))),
+        (p.nav, fitted(l.list, false, &|w| page::nav(&snap.sources, shown, w, body, fit))),
         (p.splitter, splitter(l.splitter)),
-        (p.page, fitted(l.page, &|w| page_of(st, snap, w, fit))),
+        (p.page, fitted(l.page, source, &|w| page_of(st, snap, w, fit))),
         (p.head, None),
         (p.files, None),
         (p.code, None),
