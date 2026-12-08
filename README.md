@@ -8,7 +8,7 @@ This small Windows tray app checks on a schedule, updates unchanged copies and h
 Choose where each source goes. Copilot and your own folders also take agents and instructions; CLI plugins install in Copilot.
 You decide what happens next, separately for each copy.
 
-![Demo: the tray uses about 0.5 MiB of RAM, 0 ms of CPU time and no disk reads or writes over 10 idle seconds. Then a GitHub folder is added, skills update on schedule, and a local edit is kept.](docs/demo.gif)
+![Demo: the tray uses about 0.3 MiB of RAM, 0 ms of CPU time and no disk reads or writes over 10 idle seconds. Then a GitHub folder is added and sent to Copilot, Claude Code and Codex, skills update on schedule, and a local edit is kept.](docs/demo.gif)
 
 *Real app, throwaway demo data. The five-minute scheduled wait is shortened.
 [Read the demo as text](#what-the-demo-shows).*
@@ -82,19 +82,19 @@ Skill downloads are copied, never run.
 
 ### What the demo shows
 
-1. The opening panel shows the measurement from the end of this recording: with three sources set up and the window closed, the tray used about **0.5 MiB of RAM**, **0 ms of CPU time** and **no disk reads or writes** over 10 idle seconds.
+1. The opening panel shows the measurement from the end of this recording: with three sources set up and the window closed, the tray used about **0.3 MiB of RAM**, **0 ms of CPU time** and **no disk reads or writes** over 10 idle seconds.
 2. Add a public repository's skills folder. Two other public sources are already set up: one with skills, one with
    agents and instructions. The dialog offers the usual schedule, once a day; the demo then sets this source to
    every 5 minutes, the shortest allowed, so its next check comes soon.
-3. Open the source with agents and instructions, and its **What to sync** list: skills, agents, instructions and
+3. The preview's **Destinations** list sends the skills to Copilot, Claude Code and Codex. Claude Code and Codex were turned on once in Settings, and every source follows that.
+4. Open the source with agents and instructions, and its **What to sync** list: skills, agents, instructions and
    plugins all sync the same way, and each type can be turned off. Plugins install through GitHub Copilot CLI; the
    demo repositories have none.
-4. The new skills appear in the app and are verified on disk in an isolated copy of the Copilot folders, next to the
-   other sources' skills, agents and instructions.
-5. Change a file on GitHub and let the next scheduled check install it. The five-minute wait is cut from the GIF.
-6. Edit a managed file locally. An upstream update is held, and **Show changes** explains the difference.
-7. Choose **Keep my version**. That skill stays yours and the other skills stay in sync.
-8. Close the window. The app keeps working from the tray. The solid green tray icon, shown enlarged, means all is
+5. The new skills appear in the app with a line for each agent's copy, and are verified on disk in isolated copies of the Copilot, Claude Code and Codex folders, next to the other sources' skills, agents and instructions.
+6. Change a file on GitHub and let the next scheduled check install it in every agent's copy. The five-minute wait is cut from the GIF.
+7. Edit Copilot's copy of a managed file. Only that copy's update is held, the Claude Code and Codex copies take it, and **Show changes** explains the difference.
+8. Choose **Keep my version**. Copilot's copy of that skill stays yours; the other copies and skills stay in sync.
+9. Close the window. The app keeps working from the tray. The solid green tray icon, shown enlarged, means all is
    well.
 
 ## More

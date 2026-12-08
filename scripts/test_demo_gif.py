@@ -21,11 +21,11 @@ class DemoGifTests(unittest.TestCase):
         self.scenes = [
             dict(shot="shot.png", heading=f"Scene {i + 1}", caption="Only demo data.",
                  footer="A readable caption.", duration=4000, focus=[30, 30, 300, 80], arrow="below", tray=i == 7)
-            for i in range(8)
+            for i in range(9)
         ]
         self.scenes.append(dict(
             card=dict(title="Waiting in the tray", figures=[["0.7 MiB", "memory"], ["0 ms", "CPU time"], ["0", "disk reads or writes"]]),
-            heading="Scene 9", caption="Measured numbers.", footer="A readable caption.", duration=4000, tray=False))
+            heading="Scene 10", caption="Measured numbers.", footer="A readable caption.", duration=4000, tray=False))
         self.manifest = self.root / "story.json"
         self.manifest.write_text(json.dumps(self.scenes), encoding="utf-8")
 
@@ -41,22 +41,22 @@ class DemoGifTests(unittest.TestCase):
         with Image.open(first) as gif:
             self.assertEqual(gif.size, (960, 760))
             # Four frames for each screenshot as its arrow moves in, one for the card.
-            self.assertEqual(gif.n_frames, 33)
+            self.assertEqual(gif.n_frames, 37)
             self.assertEqual(gif.info["loop"], 0)
             duration = 0
             for index in range(gif.n_frames):
                 gif.seek(index)
                 duration += gif.info["duration"]
-            self.assertEqual(duration, 36_000)
+            self.assertEqual(duration, 40_000)
 
     def test_a_card_shows_its_figures_and_the_enlarged_tray_icon_without_an_arrow(self):
         def card_frame(value):
-            self.scenes[8]["card"]["figures"][0][0] = value
+            self.scenes[9]["card"]["figures"][0][0] = value
             self.write_scenes()
             output = self.root / f"{value}.gif"
             encode(self.manifest, output)
             with Image.open(output) as gif:
-                gif.seek(32)
+                gif.seek(36)
                 self.assertEqual(gif.info["duration"], 4000, "the card is one frame for its whole scene")
                 return gif.convert("RGB")
 
@@ -74,7 +74,7 @@ class DemoGifTests(unittest.TestCase):
         self.assertTrue(108 <= changed[1] and changed[3] <= 708, f"only the card's body changes: {changed}")
 
     def test_refuses_a_figure_too_wide_for_the_card(self):
-        self.scenes[8]["card"]["figures"][1][1] = "a label far too long to sit under its figure in the card"
+        self.scenes[9]["card"]["figures"][1][1] = "a label far too long to sit under its figure in the card"
         self.write_scenes()
         with self.assertRaisesRegex(ValueError, "too wide"):
             encode(self.manifest, self.root / "demo.gif")

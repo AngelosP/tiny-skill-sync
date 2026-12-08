@@ -7,7 +7,9 @@
   the automatic-update scene really waits for a five-minute scheduled check.
   Two more public repositories, AngelosP/team-copilot-skills and
   AngelosP/copilot-agents-and-rules, are only read (from main) so the window shows
-  several sources and kinds. The last capture closes the window; the app's memory, CPU
+  several sources and kinds. Claude Code and Codex are turned on for skills in the
+  throwaway settings, so every skill also goes to their (throwaway) folders and the
+  window shows a line per agent. The last capture closes the window; the app's memory, CPU
   and disk use are then measured in the tray (failing above the bench budget) and shown
   on the first scene.
   Only the app's own windows are captured (PrintWindow), never the desktop.
@@ -66,11 +68,24 @@ function Wait-PublicDemo([string]$Commit, [string]$Relative, [string]$Blob) {
     } 'the public commit and listing to agree' 150 15000)
 }
 
-# The fixture's own skills on disk equal its branch. The other demo sources' skills share the folder; they are
-# checked by Assert-DemoFolder.
-function Compare-DemoSkills {
-    $diff = Compare-WithUpstream $skills $fixture $branch 'demo-skills'
+# The fixture's own skills in one agent's skills folder equal its branch. The other demo sources' skills share the
+# folder; they are checked by Assert-DemoFolder.
+function Compare-DemoSkills([string]$Dir) {
+    $diff = Compare-WithUpstream $Dir $fixture $branch 'demo-skills'
     , @($diff | Where-Object { $_ -notmatch '^unexpected: (commit-messages|explain-errors|plan-small-changes)/' })
+}
+
+# Scrolls the page from its top just far enough that the control is wholly in view, as a person scrolling to it would
+# (e2e.ps1, Show-PageControl).
+function Show-DemoControl([IntPtr]$Window, [int]$Id) {
+    $pane = [TssLive]::GetDlgItem($Window, $UiPanel.Page)
+    [void][TssLive]::SendMessageW($pane, 0x115, [IntPtr]6, [IntPtr]::Zero) # WM_VSCROLL, SB_TOP
+    $bottom = ([int[]]([TssLive]::Bounds($pane) -split ','))[3]
+    for ($i = 0; $i -lt 80 -and ([int[]]([TssLive]::Bounds((Get-Ui $Window $UiPanel.Page $Id)) -split ','))[3] -gt $bottom; $i++) {
+        [void][TssLive]::SendMessageW($pane, 0x115, [IntPtr]1, [IntPtr]::Zero) # SB_LINEDOWN
+        Start-Sleep -Milliseconds 30
+    }
+    Start-Sleep -Milliseconds 300
 }
 
 # Every file of a folder of a demo repository's main branch is in the throwaway folder, byte for byte.
@@ -132,7 +147,7 @@ function Get-RowLabel([IntPtr]$Window, [int]$Row, [string]$Shot, [int[]]$Origin)
         }
     } finally { $image.Dispose() }
     $width = $end - $left
-    Assert-Demo ($left -ge 0 -and $width -ge 40 * $scale -and $width -le 160 * $scale) "the row's status label was found in the capture ($width px wide)"
+    Assert-Demo ($left -ge 0 -and $width -ge 40 * $scale -and $width -le 240 * $scale) "the row's status label was found in the capture ($width px wide)"
     $half = [int](11 * $scale)
     @(($Origin[0] + $left), ($Origin[1] + $y - $half), ($Origin[0] + $end), ($Origin[1] + $y + $half)) -join ','
 }
@@ -143,6 +158,14 @@ function Get-RowLabel([IntPtr]$Window, [int]$Row, [string]$Shot, [int[]]$Origin)
 function Save-DemoScene([IntPtr]$Window, [string]$Name, [string]$Heading, [string]$Caption,
                         $Focus, [string]$Arrow, [string]$Footer, [int]$Duration = 4000, [switch]$TrayIcon) {
     Assert-Demo ([TssLive]::Ping($Window, 2000) -ge 0) 'the demo window responds'
+    # The app gives the keyboard focus back to a row after a choice, and a focused row shows its action icons and a
+    # keyboard hint (control.rs). Nobody in the story uses the keyboard, so the focus rests on the window itself. A window
+    # in the background shows no focus.
+    $focused = [TssLive]::Focused($Window)
+    if ($Window -eq $win -and [TssLive]::GetForegroundWindow() -eq $Window -and $focused -ne [IntPtr]::Zero -and $focused -ne $Window) {
+        Assert-Demo ([TssLive]::FocusFrame($Window)) 'the keyboard focus moved from a control to the window'
+        Write-Host "Moved the keyboard focus to the window before $Name."
+    }
     [void](Wait-Live { -not [TssLive]::Pending($Window) } 'the window to finish painting' 10 100)
     Start-Sleep -Milliseconds 400
     $bounds = @([TssLive]::Bounds($Window) -split ',' | ForEach-Object { [int]$_ })
@@ -201,6 +224,9 @@ try {
     $skills = Join-Path $root 'skills'
     $agents = Join-Path $root 'agents'
     $instructions = Join-Path $root 'instructions'
+    $claudeSkills = Join-Path $root 'claude-skills'
+    $codexSkills = Join-Path $root 'codex-skills'
+    $everySkills = @($skills, $claudeSkills, $codexSkills)
     $homeDir = Join-Path $root 'home'
     $report = Join-Path $root 'out\marks.txt'
     New-RunBranch $fixture 'main' $branch
@@ -231,9 +257,16 @@ try {
     $envMap = @{ TSS_BENCH_REPORT = $report; TSS_THEME = $null; TSS_ACCENT = $null } + $quiet
     $child = Get-LiveChildEnv $root $envMap
     Assert-Demo ($child.TSS_HOME -eq $homeDir -and $child.TSS_SKILLS_DIR -eq $skills -and $child.TSS_AGENTS_DIR -eq $agents -and
-        $child.TSS_INSTRUCTIONS_DIR -eq $instructions -and $child.TSS_NO_SAVED_TOKEN -eq '1' -and $child.TSS_GH_EXE -eq $quiet.TSS_GH_EXE -and
+        $child.TSS_INSTRUCTIONS_DIR -eq $instructions -and $child.TSS_CLAUDE_SKILLS_DIR -eq $claudeSkills -and
+        $child.TSS_CODEX_SKILLS_DIR -eq $codexSkills -and $child.TSS_NO_SAVED_TOKEN -eq '1' -and $child.TSS_GH_EXE -eq $quiet.TSS_GH_EXE -and
         $child.TSS_GIT_EXE -eq $quiet.TSS_GIT_EXE -and -not $child.ContainsKey('GH_TOKEN') -and -not $child.ContainsKey('GITHUB_TOKEN')) `
         'the child uses only throwaway app data and the selected sign-in isolation'
+    # Claude Code and Codex are off until chosen. Turned on once, as Settings does, every source sends its skills there
+    # too; agents and instructions stay with Copilot.
+    foreach ($agent in 'claude', 'codex') {
+        $on = Invoke-LiveTss $root @('destination', $agent, 'default', 'skills=on') $quiet
+        Assert-Demo ($on.Code -eq 0) "tss turned on $agent for skills (exit $($on.Code): $($on.Text))"
+    }
     # Saved only; the tray's first check installs them. Once a day, so the five-minute wait reads only the fixture.
     foreach ($extra in $teamSkills, $agentsAndRules) {
         $added = Invoke-LiveTss $root (@('add', $extra, '--every', '1d', '--yes') + $authArgs) $quiet
@@ -255,7 +288,7 @@ try {
     [void](Wait-Live {
         $hero = Read-Hero $win
         $hero.Title -eq 'All items are up to date' -and $hero.Sub -match 'next check in' -and
-        (Test-Path -LiteralPath (Join-Path $skills 'plan-small-changes\SKILL.md'))
+        @($everySkills | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'plan-small-changes\SKILL.md') }).Count -eq 3
     } 'the first check of the saved sources' 120 -Explain { $hero = Read-Hero $win; "headline: '$($hero.Title)'; status: '$($hero.Sub)'" })
     Assert-Demo (Wait-Quiet $report) 'the app finished its first check'
     Click-Ui $win $UiPanel.Nav $UiId.NavAdd
@@ -307,20 +340,42 @@ try {
     [void](Wait-Live { (Read-Ui $win $UiPanel.Page $UiId.Every) -cmatch '^Sync every\r?\n5 minutes$' } 'the preview to sync every 5 minutes' 10 100 -Explain {
         "Sync every: '$(Read-Ui $win $UiPanel.Page $UiId.Every)'; status: '$((Read-Hero $win).Sub)'"
     })
+    # The preview's Destinations card: Copilot takes every type, and Claude Code and Codex take the skills because they
+    # were turned on in Settings.
+    $destRows = @(for ($i = 0; $i -lt 8; $i++) {
+        $t = Read-Ui $win $UiPanel.Page ($UiId.SourceDestRow + $i)
+        if ($null -eq $t) { break }
+        $t -replace '\r?\n', ' / '
+    })
+    $listed = $destRows -join ' | '
+    Assert-Demo ($destRows.Count -eq 3 -and $destRows[0] -cmatch '^Copilot / Skills, agents' -and $destRows[1] -ceq 'Claude Code / Skills / Follows Settings' -and
+        $destRows[2] -ceq 'Codex / Skills / Follows Settings') "the preview sends the skills to Copilot, Claude Code and Codex ($listed)"
+    $inUse = Read-Ui $win $UiPanel.Page $UiId.DestinationsCount
+    Assert-Demo ($inUse -ceq '3 destinations in use') "the preview counts three destinations ($inUse)"
+    Show-DemoControl $win ($UiId.SourceDestRow + 2)
+    $agentRows = @(@(0, 2) | ForEach-Object { , @([TssLive]::Bounds((Get-Ui $win $UiPanel.Page ($UiId.SourceDestRow + $_))) -split ',' | ForEach-Object { [int]$_ }) })
+    Save-DemoScene $win '03-agents' 'Works with Copilot, Claude Code and Codex' 'Each source can go to Copilot, Claude Code, Codex or a folder you choose.' `
+        (@($agentRows[0][0], $agentRows[0][1], $agentRows[1][2], $agentRows[1][3]) -join ',') 'left' `
+        'Claude Code and Codex were turned on once in Settings; every source follows that.' 5000
+    [void][TssLive]::SendMessageW([TssLive]::GetDlgItem($win, $UiPanel.Page), 0x115, [IntPtr]6, [IntPtr]::Zero) # WM_VSCROLL, SB_TOP
+    Start-Sleep -Milliseconds 300
     Click-Ui $win $UiPanel.Page $UiId.ConfirmSource
     # The other sources may already be up to date, so wait for the new one to be listed and installed too.
     [void](Wait-Live {
         @(Read-Nav $win | Where-Object Repo -eq $fixture).Count -eq 1 -and
-        (Test-Path -LiteralPath (Join-Path $skills 'review-notes\SKILL.md')) -and
-        (Test-Path -LiteralPath (Join-Path $skills 'write-tests\SKILL.md')) -and
+        @($everySkills | Where-Object {
+            (Test-Path -LiteralPath (Join-Path $_ 'review-notes\SKILL.md')) -and (Test-Path -LiteralPath (Join-Path $_ 'write-tests\SKILL.md'))
+        }).Count -eq 3 -and
         (Read-Hero $win).Title -eq 'All items are up to date'
     } 'the first install' 120 -Explain { "headline: '$((Read-Hero $win).Title)'; page: '$(Read-Ui $win $UiPanel.Page $UiId.InfoText)'" })
     $nav = @(Read-Nav $win)
     Assert-Demo ($nav.Count -eq 3) 'the window lists the three sources'
     $demoIndex = @($nav | Where-Object Repo -eq $fixture)[0].Index
     $agentsIndex = @($nav | Where-Object Repo -eq $agentsAndRules)[0].Index
-    Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'every installed file equals the fixture'
-    Assert-DemoFolder $teamSkills 'skills' $skills
+    foreach ($dir in $everySkills) {
+        Assert-Demo ((Compare-DemoSkills $dir).Count -eq 0) "every installed file in $(Split-Path -Leaf $dir) equals the fixture"
+        Assert-DemoFolder $teamSkills 'skills' $dir
+    }
     Assert-DemoFolder $agentsAndRules 'agents' $agents
     Assert-DemoFolder $agentsAndRules 'instructions' $instructions
 
@@ -335,13 +390,24 @@ try {
     } 'What to sync to open' 5 50)
     $what = Read-Ui $win $UiPanel.Page $UiId.SectionWhat
     Assert-Demo ($what.EndsWith('Skills on; Agents on; Instructions on; Plugins on')) "every type syncs ($what)"
-    Save-DemoScene $win '03-everything' 'Not just skills' 'Agents, instructions and plugins sync the same way; each type can be turned off.' `
+    # The Destinations card sits above the list of types, so the page scrolls down to the list.
+    Show-DemoControl $win $UiId.RepoItems
+    Save-DemoScene $win '04-everything' 'Not just skills' 'Agents, instructions and plugins sync the same way; each type can be turned off.' `
         { param($shot, $origin) Get-TypeTitles $win $shot $origin } 'right' 'This repo brings 2 agents and 2 instructions. Plugins install through GitHub Copilot CLI.' 5000
     Close-WhatToSync $win
 
     [void](Open-Repo $win $demoIndex)
     Assert-Demo ((Read-Ui $win $UiPanel.Page $UiId.Every) -cmatch '^Sync every\r?\n5 minutes$') 'the demo source syncs every 5 minutes'
-    Save-DemoScene $win '04-installed' 'Your skills are ready for Copilot' 'Installed on disk, next to agents and instructions from two more repos.' `
+    # One row per skill, with a line for each agent's copy.
+    $installed = @(Read-Skills $win | Where-Object { $_.Name -in 'review-notes', 'write-tests' })
+    $shown = ($installed | ForEach-Object { "$($_.Name): $($_.Tag) / $($_.Detail -replace '\r?\n', ' / ')" }) -join ' ;; '
+    Assert-Demo ($installed.Count -eq 2 -and @($installed | Where-Object {
+        $_.Tag -ceq 'All 3 up to date' -and $_.Detail -cmatch '(?m)^Copilot: ' -and $_.Detail -cmatch '(?m)^Claude Code: ' -and $_.Detail -cmatch '(?m)^Codex: '
+    }).Count -eq 2) "each skill row lists its Copilot, Claude Code and Codex copies ($shown)"
+    Close-WhatToSync $win
+    Show-DemoControl $win $UiId.Skill
+    Save-DemoScene $win '05-installed' 'Your skills are ready for Copilot, Claude Code and Codex' `
+        'Installed on disk for each agent, next to agents and instructions from two more repos.' `
         (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' 'On disk: review-notes\SKILL.md and write-tests\SKILL.md'
 
     $updated = "# Review checklist`n`nCheck the happy path.`nCheck error messages too.`n"
@@ -351,23 +417,28 @@ try {
     $up = Get-UpstreamFiles $fixture $commit 'demo-skills'
     Wait-PublicDemo $commit 'review-notes/references/checklist.md' $up['review-notes/references/checklist.md'].Id
     Write-Host 'Waiting for the real five-minute scheduled check; no Sync now command is sent.'
-    $localChecklist = Join-Path $skills 'review-notes\references\checklist.md'
     [void](Wait-Live {
-        (Get-MarkCount $report 'job-poll') -gt $polls -and [IO.File]::ReadAllText($localChecklist) -eq $updated
+        (Get-MarkCount $report 'job-poll') -gt $polls -and
+        @($everySkills | Where-Object { [IO.File]::ReadAllText((Join-Path $_ 'review-notes\references\checklist.md')) -eq $updated }).Count -eq 3
     } 'the automatic update to reach disk' 420 1000 -Explain {
         $hero = Read-Hero $win
         "scheduled checks since the push: $((Get-MarkCount $report 'job-poll') - $polls); headline: '$($hero.Title)'; '$($hero.Sub)'"
     })
     Assert-Demo ((Get-MarkCount $report 'job-check') -eq $checks) 'the update arrived without a manual check'
-    Assert-Demo ((Compare-DemoSkills).Count -eq 0) 'the scheduled update matches GitHub on disk'
-    Save-DemoScene $win '05-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
+    foreach ($dir in $everySkills) {
+        Assert-Demo ((Compare-DemoSkills $dir).Count -eq 0) "the scheduled update matches GitHub in $(Split-Path -Leaf $dir)"
+    }
+    Save-DemoScene $win '06-updated' 'Updates arrive on their own' 'A real scheduled check installed the GitHub change.' `
         (Get-Ui $win $UiPanel.Page $UiId.Skill) 'left' '5-minute wait shortened. The usual default is once a day.'
 
     $localReview = Join-Path $skills 'review-notes\SKILL.md'
     $mine = $review + "`nMy rule: keep feedback kind and specific.`n"
+    $newReview = $review + "`nNew upstream rule: include one example.`n"
     [IO.File]::WriteAllText($localReview, $mine, $utf8)
-    [void](Wait-Live { @(Read-Skills $win | Where-Object Tag -eq 'Edited on this PC').Count -eq 1 } 'the local edit to appear')
-    $commit = Push-Upstream $fixture $branch @(@{ Path = 'demo-skills/review-notes/SKILL.md'; Text = $review + "`nNew upstream rule: include one example.`n" }) 'demo: update an edited skill'
+    [void](Wait-Live {
+        @(Read-Skills $win | Where-Object { $_.Name -eq 'review-notes' -and $_.Detail -cmatch '(?m)^Copilot: Edited on this PC' }).Count -eq 1
+    } 'the local edit to appear')
+    $commit = Push-Upstream $fixture $branch @(@{ Path = 'demo-skills/review-notes/SKILL.md'; Text = $newReview }) 'demo: update an edited skill'
     $up = Get-UpstreamFiles $fixture $commit 'demo-skills'
     Wait-PublicDemo $commit 'review-notes/SKILL.md' $up['review-notes/SKILL.md'].Id
     # Each GitHub server keeps its own answer for up to a minute, so one check may still see the old version (as e2e's
@@ -379,7 +450,7 @@ try {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         do {
             $rows = @(Read-Skills $win)
-            $edited = $rows | Where-Object { $_.Name -eq 'review-notes' -and $_.Detail -match 'Update held' } | Select-Object -First 1
+            $edited = $rows | Where-Object { $_.Name -eq 'review-notes' -and $_.Detail -cmatch '(?m)^Copilot: Edited on this PC . update held' } | Select-Object -First 1
             if (-not $edited) { Start-Sleep -Milliseconds 250 }
         } while (-not $edited -and $wait.Elapsed.TotalSeconds -lt 10)
         if (-not $edited) { $shown = ($rows | ForEach-Object { "$($_.Name): $($_.Tag) / $($_.Detail)" }) -join ' ;; ' }
@@ -388,30 +459,44 @@ try {
     $held = 'the window explicitly reports the held update'
     if (-not $edited) { $held += " (it showed: $shown)" }
     Assert-Demo ($null -ne $edited) $held
+    Assert-Demo ($edited.Tag -ceq "Copilot $([char]0xB7) update held") "the row names the copy that waits ($($edited.Tag))"
+    foreach ($dir in $claudeSkills, $codexSkills) {
+        Assert-Demo ([IO.File]::ReadAllText((Join-Path $dir 'review-notes\SKILL.md')) -eq $newReview) "the unedited copy in $(Split-Path -Leaf $dir) took the update"
+    }
     Close-WhatToSync $win
-    Save-DemoScene $win '06-held' 'Your edits stop an update' 'This skill waits for you. Your words are still on disk.' `
+    # The open row lists every copy and its choices; it is taller than the rest of the window.
+    Show-DemoControl $win ($edited.Id + 2)
+    Save-DemoScene $win '07-held' 'Your edits stop an update' 'Only the copy you edited waits for you. Your words are still on disk.' `
         (Get-Ui $win $UiPanel.Page $edited.Id) 'left' 'Sync now used here to show the conflict without another wait.'
     Click-Ui $win $UiPanel.Page ($edited.Id + 2)
     [void](Wait-Live { Read-Ui $win $UiPanel.Files $UiId.File } 'Show changes')
     Assert-Demo ((Read-Ui $win $UiPanel.Files $UiId.File) -match '^SKILL.md') 'Show changes compares the edited file'
     Assert-Demo ((Read-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) -eq 'Keep my version') 'the selected action keeps the local version'
-    Save-DemoScene $win '07-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
-        (Get-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) 'below-left' 'Keep my version stops managing this skill; the others still sync.' 5000
+    Save-DemoScene $win '08-diff' 'See the difference before choosing' 'Red is your line; green is the GitHub alternative.' `
+        (Get-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)) 'below-left' "Keep my version stops managing Copilot's copy; everything else still syncs." 5000
     Click-Ui $win $UiPanel.Head ($UiId.DiffAction + 1)
     [void](Wait-Live { (Read-Hero $win).Title -eq 'All items are up to date' } 'the resolution to finish')
     if ([TssLive]::Shown([TssLive]::GetDlgItem($win, $UiPanel.Head))) { Click-Ui $win $UiPanel.Head $UiId.Back }
-    $kept = Wait-Live { @(Read-Skills $win | Where-Object Tag -eq 'Kept as yours') | Select-Object -First 1 } 'the kept skill'
+    $kept = Wait-Live {
+        @(Read-Skills $win | Where-Object { $_.Name -eq 'review-notes' -and $_.Detail -cmatch '(?m)^Copilot: Kept as yours' }) | Select-Object -First 1
+    } 'the kept skill'
     Assert-Demo ([IO.File]::ReadAllText($localReview) -eq $mine) 'Keep my version preserved the edit'
-    Assert-Demo ([IO.File]::ReadAllText((Join-Path $skills 'write-tests\SKILL.md')) -eq $tests) 'the other skill is unchanged'
+    foreach ($dir in $everySkills) {
+        Assert-Demo ([IO.File]::ReadAllText((Join-Path $dir 'write-tests\SKILL.md')) -eq $tests) "the other skill is unchanged in $(Split-Path -Leaf $dir)"
+    }
+    foreach ($dir in $claudeSkills, $codexSkills) {
+        Assert-Demo ([IO.File]::ReadAllText((Join-Path $dir 'review-notes\SKILL.md')) -eq $newReview) "the copy in $(Split-Path -Leaf $dir) still follows GitHub"
+    }
     Close-WhatToSync $win
-    Save-DemoScene $win '08-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
-        { param($shot, $origin) Get-RowLabel $win $kept.Id $shot $origin } 'left' 'review-notes keeps your words; write-tests still follows GitHub.'
+    Show-DemoControl $win $kept.Id
+    Save-DemoScene $win '09-kept' 'Your version stays yours' 'Everything is settled. The other skills stay in sync.' `
+        { param($shot, $origin) Get-RowLabel $win $kept.Id $shot $origin } 'left' "Copilot's review-notes keeps your words; the other copies still follow GitHub."
 
     [void](Open-Repo $win $agentsIndex)
     Close-WhatToSync $win
     $close = [TssLive]::CloseButton($win)
     Assert-Demo ($close -ne '') 'the window has a close button'
-    Save-DemoScene $win '09-tray' 'Close the window; it keeps working' 'Closing only hides it. It keeps checking from the tray.' `
+    Save-DemoScene $win '10-tray' 'Close the window; it keeps working' 'Closing only hides it. It keeps checking from the tray.' `
         $close 'below' 'Green tray icon: all is well (enlarged).' -TrayIcon
     Close-Window $tray
     [void](Wait-Live { (Find-LiveWindow $tray.Id $WINDOW_CLASS) -eq [IntPtr]::Zero } 'the window to close' 10 100)

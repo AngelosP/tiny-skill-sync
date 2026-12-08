@@ -151,8 +151,8 @@ def shared_palette(firsts, general=224, reserved=32, min_pixels=64, min_chroma=6
 
 def encode(manifest, output):
     scenes = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    if len(scenes) != 9:
-        raise ValueError("The demo needs nine scenes")
+    if len(scenes) != 10:
+        raise ValueError("The demo needs ten scenes")
     frames, durations, firsts = [], [], []
     for index, scene in enumerate(scenes):
         firsts.append(len(frames))
@@ -170,8 +170,8 @@ def encode(manifest, output):
             for back, duration in zip(ARROW_STEPS, (150, 150, 150, scene["duration"] - 450)):
                 frames.append(compose(scene, source.convert("RGB"), index, len(scenes), back))
                 durations.append(duration)
-    if not 30_000 <= sum(durations) <= 45_000 or min(durations) <= 0:
-        raise ValueError("The GIF must last 30-45 seconds")
+    if not 30_000 <= sum(durations) <= 50_000 or min(durations) <= 0:
+        raise ValueError("The GIF must last 30-50 seconds")
 
     palette = shared_palette([frames[first] for first in firsts])
     encoded = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]

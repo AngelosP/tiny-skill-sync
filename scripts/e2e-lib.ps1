@@ -660,7 +660,7 @@ $UiId = @{
     # Destinations card with its detail for one destination (SourceDestKind plus the type index is its choice).
     DestBack = 435; DestHeading = 436; DestKind = 439; DestFoldersText = 444; DestFolders = 445; RemoveDestination = 457
     DestProblem = 458
-    DestinationsCard = 446; SourceDestBack = 447; SourceDestHeading = 448; SourceDestReset = 449; SourceDestKind = 452
+    DestinationsCard = 446; DestinationsCount = 456; SourceDestBack = 447; SourceDestHeading = 448; SourceDestReset = 449; SourceDestKind = 452
     Back = 330; DiffAction = 333; Note = 100000; File = 200000; Gap = 300000
     # Plus 16 per skill: 0 row ("name`ntag"), 1 explanation, 8 facts; 2 Show changes, 4 to 7 repair choices.
     # Everyday actions are drawn inside the row, not separate child windows.

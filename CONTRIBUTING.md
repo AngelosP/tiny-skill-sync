@@ -300,24 +300,30 @@ It takes about eight minutes plus GitHub's cache delays. Use `-UseToken` to avoi
 the app reads the two preset sources with the read-only GitHub CLI stand-in and can retry the source added in the
 window with the same sign-in if GitHub rate-limits it. An anonymous run can use most of the 60 requests an hour.
 The demo creates its own `e2e-demo-*` branch in
-that fixed public fixture, adds the two demo repositories with `tss add` (checked once a day, so the scheduled wait
+that fixed public fixture, turns on Claude Code and Codex for skills with `tss destination` (as a person would once
+in Settings), adds the two demo repositories with `tss add` (checked once a day, so the scheduled wait
 reads only the fixture), waits for the app's first check of them to finish (a check keeps the settings locked, and a
 preview asked for meanwhile is refused), then adds two small skills through the app's window and proves that every
-source reached disk. The Add dialog shows the usual default, once a day; on the preview the script types 5 minutes
-through **Custom…** (the shortest interval allowed), so only the demo source is checked that often. If the new
+source reached disk, with each skill in all three agents' folders. The Add dialog shows the usual default, once a
+day; on the preview the script types 5 minutes
+through **Custom…** (the shortest interval allowed), so only the demo source is checked that often, and checks and
+shows the preview's **Destinations** card: Copilot, Claude Code and Codex. If the new
 branch is briefly missing from GitHub's answers without a token, it cancels any
 sign-in wizard and retries the preview. It opens **What to sync** on the agents and instructions source and checks
-that all four types are on. It pushes an update and **really waits for the
-five-minute scheduled check**, with no manual sync. Then it edits a managed file, pushes a conflicting change,
+that all four types are on. It checks that each skill's row lists a copy for each agent. It pushes an update and
+**really waits for the five-minute scheduled check**, with no manual sync, until every agent's copy has it. Then it
+edits Copilot's copy of a skill, pushes a conflicting change,
 uses **Sync now**, opens **Show changes**, and chooses **Keep my version**. Assertions check that the edit survives,
-the other skill is unchanged, and the window reports each result. Finally it closes the window, checks that the app
+the Claude Code and Codex copies took the update, the other skill is unchanged, and the window reports each result
+on Copilot's line of the row. Finally it closes the window, checks that the app
 is still running in the tray, and measures its working set, CPU time and I/O operations (reads, writes and other)
 over 10 seconds without a job, as the bench does, trying up to three times when a scheduled job gets in the way. It
 fails above the bench's 1 MiB closed-window budget or with any CPU use or I/O, and the first scene, shown longest,
 holds the measured figures.
 
 Every app process uses a throwaway `%TEMP%\tss-demo-*` install, with `TSS_HOME` and the skills, agents and
-instructions folders set, `TSS_NO_SAVED_TOKEN=1`, and no `GH_TOKEN` or `GITHUB_TOKEN`. Both sign-in tools point at
+instructions folders set, the Claude Code and Codex skills folders (`TSS_CLAUDE_SKILLS_DIR`, `TSS_CODEX_SKILLS_DIR`)
+inside it too, `TSS_NO_SAVED_TOKEN=1`, and no `GH_TOKEN` or `GITHUB_TOKEN`. Both sign-in tools point at
 a path that does not exist unless `-UseToken` selects the read-only stand-in and disabled Git. The child environment
 is checked before starting. The startup offer is declined.
 The branch and app install are removed in `finally`, including on failure. Cleanup failures are reported and make
@@ -339,7 +345,7 @@ That illustration is `assets\tray-ok-48.png` (the healthy tray icon), so it foll
 The window captures themselves pick up new app icons on the next run. No logo is required in the README.
 The five-minute wait is labelled as shortened; the later manual check is labelled too.
 
-The output is 960 by 760 pixels, nine scenes, 42 seconds, loops forever and must be strictly under 5,000,000 bytes.
+The output is 960 by 760 pixels, ten scenes, 47 seconds, loops forever and must be strictly under 5,000,000 bytes.
 The renderer checks the decoded frame count, duration and loop, exports every decoded frame for review, and runs
 twice on the same inputs to prove identical GIF bytes. A new live capture is not byte-identical: its branch,
 commit and relative times change.
