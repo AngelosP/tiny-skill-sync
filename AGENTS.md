@@ -7,8 +7,10 @@ These rules keep that from happening. Read [ARCHITECTURE.md](ARCHITECTURE.md) be
 ## Never touch real data
 
 - Never read, write or delete anything in the real Copilot folders (`%USERPROFILE%\.copilot\skills`,
-  `%USERPROFILE%\.copilot\agents`, `%USERPROFILE%\.copilot\instructions`), their work folders (`.tss-work` beside
-  Skills and `.tss-leaf-work` beside Agents or Instructions), or the real settings (`%LOCALAPPDATA%\tiny-skill-sync`).
+  `%USERPROFILE%\.copilot\agents`, `%USERPROFILE%\.copilot\instructions`), the real Claude Code and Codex skills
+  folders (`%USERPROFILE%\.claude\skills`, `%USERPROFILE%\.agents\skills`), the folders of the user's custom
+  destinations, their work folders (`.tss-work` or `.tss-work-<id>` beside Skills, `.tss-leaf-work` or
+  `.tss-leaf-work-<id>` beside Agents or Instructions), or the real settings (`%LOCALAPPDATA%\tiny-skill-sync`).
 - Never run GitHub Copilot CLI against `%USERPROFILE%\.copilot` or `%LOCALAPPDATA%\copilot`, even for a list.
   Tests and live runs that launch it must set both `COPILOT_HOME` and `COPILOT_CACHE_HOME` to separate throwaway
   folders and set `COPILOT_AUTO_UPDATE=false`. Check both paths before starting; do not inherit real ones.
@@ -30,17 +32,18 @@ These rules keep that from happening. Read [ARCHITECTURE.md](ARCHITECTURE.md) be
   `HKCU\Software\tiny-skill-sync-test`, which Windows never reads and `scripts\dev.ps1 clean` deletes; a new test must
   do the same.
 - Run the app only through the scripts (`scripts\dev.ps1 run`, `tss`, `dry-run`, `bench`, `e2e`, `soak`). They set
-  `TSS_HOME` and `TSS_SKILLS_DIR` to the sandbox or to a throwaway folder; the one exception, the e2e `places`
-  scenario, removes them and points `USERPROFILE` and `LOCALAPPDATA` at a throwaway folder instead, and proves that
-  before the app starts. If you run an exe directly, set both `TSS_` variables and both disposable Copilot paths first.
+  `TSS_HOME`, `TSS_SKILLS_DIR`, `TSS_AGENTS_DIR`, `TSS_INSTRUCTIONS_DIR`, `TSS_CLAUDE_SKILLS_DIR` and
+  `TSS_CODEX_SKILLS_DIR` to the sandbox or to a throwaway folder; the one exception, the e2e `places` scenario, removes
+  them and points `USERPROFILE` and `LOCALAPPDATA` at a throwaway folder instead, and proves that before the app
+  starts. If you run an exe directly, set all six `TSS_` variables and both disposable Copilot paths first.
 - The live scripts (`e2e`, `soak`) push only to their own branches of the fixture repositories (`e2e-*`, `soak-*`), and
   delete them afterwards. Never push to a fixture's `main`, and never point a live script at a repository you do not own.
 - Tests make their own folders under `%TEMP%` (or `TSS_TEST_ROOT`). The test runner sets `TSS_TEST_ROOT` to that base
   by default so missing typed roots fail closed. A new engine test must use `tests\common\mod.rs` (`World`) or the
-  module's disposable helpers, and inject roots with `Paths::with_file_roots` or set
-  `TSS_AGENTS_DIR` and `TSS_INSTRUCTIONS_DIR` under the test root. Never let a test resolve these roots from the real
-  user profile; outside the runner, engine tests must set `TSS_TEST_ROOT` to a disposable folder or inject explicit
-  disposable roots.
+  module's disposable helpers, and inject roots with `Paths::with_file_roots` and `Paths::with_skill_roots` (Claude
+  Code and Codex) or set `TSS_AGENTS_DIR`, `TSS_INSTRUCTIONS_DIR`, `TSS_CLAUDE_SKILLS_DIR` and `TSS_CODEX_SKILLS_DIR`
+  under the test root. Never let a test resolve these roots from the real user profile; outside the runner, engine
+  tests must set `TSS_TEST_ROOT` to a disposable folder or inject explicit disposable roots.
 
 ## The safety rules the code keeps
 
