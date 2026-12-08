@@ -159,7 +159,7 @@ Open the skill to see the choices for the copy that needs you. They say which co
 - **Keep Codex copy** leaves that copy yours and stops managing it; the other copies stay in sync.
 - **Use GitHub for Codex** replaces only that copy, preserving the replaced files as a backup.
 
-The Copilot copy's choices keep their usual names, **Keep my version** and **Use the GitHub version**. **Open folder** and **Copy path** use the chosen copy's folder. If the compared files or the destination's folder change, compare again before deciding. Turning off a destination, removing its configuration or choosing a different folder does not prove that GitHub removed anything and does not delete the previous copies. Copies left in a destination that is now off for their source stay as they are: they are no longer updated, nothing can be chosen for them, and where one is still listed it reads **Off for this source**.
+The Copilot copy's choices keep their usual names, **Keep my version** and **Use the GitHub version**. **Open folder** and **Copy path** use the chosen copy's folder. If the compared files or the destination's folder change, compare again before deciding. Turning off a destination, removing its configuration or choosing a different folder does not prove that GitHub removed anything and does not delete the previous copies. Copies left in a destination that is now off for their source stay as they are: they are no longer updated and nothing can be chosen for them. Every skill or file the app put there, and every one you kept as yours, stays listed and reads **Off for this source**, also after a restart.
 
 ### Updating the app
 
@@ -754,8 +754,9 @@ These commands only save; the next check delivers.
 `! alpha (Codex): Update held: edited locally`, and the commands they suggest include `--destination`. Settle one
 copy with `tss resolve REPO ITEM ACTION --destination ID`; without `--destination`, the Copilot copy is settled.
 A destination that does not receive that source's type is refused, and the message names the ones that do.
-`tss check` leaves out a destination that is off for the source. `tss status` can still list items you kept as yours
-there; their section says **Off for this source** and suggests no command.
+`tss check` leaves out a destination that is off for the source. `tss status` still lists what the source left there,
+the items the app put there and the ones you kept as yours; their section says **Off for this source** and suggests no
+command.
 An empty listing is confirmed for each destination on its own: plain `--delete-all` confirms only the Copilot copy, and
 `tss check REPO --delete-all --destination ID` confirms that destination's.
 
@@ -972,9 +973,10 @@ updating and removing a skill, taking over a folder of yours, and **Show changes
 The tray measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and 1.81 MiB (1,901,568 bytes) with it,
 an increase of 119,808 bytes (117 KiB). Destinations (Claude Code, Codex and custom folders) took it to
 2,092,032 bytes, a further 190,464 bytes (186 KiB), and moving the folder picker into a separate copy of the app took it
-to **2,095,616 bytes**. The tray budget is 2.00 MiB (2,097,152 bytes) or less. The
-command line went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in and to
-**1.57 MiB (1,647,616 bytes)** with destinations. An earlier mixed-sources tray build measured
+to 2,095,616 bytes. Listing every copy a switched-off destination still holds took it to **2,096,640 bytes**, 512 bytes
+under the tray budget of 2.00 MiB (2,097,152 bytes) or less. The
+command line went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in, to
+1.57 MiB (1,647,616 bytes) with destinations and to **1,651,712 bytes** with that listing. An earlier mixed-sources tray build measured
 1,711,104 bytes (1.63 MiB).
 
 In three runs on the public fixture (three skills, five files), the tray icon appeared in 7.8 ms median in every

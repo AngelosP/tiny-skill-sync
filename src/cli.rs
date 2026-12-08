@@ -1555,47 +1555,52 @@ fn check(
     Ok(exit_code(level))
 }
 
-/// What is installed in each destination other than Copilot, one section for each source's copy there. Reads only
-/// local files. Returns the worst level among the copies that are delivered to.
+/// What is installed in each destination other than Copilot, one section for each source's copy there: a copy the
+/// source sends there as a look at the disk finds it, and what a destination that is off for the source still holds as
+/// its record tells it, as in the window. Reads only local files. Returns the worst level among the copies that are
+/// delivered to.
 fn copy_status(out: &mut String, cfg: &Config, engine: &Engine, report: &VerifyReport, now: UnixSecs) -> Level {
     let shown = all_enabled(cfg);
     let mut level = Level::Ok;
-    for copy in &report.copies {
-        let (dest, name) = (copy.destination.as_str(), copy.destination_name.as_str());
-        if let Some(why) = &copy.unavailable {
+    for dest in crate::board::other_destinations(cfg) {
+        let name = cfg.destinations.name_of(dest).unwrap_or_else(|| dest.to_owned());
+        if let Some(why) = report.copies.iter().find(|c| c.destination == dest).and_then(|c| c.unavailable.as_ref()) {
             gap(out);
-            say!(out, "{} [{}]: not looked at. {}", printable(name), printable(dest), printable(why));
+            say!(out, "{} [{}]: not looked at. {}", printable(&name), printable(dest), printable(why));
             level = level.max(Level::Attention);
             continue;
         }
-        let Some(local) = report.of_destination(dest) else { continue };
         let mut board = Board::new();
-        board.note_verify(&local, now);
+        if let Some(local) = report.of_destination(dest) {
+            board.note_verify(&local, now);
+        }
         for repo in cfg.repos().iter().filter(|r| r.kind != SourceKind::Plugins) {
             if let Some(at) = engine.last_check_at(dest, &repo.id) {
                 board.note_last_check(&repo.id, at);
             }
             board.note_kept(&repo.id, &engine.kept_at(dest, &repo.id));
+            board.note_facts(&repo.id, &engine.facts_at(dest, &repo.id));
         }
         for mut view in board.views(&shown, now) {
             let Some(lane) = cfg.find(&view.id).filter(|r| r.kind != SourceKind::Plugins) else { continue };
             let Some(source) = cfg.find_source(&lane.source) else { continue };
             let delivered = cfg.delivers(&source.id, dest, lane.kind);
-            if !delivered && view.skills.is_empty() {
-                continue;
-            }
             if !delivered {
+                view.skills = board.recorded_rows(&view.id, lane.kind);
+                if view.skills.is_empty() {
+                    continue;
+                }
                 // As in the window: `tss resolve` refuses a destination that is off for the source, so nothing is offered.
                 view.status = DESTINATION_OFF_TAG.to_string();
                 view.skills.iter_mut().for_each(|row| row.actions.clear());
             }
             gap(out);
-            copy_header(out, &view, lane.kind, dest, name);
+            copy_header(out, &view, lane.kind, dest, &name);
             say!(out, "  Last check: {}.", view.last_check_text(now));
             if !delivered {
                 say!(out, "  This destination is off for this source; what is there is left as it is.");
             }
-            rows(out, &view.id, &view.skills, true, Some((dest, name)));
+            rows(out, &view.id, &view.skills, true, Some((dest, &name)));
             if delivered && source.enabled {
                 level = level.max(view.level);
             }

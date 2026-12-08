@@ -992,8 +992,40 @@ fn a_copy_kept_in_a_destination_that_is_off_for_its_source_is_shown_without_a_co
     // o/one still sends its skills to Claude Code, so status looks there and lists the copy fx left as off. It offers
     // no command, because `tss resolve` refuses a destination that is off for the source.
     let ran = tss(&host, "status");
-    expect(&ran, 0, &["[fx] in Claude Code [claude]: Off for this source", "This destination is off for this source", "alpha (Claude Code): Kept as yours"]);
+    expect(
+        &ran,
+        0,
+        &[
+            "[fx] in Claude Code [claude]: Off for this source",
+            "This destination is off for this source",
+            "alpha (Claude Code): Kept as yours",
+            "beta (Claude Code): Installed",
+        ],
+    );
     assert!(!ran.out.contains("tss resolve fx alpha"), "a command that is refused is suggested:\n{ran:?}");
+}
+
+#[test]
+fn status_lists_what_a_destination_off_for_every_source_still_holds() {
+    let host = TestHost::new("cli-off-everywhere");
+    expect(&tss(&host, "destination claude default skills=on"), 0, &[]);
+    expect(&tss(&host, "check"), 0, &["[fx] in Claude Code [claude]: Up to date"]);
+    expect(&tss(&host, "source fx destination claude skills=off"), 0, &[]);
+
+    // No source sends its skills to Claude Code any more; its record still says what fx left there.
+    let ran = tss(&host, "status");
+    expect(
+        &ran,
+        0,
+        &[
+            "[fx] in Claude Code [claude]: Off for this source",
+            "This destination is off for this source",
+            "alpha (Claude Code): Installed",
+            "beta (Claude Code): Installed",
+            "gamma (Claude Code): Installed",
+        ],
+    );
+    assert!(!ran.out.contains("tss resolve fx"), "a command that is refused is suggested:\n{ran:?}");
 }
 
 #[test]

@@ -1099,15 +1099,35 @@ struct RepoBoard {
     needs_token: bool,
     /// What the record says about the skills the app put in place, by case-folded name.
     facts: HashMap<String, SkillFacts>,
+    /// The skills the record says the user keeps as their own.
+    kept: Vec<String>,
 }
 
 impl RepoBoard {
+    /// One row for each skill the record says the app put in place or the user keeps, whatever this session saw. The
+    /// record does not say whether GitHub still lists them.
+    fn recorded_rows(&self, kind: SourceKind) -> Vec<Row> {
+        let mut skills = BTreeMap::new();
+        for (key, f) in &self.facts {
+            skills.insert(key.clone(), SkillBoard { name: f.name.clone(), local: None, fact: None });
+        }
+        for name in &self.kept {
+            skills.insert(fold(name), SkillBoard { name: name.clone(), local: None, fact: Some(Fact::Kept) });
+        }
+        let mut rows = self.rows_of(&skills, kind);
+        for row in &mut rows {
+            row.listed = false;
+        }
+        rows
+    }
+
+    fn rows_of(&self, skills: &BTreeMap<String, SkillBoard>, kind: SourceKind) -> Vec<Row> {
+        skills.iter().map(|(key, skill)| Row { facts: self.facts.get(key).cloned(), ..skill.row(kind) }).collect()
+    }
+
     fn rows(&self, kind: SourceKind) -> Vec<Row> {
-        let mut rows: Vec<Row> = if kind == SourceKind::Plugins {
-            self.plugins.as_ref().unwrap_or(&self.recorded_plugins).clone()
-        } else {
-            self.skills.iter().map(|(key, skill)| Row { facts: self.facts.get(key).cloned(), ..skill.row(kind) }).collect()
-        };
+        let mut rows: Vec<Row> =
+            if kind == SourceKind::Plugins { self.plugins.as_ref().unwrap_or(&self.recorded_plugins).clone() } else { self.rows_of(&self.skills, kind) };
         rows.sort_by_key(|row| std::cmp::Reverse(row.level));
         rows
     }
@@ -1340,6 +1360,7 @@ impl Board {
             return;
         }
         let repo = self.repos.entry(repo_id.to_string()).or_default();
+        repo.kept = names.to_vec();
         repo.skills.retain(|key, skill| skill.fact != Some(Fact::Kept) || kept.contains(key));
         for (name, key) in names.iter().zip(kept) {
             repo.skills.entry(key).or_insert_with(|| SkillBoard { name: name.clone(), local: None, fact: Some(Fact::Kept) });
@@ -1625,8 +1646,9 @@ impl Board {
     }
 
     /// The copies of one skills, agents or instructions lane in the other destinations, in the order of the settings:
-    /// one for each destination the source sends it to, and one for each destination that still has something of it
-    /// while switched off.
+    /// one for each destination the source sends it to, and one for each destination that is switched off for it but
+    /// whose record still holds something of it. That one lists what its record holds, so it reads the same whatever
+    /// this session saw.
     fn copy_lanes(&self, cfg: &Config, source: &SourceConfig, repo: &RepoConfig, now: UnixSecs) -> Vec<CopyLane> {
         if self.copies.is_empty() {
             return Vec::new();
@@ -1635,10 +1657,13 @@ impl Board {
             .filter_map(|d| {
                 let slot = self.copies.get(d)?;
                 let delivered = cfg.delivers(&source.id, d, repo.kind);
-                if !delivered && !slot.board.repos.contains_key(&repo.id) {
-                    return None;
+                let mut view = slot.board.view_of(repo, now);
+                if !delivered {
+                    view.skills = slot.board.recorded_rows(&repo.id, repo.kind);
+                    if view.skills.is_empty() {
+                        return None;
+                    }
                 }
-                let view = slot.board.view_of(repo, now);
                 let unavailable = slot.unavailable.clone().filter(|_| delivered);
                 Some(CopyLane { id: d.to_owned(), name: cfg.destinations.name_of(d).unwrap_or_default(), delivered, unavailable, view })
             })
@@ -1661,6 +1686,12 @@ impl Board {
             private: repo.use_token || board.is_some_and(|b| b.needs_token),
             skills,
         }
+    }
+
+    /// The rows of one lane as its record alone tells them: for a destination that is off for its source, which is not
+    /// looked at.
+    pub(crate) fn recorded_rows(&self, lane: &str, kind: SourceKind) -> Vec<Row> {
+        self.repos.get(lane).map(|r| r.recorded_rows(kind)).unwrap_or_default()
     }
 
     fn tell(&mut self, now: UnixSecs, notes: &[Note], warnings: &[String]) {
@@ -2279,6 +2310,7 @@ mod tests {
         let mut cfg = three_destinations();
         let mut board = Board::new();
         noted(&mut board, &copies_checked(vec![edited_skill("alpha"), in_sync("beta")], vec![in_sync("alpha"), in_sync("beta")]), &cfg);
+        board.note_copy_records("claude", "a", Some(CHECKED), &[], &[facts("alpha", "c1", 1, 5, None), facts("beta", "c1", 1, 5, None)]);
         assert_eq!(board.health(&cfg), Health::Attention);
         cfg.set_source_route("a", "claude", SourceKind::Skills, Some(false)).unwrap();
         let view = board.source_views(&cfg, NOW).remove(0);
@@ -2289,6 +2321,43 @@ mod tests {
         assert_eq!((alpha.level, view.level), (Level::Ok, Level::Ok));
         assert_eq!(board.health(&cfg), Health::Ok);
         assert_eq!(grouped_hero_text(view.kinds[0].rows.iter().map(|r| (SourceKind::Skills, r))), None);
+    }
+
+    /// The copies a switched-off destination still holds are its record's, so they read the same whatever this session
+    /// saw: here the Codex copy of alpha was kept as the user's, handed back and replaced before Codex was turned off.
+    #[test]
+    fn a_destination_switched_off_lists_every_copy_its_record_holds() {
+        let mut cfg = three_destinations();
+        let mut board = Board::new();
+        noted(&mut board, &copies_checked(vec![in_sync("alpha"), in_sync("beta")], vec![edited_skill("alpha"), in_sync("beta")]), &cfg);
+        board.note_copy_resolved("codex", "a", "alpha", Resolution::KeepMine);
+        board.note_copy_records("codex", "a", Some(CHECKED), &[], &[facts("alpha", "c2", 3, 12, Some(CHECKED)), facts("beta", "c1", 1, 5, None)]);
+        cfg.set_source_route("a", "codex", SourceKind::Skills, Some(false)).unwrap();
+        let rows = board.source_views(&cfg, NOW).remove(0).kinds.remove(0).rows;
+        for name in ["alpha", "beta"] {
+            let lines = rows.iter().find(|r| r.name == name).unwrap().copies.iter().map(CopyRow::line).collect::<Vec<_>>();
+            assert_eq!(lines, ["Copilot: Up to date", "Claude Code: Up to date", "Codex: Off for this source"], "{name}");
+        }
+    }
+
+    #[test]
+    fn after_a_restart_a_destination_that_is_off_lists_what_its_record_holds() {
+        let mut cfg = three_destinations();
+        cfg.set_source_route("a", "codex", SourceKind::Skills, Some(false)).unwrap();
+        let mut board = Board::new();
+        board.note_verify(&walked(&["a"], vec![("a", "alpha", clean()), ("a", "beta", clean())]), NOW);
+        board.note_copy_records("codex", "a", Some(CHECKED), &["gamma".to_string()], &[facts("alpha", "c1", 3, 12, None), facts("beta", "c1", 1, 5, None)]);
+        let view = board.source_views(&cfg, NOW).remove(0);
+        let rows = &view.kinds[0].rows;
+        let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no row for {name}"));
+        let lines = |name: &str| row(name).copies.iter().map(CopyRow::line).collect::<Vec<_>>();
+        assert_eq!(lines("alpha"), ["Copilot: Installed", "Codex: Off for this source"]);
+        assert_eq!(lines("beta"), ["Copilot: Installed", "Codex: Off for this source"]);
+        assert_eq!(lines("gamma"), ["Codex: Off for this source"], "kept as the user's own in Codex alone");
+        let gamma = &row("gamma").copies[0];
+        assert!(gamma.has_folder && !gamma.can_preview && !gamma.can_compare && gamma.actions.is_empty(), "{gamma:?}");
+        assert!(!row("gamma").listed, "a record does not say whether GitHub still lists it");
+        assert_eq!((view.level, board.health(&cfg)), (Level::Ok, Health::Ok));
     }
 
     #[test]
@@ -2335,6 +2404,7 @@ mod tests {
         }
         assert_eq!(board.health(&cfg), Health::Attention);
 
+        board.note_copy_records("codex", "a", Some(CHECKED), &[], &[facts("alpha", "c1", 1, 5, None), facts("beta", "c1", 1, 5, None)]);
         cfg.set_source_route("a", "codex", SourceKind::Skills, Some(false)).unwrap();
         let view = board.source_views(&cfg, NOW).remove(0);
         let codex = &view.kinds[0].rows[0].copies[2];
@@ -2377,6 +2447,7 @@ mod tests {
         let hero = grouped_hero_text(view.kinds.iter().flat_map(|k| k.rows.iter().map(|r| (k.kind, r)))).unwrap();
         assert_eq!(hero, ("1 agent needs your attention".into(), "Team: review.agent.md was edited locally. The other destination is up to date.".into()));
 
+        board.note_copy_records(&team, "s-agents", Some(CHECKED), &[], &[facts("review.agent.md", "c1", 1, 5, Some(CHECKED))]);
         cfg.set_source_route("s", &team, SourceKind::Agents, Some(false)).unwrap();
         let view = board.source_views(&cfg, NOW).remove(0);
         let copy = &view.kinds.iter().find(|v| v.kind == SourceKind::Agents).unwrap().rows[0].copies[1];

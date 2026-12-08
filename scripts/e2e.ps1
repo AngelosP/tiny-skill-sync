@@ -5348,6 +5348,70 @@ function Test-Destinations {
         Check 'after Codex is turned off, the other copies still update' $moved "$tries check(s)"
         Check 'turning Codex off deleted and changed nothing there' ((Get-DiskStamp $codex) -eq $codexStamp) ''
 
+        # Codex is now off for its only source. Its record still says what the source left there, alpha included (kept
+        # above, then handed back), so status and the window list every copy there as off for this source, and the
+        # window says the same after the app restarts.
+        $offNames = @(Get-ChildItem -LiteralPath $codex -Directory -Force | Where-Object { -not $_.Name.StartsWith('.') } | Sort-Object Name | ForEach-Object { $_.Name })
+        Wait-Settled $c
+        $r = Tss $c @('status')
+        $heads = @([regex]::Matches($r.Text, '(?m)^.* \[[^\]\r\n]+\] in .+ \[(claude|codex|custom-\d+)\]: .*$'))
+        $offHead = @($heads | Where-Object { $_.Groups[1].Value -eq 'codex' }) | Select-Object -First 1
+        $offPart = ''
+        if ($offHead) {
+            $next = @($heads | Where-Object { $_.Index -gt $offHead.Index }) | Select-Object -First 1
+            $offPart = if ($next) { $r.Text.Substring($offHead.Index, $next.Index - $offHead.Index) } else { $r.Text.Substring($offHead.Index) }
+        }
+        $offListed = @($offNames | Where-Object { $offPart.Contains("$_ (Codex): Installed") })
+        Check 'status lists every copy Codex holds, alpha included, as off for this source, with no command' (
+            $r.Code -eq 0 -and $offNames -contains 'alpha' -and $null -ne $offHead -and $offHead.Value -match ': Off for this source' -and $offListed.Count -eq $offNames.Count -and
+            $offPart -notmatch 'tss resolve') "exit $($r.Code); Codex holds $($offNames -join ', '); listed $($offListed -join ', ')"
+        $offShown = {
+            param([IntPtr]$Window)
+            $rows = @(Read-Skills $Window | Where-Object { $offNames -ccontains $_.Name })
+            $off = @($rows | Where-Object { @("$($_.Detail)" -split '\r?\n') -ccontains 'Codex: Off for this source' -and $_.Tag -ceq 'Up to date; Codex is off for this source' })
+            if ($rows.Count -eq $offNames.Count -and $off.Count -eq $offNames.Count) { $true }
+        }
+        $offSeen = { param([IntPtr]$Window) ((@(Read-Skills $Window) | ForEach-Object { "$($_.Name) / $($_.Tag) / $($_.Detail)" }) -join ' ;; ') -replace '[^\x20-\x7E]', '-' }
+        # The alpha row scrolled into view and pictured, then hovered: a row with nothing to repair does not open, so
+        # its tip is where a person reads its line per copy.
+        $offPicture = {
+            param([IntPtr]$Window, [string]$Shot, [string]$State)
+            $row = @(Read-Skills $Window | Where-Object { $_.Name -ceq 'alpha' }) | Select-Object -First 1
+            if (-not $row) { [void](Save-Shot $Window $Shot); return }
+            Show-PageControl $Window $row.Id
+            Test-Painted (Save-Shot $Window $Shot) $Window $State (, @($UiPanel.Page, $row.Id))
+            [void][TssLive]::Foreground($Window)
+            $was = [TssLive]::CursorAt() -split ','
+            try {
+                $b = [int[]]([TssLive]::Bounds((Get-Ui $Window $UiPanel.Page $row.Id)) -split ',')
+                [void][TssLive]::SetCursorPos($b[0] + [int](48 * [TssLive]::GetDpiForWindow($Window) / 96), [int](($b[1] + $b[3]) / 2))
+                $last = @{ Tip = '' }
+                $tip = Wait-Maybe {
+                    $t = Find-LiveWindow $c.Tray.Id 'tooltips_class32' -Visible
+                    if ($t -ne [IntPtr]::Zero) { $last.Tip = [TssLive]::Text($t, 1024); if ($last.Tip.Contains('Codex: Off for this source')) { $last.Tip } }
+                } 5 50
+                Check "${State}: hovering over its name shows a tip with the line Codex: Off for this source" ($null -ne $tip) ($last.Tip -replace '[^\x20-\x7E]', '-')
+                [void](Save-Shot $Window "$Shot-tip")
+            } finally { [void][TssLive]::SetCursorPos([int]$was[0], [int]$was[1]) }
+        }
+        $win = Open-Window $c.Tray
+        Open-Repo $win 0
+        $offOk = Wait-Maybe { & $offShown $win } 15
+        Check 'the window lists every copy Codex holds, alpha included, as "Codex: Off for this source"' ($null -ne $offOk) (& $offSeen $win)
+        & $offPicture $win 'destinations-off' 'the alpha row with its Codex copy off for this source'
+        Close-Window $c.Tray
+        $startups = Get-MarkCount $c.Report 'job-startup'
+        Stop-LiveTray $c.Tray
+        [void](Start-Tray $c)
+        [void](Wait-Live { (Get-MarkCount $c.Report 'job-startup') -gt $startups } 'the start-up job after the restart' 60)
+        [void](Wait-Quiet $c.Report)
+        $win = Open-Window $c.Tray
+        Open-Repo $win 0
+        $offOk = Wait-Maybe { & $offShown $win } 15
+        Check 'after a restart, the window still lists every copy Codex holds as off for this source' ($null -ne $offOk) (& $offSeen $win)
+        & $offPicture $win 'destinations-off-restarted' 'after a restart, the alpha row with its Codex copy off for this source'
+        Close-Window $c.Tray
+
         # ---- Agents in a custom folder. A custom destination takes Agents once it has a folder for them, and its copy
         # of an agent file is owned and held on its own, as a skill's copy is.
         $teamAgents = Join-Path $c.Root 'team-agents'

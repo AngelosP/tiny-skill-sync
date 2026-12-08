@@ -1808,10 +1808,12 @@ fn grouped_tag(row: &Row) -> String {
                 return copy_tag(first);
             }
             let off: Vec<_> = row.copies.iter().filter(|c| c.tag == board::DESTINATION_OFF_TAG).map(|c| printable(&c.destination_name)).collect();
+            // When every copy is in a destination that is off, none of them is kept up to date.
+            let lead = if off.len() == row.copies.len() { "" } else { "Up to date; " };
             match off.as_slice() {
                 [] => format!("All {} up to date", row.copies.len()),
-                [one] => format!("Up to date; {one} is off for this source"),
-                many => format!("Up to date; {} destinations are off for this source", many.len()),
+                [one] => format!("{lead}{one} is off for this source"),
+                many => format!("{lead}{} destinations are off for this source", many.len()),
             }
         }
     }
@@ -3611,6 +3613,11 @@ pub(super) mod tests {
         assert_eq!(grouped_tag(&one_off), "Up to date; Codex is off for this source");
         let two_off = Row { copies: vec![copies[0].clone(), off("app-2", "Claude Code"), off("app-3", "Codex")], ..ok("gamma") };
         assert_eq!(grouped_tag(&two_off), "Up to date; 2 destinations are off for this source");
+        // Left only where it is off: no copy that is on holds it, so nothing is up to date.
+        let only_off = Row { copies: vec![off("app-3", "Codex")], ..ok("gamma") };
+        assert_eq!(grouped_tag(&only_off), "Codex is off for this source");
+        let all_off = Row { copies: vec![off("app-2", "Claude Code"), off("app-3", "Codex")], ..ok("gamma") };
+        assert_eq!(grouped_tag(&all_off), "2 destinations are off for this source");
         let h = hero_of(&[skills_view("o/a", vec![alpha, beta])], None, "", false, NOW);
         assert_eq!(h.title, "1 skill needs your attention");
         assert_eq!(h.sub, "Codex: alpha was edited locally. The other destinations are up to date.");
