@@ -2416,9 +2416,9 @@ function Test-Ui {
         Open-Repo $win 0
         Choose-Ui $win $UiPanel.Page $UiId.Every '12 hours'
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.sources[0].interval -eq '12h') { $x } } 8
-        Check 'choosing 12 hours in "Sync every" is saved for that repository, and shown' (
-            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Sync every\r?\n12 hours$'
-        ) (Read-Ui $win $UiPanel.Page $UiId.Every)
+        # The window shows a choice once its save is done, a moment after the file is written.
+        $shown = Wait-Maybe { $t = Read-Ui $win $UiPanel.Page $UiId.Every; if ($t -match '^Sync every\r?\n12 hours$') { $t } } 5
+        Check 'choosing 12 hours in "Sync every" is saved for that repository, and shown' ($null -ne $cfg -and $null -ne $shown) (Read-Ui $win $UiPanel.Page $UiId.Every)
         $hero = Wait-Maybe { $h = Read-Hero $win; if ($h.Sub -like "3 skills from 1 source $dot checked * $dot next check in *") { $h } } 5
         Check 'once the user does something else, the top of the window sums up: the skills, when they were checked, the next check' ($null -ne $hero) ((Read-Hero $win).Sub)
         Click-Ui $win $UiPanel.Nav $UiId.NavSettings
@@ -2452,9 +2452,8 @@ function Test-Ui {
         Open-Repo $win 0
         Choose-Ui $win $UiPanel.Page $UiId.Every 'Default (6 hours)'
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not $x.sources[0].interval) { $x } } 8
-        Check 'choosing "Default (6 hours)" makes the repository follow the default' (
-            $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.Every) -match '^Sync every\r?\nDefault \(6 hours\)$'
-        ) (Read-Ui $win $UiPanel.Page $UiId.Every)
+        $shown = Wait-Maybe { $t = Read-Ui $win $UiPanel.Page $UiId.Every; if ($t -match '^Sync every\r?\nDefault \(6 hours\)$') { $t } } 5
+        Check 'choosing "Default (6 hours)" makes the repository follow the default' ($null -ne $cfg -and $null -ne $shown) (Read-Ui $win $UiPanel.Page $UiId.Every)
 
         # ---- Keep in sync
         $checks = Get-MarkCount $c.Report 'job-check'
@@ -2533,7 +2532,8 @@ function Test-Ui {
         # ---- repository-specific items and folder rules of one source
         Choose-Ui $win $UiPanel.Page $UiId.RepoItems 'Include'
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.sources[0].include_repo_items -eq $true) { $x } } 8
-        Check 'choosing Include for repository-specific items is saved for that source' ($null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.RepoItems) -match '\nInclude$') (Read-Ui $win $UiPanel.Page $UiId.RepoItems)
+        $shown = Wait-Maybe { $t = Read-Ui $win $UiPanel.Page $UiId.RepoItems; if ($t -match '\nInclude$') { $t } } 5
+        Check 'choosing Include for repository-specific items is saved for that source' ($null -ne $cfg -and $null -ne $shown) (Read-Ui $win $UiPanel.Page $UiId.RepoItems)
         Click-Ui $win $UiPanel.Page $UiId.SectionWhat
         $whatCollapsed = Wait-Maybe {
             $t = Read-Ui $win $UiPanel.Page $UiId.SectionWhat
@@ -2594,7 +2594,8 @@ function Test-Ui {
         Click-Ui $win $UiPanel.Page $UiId.FolderRules
         $asked = (& $answerFolders 'Also skip these folders' '') -and (& $answerFolders 'Never skip these folders' '')
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not $x.sources[0].PSObject.Properties['ignore_add'] -and -not $x.sources[0].PSObject.Properties['ignore_allow']) { $x } } 8
-        Check 'emptying both lists removes the folder rules' ($asked -and $null -ne $cfg -and (Read-Ui $win $UiPanel.Page $UiId.FolderRulesText) -eq 'Skips the ignored folders set in Settings.') (Read-Ui $win $UiPanel.Page $UiId.FolderRulesText)
+        $rulesText = Wait-Maybe { $t = Read-Ui $win $UiPanel.Page $UiId.FolderRulesText; if ($t -eq 'Skips the ignored folders set in Settings.') { $t } } 5
+        Check 'emptying both lists removes the folder rules' ($asked -and $null -ne $cfg -and $null -ne $rulesText) (Read-Ui $win $UiPanel.Page $UiId.FolderRulesText)
         [void](Wait-Maybe { $n = @(Read-Nav $win); if ($n.Count -ge 1 -and $n[0].Sub -eq 'Up to date') { $true } } 20)
         Wait-Settled $c
 
@@ -2612,10 +2613,12 @@ function Test-Ui {
         Check 'turning it on again is saved, and the skills are up to date again' ($null -ne $cfg -and $null -ne $back -and (Get-Checked $win $UiPanel.Page $UiId.GlobalType)) (Show-Nav $win)
         Click-Ui $win $UiPanel.Page $UiId.GlobalRepoItems
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and $x.global -and $x.global.include_repo_items -eq $true) { $x } } 8
-        Check 'the repo-specific switch is saved for every source' ($null -ne $cfg -and (Get-Checked $win $UiPanel.Page $UiId.GlobalRepoItems))
+        $switched = Wait-Maybe { if (Get-Checked $win $UiPanel.Page $UiId.GlobalRepoItems) { $true } } 5
+        Check 'the repo-specific switch is saved for every source' ($null -ne $cfg -and $null -ne $switched)
         Click-Ui $win $UiPanel.Page $UiId.GlobalRepoItems
         $cfg = Wait-Maybe { $x = Get-Config $c; if ($x -and -not ($x.global -and $x.global.include_repo_items)) { $x } } 8
-        Check 'switching it off again is saved' ($null -ne $cfg -and -not (Get-Checked $win $UiPanel.Page $UiId.GlobalRepoItems))
+        $switched = Wait-Maybe { if (-not (Get-Checked $win $UiPanel.Page $UiId.GlobalRepoItems)) { $true } } 5
+        Check 'switching it off again is saved' ($null -ne $cfg -and $null -ne $switched)
         $defaultIgnored = Read-Ui $win $UiPanel.Page $UiId.IgnoredText
         Click-Ui $win $UiPanel.Page $UiId.IgnoredEdit
         $asked = & $answerFolders 'Ignored folders' 'drafts, sample'
