@@ -17,9 +17,20 @@ const LIVE: [&str; 2] = ["tiny-skill-sync.exe", "tss.exe"];
 const STAGE: [&str; 2] = [".tss-update-tray.new", ".tss-update-cli.new"];
 const BACKUP: [&str; 2] = [".tss-update-tray.old", ".tss-update-cli.old"];
 const JOURNAL: &str = ".tss-update.pending";
+const WORK_FILES: [&str; 5] = [JOURNAL, STAGE[0], STAGE[1], BACKUP[0], BACKUP[1]];
 const LOCK: &str = ".tss-update.lock";
+const WORK_PREFIX: &str = ".tss-update";
 const MAX_EXE: u64 = 64 * 1024 * 1024;
 const MAX_RECEIPT: u64 = 512;
+const RECEIPT_HEADER: &[u8] = b"TSS executable pair receipt v2\0";
+const ID_LEN: usize = size_of::<os::FileId>();
+const STAMP_LEN: usize = ID_LEN + 32;
+const BINDING_LEN: usize = RECEIPT_HEADER.len() + 4 * ID_LEN;
+const PREPARED_LEN: usize = BINDING_LEN + 4 * STAMP_LEN;
+const MISSING_RECEIPT: &str = "update files without a matching shared receipt; nothing was changed";
+const UNVERIFIED_RECEIPT: &str = "cannot verify this folder's update receipt against its private copy; nothing was changed";
+const MIXED: &str = "The tray and command line have different versions (tray ";
+const INSTALL_HINT: &str = ". After OneDrive finishes syncing, choose Install now or run 'tss update install'.";
 
 type VersionReader = fn(&Path, &File, &str) -> Result<Version, String>;
 type Hook<'a> = &'a dyn Fn(Step) -> Result<(), String>;
@@ -47,23 +58,31 @@ trait At<T> {
 
 impl<T> At<T> for io::Result<T> {
     fn at(self, path: &Path) -> Result<T, String> {
-        self.map_err(|e| format!("{}: {e}", path.display()))
+        self.map_err(|e| path_error(path, e))
     }
 }
 
+#[cold]
+#[inline(never)]
+fn path_error(path: &Path, e: io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn refused(reason: &str) -> String {
+    reason.to_owned()
+}
+
+#[cold]
+#[inline(never)]
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn read_bounded<T>(f: &File, limit: u64, consume: impl FnOnce(&mut io::Take<&File>) -> io::Result<T>) -> io::Result<T> {
-    let content = os::content(f)?;
-    let mut f = content.as_ref().unwrap_or(f);
-    let len = f.metadata()?.len();
-    if len > limit {
-        return Err(invalid("file is too large to verify"));
-    }
-    f.rewind()?;
-    let mut reader = f.take(len + 1);
+    let (content, len) = bounded_content(f, limit)?;
+    let mut reader = content.as_ref().unwrap_or(f).take(len + 1);
     let result = consume(&mut reader)?;
     if reader.limit() != 1 {
         return Err(invalid("file changed while it was read"));
@@ -71,11 +90,41 @@ fn read_bounded<T>(f: &File, limit: u64, consume: impl FnOnce(&mut io::Take<&Fil
     Ok(result)
 }
 
+#[inline(never)]
+fn bounded_content(f: &File, limit: u64) -> io::Result<(Option<File>, u64)> {
+    let content = os::content(f)?;
+    let mut file = content.as_ref().unwrap_or(f);
+    let len = file.metadata()?.len();
+    if len > limit {
+        return Err(invalid("file is too large to verify"));
+    }
+    file.rewind()?;
+    Ok((content, len))
+}
+
+#[cfg(test)]
 fn read(f: &File, limit: u64) -> io::Result<Vec<u8>> {
     read_bounded(f, limit, |reader| {
         let mut bytes = Vec::with_capacity((reader.limit() - 1) as usize);
         reader.read_to_end(&mut bytes)?;
         Ok(bytes)
+    })
+}
+
+type ReceiptBuffer = [u8; MAX_RECEIPT as usize + 1];
+
+fn read_receipt<'a>(f: &File, bytes: &'a mut ReceiptBuffer) -> io::Result<&'a [u8]> {
+    read_bounded(f, MAX_RECEIPT, |reader| {
+        let mut len = 0;
+        while len < bytes.len() {
+            match reader.read(&mut bytes[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(&bytes[..len])
     })
 }
 
@@ -91,9 +140,14 @@ fn present(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(test)]
 fn work_present(dir: &Path) -> Result<bool, String> {
-    for name in [JOURNAL].into_iter().chain(STAGE).chain(BACKUP) {
-        let p = dir.join(name);
+    files_present(WORK_FILES.into_iter().map(|name| dir.join(name)))
+}
+
+#[cfg(test)]
+fn files_present(paths: impl Iterator<Item = PathBuf>) -> Result<bool, String> {
+    for p in paths {
         if present(&p).at(&p)? {
             return Ok(true);
         }
@@ -105,14 +159,44 @@ fn locked(dir: &Path) -> Result<File, String> {
     os::lock(&dir.join(LOCK)).map_err(|e| format!("cannot lock the executable folder for updating (another copy may be updating it): {e}"))
 }
 
-fn read_pair(dir: &Path, names: [&str; 2], inspect: VersionReader) -> Result<(Version, [File; 2]), String> {
-    let paths = names.map(|n| dir.join(n));
-    let files = [os::open(&paths[0], false).at(&paths[0])?, os::open(&paths[1], false).at(&paths[1])?];
-    let version = inspect(&paths[0], &files[0], LIVE[0])?;
-    if inspect(&paths[1], &files[1], LIVE[1])? != version {
-        return Err("the tray and command line have different versions; neither was replaced".into());
+fn open_pair(paths: &[PathBuf; 2]) -> Result<[File; 2], String> {
+    Ok([os::open(&paths[0], false).at(&paths[0])?, os::open(&paths[1], false).at(&paths[1])?])
+}
+
+#[inline(never)]
+fn live_paths(dir: &Path) -> [PathBuf; 2] {
+    LIVE.map(|name| dir.join(name))
+}
+
+fn optional_file(path: &Path, movable: bool) -> Result<Option<File>, String> {
+    match os::open(path, movable) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.at(path).map(Some),
     }
-    Ok((version, files))
+}
+
+#[inline(never)]
+fn read_versions(paths: &[PathBuf; 2], files: &[File; 2], inspect: VersionReader) -> Result<[Version; 2], String> {
+    Ok([inspect(&paths[0], &files[0], LIVE[0])?, inspect(&paths[1], &files[1], LIVE[1])?])
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn mixed_status([tray, cli]: &[Version; 2]) -> String {
+    format!("{MIXED}{tray}, command line {cli}){INSTALL_HINT}")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn mixed_install_error() -> String {
+    refused("the installed versions do not match this update; neither was replaced")
+}
+
+#[cfg(test)]
+pub(crate) fn mixed_versions(message: &str) -> Option<[Version; 2]> {
+    let (tray, cli) = message.strip_prefix(MIXED)?.split_once("). ")?.0.split_once(", command line ")?;
+    let [tray, cli] = [tray.parse().ok()?, cli.parse().ok()?];
+    (tray != cli).then_some([tray, cli])
 }
 
 /// Read both roles from their passive Windows version resources. No lock file or settings writes.
@@ -121,8 +205,19 @@ pub fn installed_version(dir: &Path) -> Result<Version, String> {
 }
 
 fn version_with(dir: &Path, inspect: VersionReader) -> Result<Version, String> {
+    let versions = versions_with(dir, inspect)?;
+    if versions[0] == versions[1] { Ok(versions[0]) } else { Err(mixed_status(&versions)) }
+}
+
+fn versions_with(dir: &Path, inspect: VersionReader) -> Result<[Version; 2], String> {
     let _folder = os::Directory::pin(dir).at(dir)?;
-    Ok(read_pair(dir, LIVE, inspect)?.0)
+    let paths = live_paths(dir);
+    let files = open_pair(&paths)?;
+    read_versions(&paths, &files, inspect)
+}
+
+pub(crate) fn installed_versions(dir: &Path) -> Result<[Version; 2], String> {
+    versions_with(dir, os::version)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +236,16 @@ impl Stamp {
 struct Receipt {
     old: [Stamp; 2],
     new: [Stamp; 2],
+}
+
+fn receipt_parts(record: &[u8]) -> io::Result<(&[u8], &[u8], bool)> {
+    let bad = || invalid("invalid or foreign update receipt");
+    let (binding, rest) = record.split_at_checked(BINDING_LEN).ok_or_else(bad)?;
+    let (stamps, commit) = rest.split_at_checked(4 * STAMP_LEN).ok_or_else(bad)?;
+    if !binding.starts_with(RECEIPT_HEADER) || (!commit.is_empty() && commit != sha256(&record[..record.len() - commit.len()])) {
+        return Err(bad());
+    }
+    Ok((&binding[RECEIPT_HEADER.len()..], stamps, !commit.is_empty()))
 }
 
 /// Before the receipt has been flushed, only the creator's still-open handle proves ownership.
@@ -163,17 +268,64 @@ impl Drop for Created {
     }
 }
 
+#[cfg(test)]
 fn witness_name(id: &os::FileId) -> String {
     format!(".tss-update-{}.receipt", crate::hash::hex(id))
 }
 
-fn private_work_present(home: &Path, dir: &Path, folder: &os::Directory) -> Result<bool, String> {
-    let _home = match os::Directory::pin(home) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        other => other.at(home)?,
-    };
-    let path = home.join(witness_name(&folder.id().at(dir)?));
-    present(&path).at(&path)
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    home: &'a Path,
+    dir: &'a Path,
+    id: os::FileId,
+    scoped: bool,
+}
+
+impl Work<'_> {
+    fn scoped(self) -> Self {
+        Self { scoped: true, ..self }
+    }
+
+    fn has_work(&self) -> Result<bool, String> {
+        for name in WORK_FILES {
+            let path = self.path(name);
+            if present(&path).at(&path)? {
+                return Ok(true);
+            }
+        }
+        self.private_present()
+    }
+
+    #[inline(never)]
+    fn path(&self, name: &str) -> PathBuf {
+        self.path_under(self.dir, name, self.scoped)
+    }
+
+    fn witness(&self) -> PathBuf {
+        self.path_under(self.home, if self.scoped { ".tss-update.receipt.scoped" } else { ".tss-update.receipt" }, true)
+    }
+
+    #[inline(never)]
+    fn path_under(&self, dir: &Path, name: &str, with_id: bool) -> PathBuf {
+        if !with_id {
+            return dir.join(name);
+        }
+        let mut leaf = String::with_capacity(name.len() + 1 + 2 * ID_LEN);
+        leaf.push_str(".tss-update-");
+        leaf.push_str(&crate::hash::hex(&self.id));
+        leaf.push_str(&name[WORK_PREFIX.len()..]);
+        dir.join(leaf)
+    }
+
+    #[inline(never)]
+    fn private_present(&self) -> Result<bool, String> {
+        let _home = match os::Directory::pin(self.home) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            other => other.at(self.home)?,
+        };
+        let path = self.witness();
+        present(&path).at(&path)
+    }
 }
 
 /// Never derive a path from mutable journal bytes. An install has its own witness even when two
@@ -182,23 +334,22 @@ struct Records {
     shared: Created,
     local: Created,
     _home: os::Directory,
-    binding: Vec<u8>,
+    binding: [u8; BINDING_LEN],
 }
 
 impl Records {
-    fn open(home: &Path, dir: &Path, folder: &os::Directory, existing: Option<File>) -> Result<Self, String> {
-        let install = folder.id().at(dir)?;
-        let private = os::Directory::private(home, install, existing.is_none()).at(home)?;
-        let witness = home.join(witness_name(&install));
-        let shared_path = dir.join(JOURNAL);
+    fn open(work: &Work<'_>, existing: Option<File>) -> Result<Self, String> {
+        let private = os::Directory::private(work.home, work.id, existing.is_none()).at(work.home)?;
+        let witness = work.witness();
+        let shared_path = work.path(JOURNAL);
         let (local, shared) = match existing {
             Some(f) => (Created { f: os::open(&witness, true).at(&witness)?, keep: true }, Created { f, keep: true }),
             None => (Created::new(&witness)?, Created::new(&shared_path)?),
         };
-        let mut binding = b"TSS executable pair receipt v2\0".to_vec();
-        for id in [install, private.id().at(home)?, os::id(&shared.f).at(&shared_path)?, os::id(&local.f).at(&witness)?] {
-            binding.extend(id);
-        }
+        let ids = [work.id, private.id().at(work.home)?, os::id(&shared.f).at(&shared_path)?, os::id(&local.f).at(&witness)?];
+        let mut binding = [0; BINDING_LEN];
+        binding[..RECEIPT_HEADER.len()].copy_from_slice(RECEIPT_HEADER);
+        binding[RECEIPT_HEADER.len()..].copy_from_slice(ids.as_flattened());
         Ok(Self { shared, local, _home: private, binding })
     }
 
@@ -211,11 +362,13 @@ impl Records {
         Ok(())
     }
 
+    #[inline(never)]
     fn prepare(&mut self, receipt: &Receipt) -> io::Result<[u8; 32]> {
-        let mut bytes = self.binding.clone();
-        for s in receipt.old.iter().chain(&receipt.new) {
-            bytes.extend(s.id);
-            bytes.extend(s.hash);
+        let mut bytes = [0; PREPARED_LEN];
+        bytes[..BINDING_LEN].copy_from_slice(&self.binding);
+        for (stamp, slot) in receipt.old.iter().chain(&receipt.new).zip(bytes[BINDING_LEN..].chunks_exact_mut(STAMP_LEN)) {
+            slot[..ID_LEN].copy_from_slice(&stamp.id);
+            slot[ID_LEN..].copy_from_slice(&stamp.hash);
         }
         self.append(&bytes)?;
         let (checked, committed) = self.read()?;
@@ -229,23 +382,21 @@ impl Records {
     }
 
     fn read(&self) -> io::Result<(Receipt, bool)> {
-        let record = read(&self.shared.f, MAX_RECEIPT)?;
-        if record != read(&self.local.f, MAX_RECEIPT)? {
+        let mut shared = [0; MAX_RECEIPT as usize + 1];
+        let mut local = [0; MAX_RECEIPT as usize + 1];
+        let record = read_receipt(&self.shared.f, &mut shared)?;
+        if record != read_receipt(&self.local.f, &mut local)? {
             return Err(invalid("shared and private update receipts disagree"));
         }
-        let bad = || invalid("invalid or foreign update receipt");
-        const ID: usize = size_of::<os::FileId>();
-        const STAMP: usize = ID + 32;
-        let rest = record.strip_prefix(&self.binding[..]).ok_or_else(bad)?;
-        let (bytes, commit) = rest.split_at_checked(4 * STAMP).ok_or_else(bad)?;
-        if !commit.is_empty() && commit != sha256(&record[..record.len() - commit.len()]) {
-            return Err(bad());
+        if !record.starts_with(&self.binding) {
+            return Err(invalid("invalid or foreign update receipt"));
         }
+        let (_, bytes, committed) = receipt_parts(record)?;
         let stamp = |i| {
-            let s = &bytes[i * STAMP..(i + 1) * STAMP];
-            Stamp { id: s[..ID].try_into().unwrap(), hash: s[ID..].try_into().unwrap() }
+            let s = &bytes[i * STAMP_LEN..(i + 1) * STAMP_LEN];
+            Stamp { id: s[..ID_LEN].try_into().unwrap(), hash: s[ID_LEN..].try_into().unwrap() }
         };
-        Ok((Receipt { old: [stamp(0), stamp(1)], new: [stamp(2), stamp(3)] }, !commit.is_empty()))
+        Ok((Receipt { old: [stamp(0), stamp(1)], new: [stamp(2), stamp(3)] }, committed))
     }
 
     fn retire(&self) -> io::Result<()> {
@@ -254,29 +405,23 @@ impl Records {
     }
 }
 
-fn stage(
-    home: &Path,
-    dir: &Path,
-    folder: &os::Directory,
-    old: [Stamp; 2],
-    pair: &VerifiedPair,
-    hook: Hook<'_>,
-) -> Result<(Receipt, Records, [u8; 32]), String> {
-    let mut records = Records::open(home, dir, folder, None)?;
-    let mut stage = [Created::new(&dir.join(STAGE[0]))?, Created::new(&dir.join(STAGE[1]))?];
-    let new = |i: usize| -> Result<Stamp, String> { Ok(Stamp { id: os::id(&stage[i].f).at(&dir.join(STAGE[i]))?, hash: pair.file(i).1 }) };
-    let receipt = Receipt { old, new: [new(0)?, new(1)?] };
-    let commit = records.prepare(&receipt).at(&dir.join(JOURNAL))?;
+#[inline(never)]
+fn stage(work: &Work<'_>, paths: &[PathBuf; 2], old: &[Stamp; 2], pair: &VerifiedPair, hook: Hook<'_>) -> Result<(Receipt, Records, [u8; 32]), String> {
+    let mut records = Records::open(work, None)?;
+    let mut stage = [Created::new(&paths[0])?, Created::new(&paths[1])?];
+    let new = |i: usize| -> Result<Stamp, String> { Ok(Stamp { id: os::id(&stage[i].f).at(&paths[i])?, hash: pair.file(i).1 }) };
+    let receipt = Receipt { old: *old, new: [new(0)?, new(1)?] };
+    let commit = records.prepare(&receipt).at(&work.path(JOURNAL))?;
     for s in &mut stage {
         s.keep = true;
     }
     hook(Step::Recorded)?;
     for i in 0..2 {
-        let path = dir.join(STAGE[i]);
+        let path = &paths[i];
         let (bytes, hash) = pair.file(i);
         stage[i].keep = false; // a normal write failure can discard this still-private partial write
-        stage[i].f.write_all(bytes).and_then(|()| stage[i].f.sync_all()).at(&path)?;
-        if disk_hash(&stage[i].f).at(&path)? != hash {
+        stage[i].f.write_all(bytes).and_then(|()| stage[i].f.sync_all()).at(path)?;
+        if disk_hash(&stage[i].f).at(path)? != hash {
             return Err(format!("{} did not match the verified download", path.display()));
         }
         stage[i].keep = true;
@@ -295,39 +440,27 @@ fn movable(path: &Path, expected: Stamp) -> io::Result<File> {
     Ok(f)
 }
 
-/// A read-only pinned file in one of the six fixed slots. Unknown objects are errors, never absence.
-struct Entry {
-    path: PathBuf,
-    f: File,
-    stamp: Stamp,
+#[inline(never)]
+fn movable_pair(paths: &[PathBuf; 2], expected: &[Stamp; 2]) -> Result<[File; 2], String> {
+    Ok([movable(&paths[0], expected[0]).at(&paths[0])?, movable(&paths[1], expected[1]).at(&paths[1])?])
 }
 
-impl Entry {
-    fn get(path: PathBuf) -> Result<Option<Self>, String> {
-        let f = match os::open(&path, false) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        let stamp = Stamp::of(&f).at(&path)?;
-        Ok(Some(Self { path, f, stamp }))
-    }
+/// Read-only pin and stamp of a fixed slot. Unknown objects are errors, never absence.
+fn stamped(path: &Path) -> Result<(Option<File>, Option<Stamp>), String> {
+    let file = optional_file(path, false)?;
+    let stamp = file.as_ref().map(|f| Stamp::of(f).at(path)).transpose()?;
+    Ok((file, stamp))
+}
 
-    fn into_movable(self) -> io::Result<File> {
-        drop(self.f);
-        movable(&self.path, self.stamp)
-    }
+fn reopen_verified(file: File, path: &Path, stamp: Stamp) -> io::Result<File> {
+    drop(file);
+    movable(path, stamp)
+}
 
-    fn move_to(self, path: PathBuf) -> Result<Self, String> {
-        let stamp = self.stamp;
-        let f = self.into_movable().at(&path)?;
-        os::rename(&f, &path).at(&path)?;
-        Ok(Self { path, stamp, f })
-    }
-
-    fn remove(self) -> io::Result<()> {
-        os::delete(&self.into_movable()?)
-    }
+fn move_verified(file: File, from: &Path, to: &Path, stamp: Stamp) -> Result<File, String> {
+    let file = reopen_verified(file, from, stamp).at(to)?;
+    os::rename(&file, to).at(to)?;
+    Ok(file)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,29 +470,35 @@ enum Slot {
     Replaced,
 }
 
+struct RolePaths {
+    live: PathBuf,
+    backup: PathBuf,
+    stage: PathBuf,
+}
+
 struct Role {
-    live: Option<Entry>,
-    backup: Option<Entry>,
-    stage: Option<Entry>,
+    live: Option<File>,
+    backup: Option<File>,
+    stage: Option<File>,
     slot: Slot,
     stage_ready: bool,
 }
 
 impl Role {
-    fn inspect(dir: &Path, i: usize, r: &Receipt) -> Result<Self, String> {
-        let live = Entry::get(dir.join(LIVE[i]))?;
-        let backup = Entry::get(dir.join(BACKUP[i]))?;
-        let stage = Entry::get(dir.join(STAGE[i]))?;
-        let unexpected = || format!("unexpected update files for {}; kept everything for inspection", LIVE[i]);
-        let backup_ok = backup.as_ref().is_none_or(|e| e.stamp == r.old[i]);
-        let stage_ready = stage.as_ref().is_some_and(|e| e.stamp == r.new[i]);
+    fn inspect(paths: &RolePaths, i: usize, r: &Receipt) -> Result<Self, String> {
+        let (live, live_stamp) = stamped(&paths.live)?;
+        let (backup, backup_stamp) = stamped(&paths.backup)?;
+        let (stage, stage_stamp) = stamped(&paths.stage)?;
+        let unexpected = || refused("unexpected update files; kept everything for inspection");
+        let backup_ok = backup_stamp.is_none_or(|s| s == r.old[i]);
+        let stage_ready = stage_stamp == Some(r.new[i]);
         // A crash before writing a newly created stage can leave its exact, recorded empty file.
         // Only accept that in the untouched-originals state, never as a replacement or in a gap.
-        let stage_ok = stage_ready || stage.as_ref().is_none_or(|e| e.stamp.id == r.new[i].id && e.stamp.hash == sha256(&[]));
+        let stage_ok = stage_ready || stage_stamp.is_none_or(|s| s.id == r.new[i].id && s.hash == sha256(&[]));
         if !backup_ok || !stage_ok {
             return Err(unexpected());
         }
-        let slot = match live.as_ref().map(|e| e.stamp) {
+        let slot = match live_stamp {
             Some(s) if s == r.old[i] && backup.is_none() => Slot::Original,
             None if backup.is_some() && stage_ready => Slot::Gap,
             Some(s) if s == r.new[i] && stage.is_none() => Slot::Replaced,
@@ -368,14 +507,16 @@ impl Role {
         Ok(Self { live, backup, stage, slot, stage_ready })
     }
 
-    fn restore(&mut self, dir: &Path, i: usize, hook: Hook<'_>) -> Result<(), String> {
+    #[inline(never)]
+    fn restore(&mut self, paths: &RolePaths, r: &Receipt, i: usize, hook: Hook<'_>) -> Result<(), String> {
         if self.slot == Slot::Original {
             return Ok(());
         }
         if self.slot == Slot::Replaced {
-            self.stage = Some(self.live.take().unwrap().move_to(dir.join(STAGE[i]))?);
+            self.stage = Some(move_verified(self.live.take().unwrap(), &paths.live, &paths.stage, r.new[i])?);
+            self.stage_ready = true;
         }
-        self.live = Some(self.backup.take().unwrap().move_to(dir.join(LIVE[i]))?);
+        self.live = Some(move_verified(self.backup.take().unwrap(), &paths.backup, &paths.live, r.old[i])?);
         hook(Step::Restored(i))
     }
 }
@@ -385,27 +526,50 @@ fn in_use(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224))
 }
 
-/// Returns false when a proven file could not yet be retired. Both canonical names are then already
-/// coherent. Keep the receipt and retry on a subsequent visit, not with a timer or another process.
-fn recover_locked(home: &Path, dir: &Path, folder: &os::Directory, hook: Hook<'_>) -> Result<bool, String> {
-    let path = dir.join(JOURNAL);
-    let marker = match os::open(&path, true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return if work_present(dir)? || private_work_present(home, dir, folder)? {
-                Err("update files without a matching shared receipt; nothing was changed".into())
-            } else {
-                Ok(true)
-            };
+enum WorkState {
+    Empty,
+    Detached,
+    Local(File),
+}
+
+#[inline(never)]
+fn work_state(work: &Work<'_>) -> Result<WorkState, String> {
+    let path = work.path(JOURNAL);
+    let witnessed = work.private_present()?;
+    let marker = optional_file(&path, witnessed)?;
+    if witnessed {
+        return marker.map(WorkState::Local).ok_or_else(|| refused(MISSING_RECEIPT));
+    }
+    if let Some(marker) = &marker {
+        let mut buffer = [0; MAX_RECEIPT as usize + 1];
+        let bytes = read_receipt(marker, &mut buffer).at(&path)?;
+        let (ids, _, _) = receipt_parts(bytes).at(&path)?;
+        // A missing witness does not make a local receipt foreign. A copied receipt must name
+        // both a different directory and a different receipt file before we can set it aside.
+        if ids[..ID_LEN] == work.id || ids[2 * ID_LEN..3 * ID_LEN] == os::id(marker).at(&path)? {
+            return Err(refused(UNVERIFIED_RECEIPT));
         }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let records = Records::open(home, dir, folder, Some(marker))?;
-    let (r, authorized) = records.read().map_err(|_| "cannot verify this folder's update receipt against its private copy; nothing was changed".to_owned())?;
-    let mut roles = [Role::inspect(dir, 0, &r)?, Role::inspect(dir, 1, &r)?];
+    }
+    let mut occupied = marker.is_some();
+    for name in &WORK_FILES[1..] {
+        occupied |= optional_file(&work.path(name), false)?.is_some();
+    }
+    if !occupied {
+        return Ok(WorkState::Empty);
+    }
+    if work.scoped { Err(refused(MISSING_RECEIPT)) } else { Ok(WorkState::Detached) }
+}
+/// Returns false when a proven file could not yet be retired. Keep its receipt and retry on a
+/// subsequent visit, not with a timer or another process.
+fn recover_local(work: &Work<'_>, marker: File, hook: Hook<'_>) -> Result<bool, String> {
+    let path = work.path(JOURNAL);
+    let records = Records::open(work, Some(marker))?;
+    let (r, authorized) = records.read().map_err(|_| refused(UNVERIFIED_RECEIPT))?;
+    let paths = [0, 1].map(|i| RolePaths { live: work.dir.join(LIVE[i]), backup: work.path(BACKUP[i]), stage: work.path(STAGE[i]) });
+    let mut roles = [Role::inspect(&paths[0], 0, &r)?, Role::inspect(&paths[1], 1, &r)?];
     use Slot::{Gap, Original, Replaced};
     if !authorized && roles.iter().any(|role| role.slot != Original) {
-        return Err("the update files moved without a recorded commit; nothing was changed".into());
+        return Err(refused("the update files moved without a recorded commit; nothing was changed"));
     }
     let done = match (roles[0].slot, roles[1].slot) {
         (Replaced, Replaced) => true,
@@ -418,29 +582,32 @@ fn recover_locked(home: &Path, dir: &Path, folder: &os::Directory, hook: Hook<'_
         {
             false
         }
-        _ => return Err("inconsistent update files; nothing was changed".into()),
+        _ => return Err(refused("inconsistent update files; nothing was changed")),
     };
     if !done {
         // Reverse commit order: there is always at least one usable executable name.
         for i in [1, 0] {
-            roles[i].restore(dir, i, hook)?;
+            roles[i].restore(&paths[i], &r, i, hook)?;
         }
     }
     for (i, role) in roles.iter_mut().enumerate() {
         let spare = if done { role.backup.take() } else { role.stage.take() };
         if let Some(spare) = spare {
             hook(Step::Retire(i))?;
-            let name = dir.join(if done { BACKUP[i] } else { STAGE[i] });
-            match spare.remove() {
+            let (name, mut stamp) = if done { (&paths[i].backup, r.old[i]) } else { (&paths[i].stage, r.new[i]) };
+            if !done && !role.stage_ready {
+                stamp.hash = sha256(&[]);
+            }
+            match reopen_verified(spare, name, stamp).and_then(|f| os::delete(&f)) {
                 Err(e) if in_use(&e) => return Ok(false),
-                result => result.at(&name)?,
+                result => result.at(name)?,
             }
             // Disposition can be pending until another reader releases its handle.
-            match present(&name) {
+            match present(name) {
                 Ok(false) => {}
                 Ok(true) => return Ok(false),
                 Err(e) if in_use(&e) => return Ok(false),
-                Err(e) => return Err(format!("{}: {e}", name.display())),
+                Err(e) => return Err(path_error(name, e)),
             }
         }
     }
@@ -448,11 +615,35 @@ fn recover_locked(home: &Path, dir: &Path, folder: &os::Directory, hook: Hook<'_
     Ok(true)
 }
 
+// Some selects the scoped names (true) or the legacy names (false). None defers for a busy backup.
+fn recover_locked(work: &Work<'_>, hook: Hook<'_>) -> Result<Option<bool>, String> {
+    use WorkState::{Detached, Empty, Local};
+    let scoped = work.scoped();
+    match (work_state(work)?, work_state(&scoped)?) {
+        (Empty, Empty) => Ok(Some(false)),
+        (Local(marker), Empty) => Ok(recover_local(work, marker, hook)?.then_some(false)),
+        (Empty | Detached, Local(marker)) => Ok(recover_local(&scoped, marker, hook)?.then_some(true)),
+        (Detached, Empty) => {
+            // A fresh install can work around detached files, not recover a missing executable
+            // from them. Keep every detached object at its existing name.
+            open_pair(&live_paths(work.dir))?;
+            Ok(Some(true))
+        }
+        _ => Err(refused("conflicting update receipts; nothing was changed")),
+    }
+}
+
+#[inline(never)]
 pub fn recover(home: &Path, dir: &Path) -> Result<(), String> {
     let folder = os::Directory::pin(dir).at(dir)?;
-    if work_present(dir)? || private_work_present(home, dir, &folder)? {
-        let _lock = locked(dir)?;
-        recover_locked(home, dir, &folder, &proceed)?;
+    let work = Work { home, dir, id: folder.id().at(dir)?, scoped: false };
+    for scoped in [false, true] {
+        let candidate = Work { scoped, ..work };
+        if candidate.has_work()? {
+            let _lock = locked(dir)?;
+            recover_locked(&work, &proceed)?;
+            break;
+        }
     }
     Ok(())
 }
@@ -490,6 +681,47 @@ pub fn verified_tray(dir: &Path, digest: [u8; 32]) -> Result<VerifiedTray, Strin
     Ok(VerifiedTray { path, _file: file, _folder: folder })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OriginalIdentity {
+    folder: os::FileId,
+    files: [os::FileId; 2],
+}
+
+// Both reads check the hashes against the same release metadata; only the IDs need to be retained.
+fn from_stamps(folder: os::FileId, files: &[Stamp; 2]) -> OriginalIdentity {
+    OriginalIdentity { folder, files: [files[0].id, files[1].id] }
+}
+
+fn checked_originals(paths: &[PathBuf; 2], live: &[File; 2], original: &Offer) -> Result<[Stamp; 2], String> {
+    Ok([checked_original(0, &paths[0], &live[0], original)?, checked_original(1, &paths[1], &live[1], original)?])
+}
+
+#[inline(never)]
+fn checked_original(i: usize, path: &Path, file: &File, original: &Offer) -> Result<Stamp, String> {
+    let (size, hash) = original.expected(i);
+    if file.metadata().at(path)?.len() == size as u64 {
+        let stamp = Stamp::of(file).at(path)?;
+        if stamp.hash == hash {
+            return Ok(stamp);
+        }
+    }
+    Err(format!("{} does not match the official installed release; neither program was replaced", LIVE[i]))
+}
+
+/// Prove both exact assets before obtaining the replacement downloads for a mixed pair.
+#[inline(never)]
+pub(crate) fn prove_originals(dir: &Path, original: &mut Offer, versions: [Version; 2]) -> Result<(), String> {
+    if original.original_versions() != versions {
+        return Err(mixed_install_error());
+    }
+    let folder = os::Directory::pin(dir).at(dir)?;
+    let paths = live_paths(dir);
+    let live = open_pair(&paths)?;
+    let identity = from_stamps(folder.id().at(dir)?, &checked_originals(&paths, &live, original)?);
+    original.bind_originals(identity);
+    Ok(())
+}
+
 /// True only if this call replaced the pair. Re-check the installed pair under the install-directory
 /// lock. Check permission before recording commit intent and again immediately before the first rename.
 pub fn install(home: &Path, dir: &Path, original: &Offer, pair: &VerifiedPair, authorize: impl Fn() -> Result<(), String>) -> Result<bool, String> {
@@ -507,73 +739,69 @@ fn install_with(
 ) -> Result<bool, String> {
     let folder = os::Directory::pin(dir).at(dir)?;
     let _lock = locked(dir)?;
-    let ready = recover_locked(home, dir, &folder, hook)?;
-    let (version, live) = read_pair(dir, LIVE, inspect)?;
-    if version >= pair.version() {
+    let id = folder.id().at(dir)?;
+    let mut work = Work { home, dir, id, scoped: false };
+    let scoped = recover_locked(&work, hook)?;
+    let live_paths = live_paths(dir);
+    let live = open_pair(&live_paths)?;
+    let versions = read_versions(&live_paths, &live, inspect)?;
+    if versions[0] == versions[1] && versions[0] >= pair.version() {
         return Ok(false);
     }
-    if !ready {
-        return Err("a previous update is still in use; try after the old program has closed".into());
-    }
-    if original.version != version {
-        return Err("the installed version changed; check the original release again".into());
-    }
-    let original_file = |i: usize| {
-        let path = dir.join(LIVE[i]);
-        let (size, hash) = original.expected(i);
-        let unknown = || format!("{} does not match the official installed release; neither program was replaced", LIVE[i]);
-        if live[i].metadata().at(&path)?.len() != size as u64 {
-            return Err(unknown());
-        }
-        let stamp = Stamp::of(&live[i]).at(&path)?;
-        if stamp.hash != hash {
-            return Err(unknown());
-        }
-        Ok(stamp)
+    let Some(scoped) = scoped else {
+        return Err(refused("a previous update is still in use; try after the old program has closed"));
     };
-    let old = [original_file(0)?, original_file(1)?];
+    work.scoped = scoped;
+    if original.original_versions() != versions || versions[0].max(versions[1]) > pair.version() {
+        return Err(mixed_install_error());
+    }
+    let old = checked_originals(&live_paths, &live, original)?;
+    if versions[0] != versions[1] && original.original_identity() != Some(&from_stamps(id, &old)) {
+        return Err(refused("the installed files changed since they were verified; neither program was replaced"));
+    }
     let commit = (|| {
-        let (r, mut records, seal) = stage(home, dir, &folder, old, pair, hook)?;
+        let stage_paths = STAGE.map(|name| work.path(name));
+        let (r, mut records, seal) = stage(&work, &stage_paths, &old, pair, hook)?;
         hook(Step::OnDisk)?;
-        let (staged_version, staged) = read_pair(dir, STAGE, inspect)?;
-        if staged_version != pair.version() {
-            return Err("the staged executables do not have the verified release version".into());
+        let staged = open_pair(&stage_paths)?;
+        let staged_versions = read_versions(&stage_paths, &staged, inspect)?;
+        if staged_versions != [pair.version(); 2] {
+            return Err(refused("the staged executables do not have the verified release version"));
         }
         drop((live, staged));
-        let pin = |names: [&str; 2], expected: [Stamp; 2]| -> Result<[File; 2], String> {
-            let p = names.map(|n| dir.join(n));
-            Ok([movable(&p[0], expected[0]).at(&p[0])?, movable(&p[1], expected[1]).at(&p[1])?])
-        };
-        let (originals, replacements) = (pin(LIVE, r.old)?, pin(STAGE, r.new)?);
+        let originals = movable_pair(&live_paths, &r.old)?;
+        let replacements = movable_pair(&stage_paths, &r.new)?;
         hook(Step::Ready)?;
-        for name in BACKUP {
-            let p = dir.join(name);
-            if present(&p).at(&p)? {
+        let backups = BACKUP.map(|name| work.path(name));
+        for p in &backups {
+            if present(p).at(p)? {
                 return Err(format!("{} is occupied; nothing was replaced", p.display()));
             }
         }
-        let path = dir.join(JOURNAL);
+        let path = work.path(JOURNAL);
         authorize()?;
         records.append(&seal).at(&path)?;
         let (checked, authorized) = records.read().at(&path)?;
         if checked != r || !authorized {
-            return Err("the update commit could not be verified on disk".into());
+            return Err(refused("the update commit could not be verified on disk"));
         }
         hook(Step::Committing)?;
         authorize()?;
         for i in 0..2 {
-            let backup = dir.join(BACKUP[i]);
-            os::rename(&originals[i], &backup).at(&backup)?;
+            os::rename(&originals[i], &backups[i]).at(&backups[i])?;
             hook(Step::Saved(i))?;
-            let live = dir.join(LIVE[i]);
-            os::rename(&replacements[i], &live).at(&live)?;
+            os::rename(&replacements[i], &live_paths[i]).at(&live_paths[i])?;
             hook(Step::Placed(i))?;
         }
         Ok(())
     })();
     // On an ordinary error, restore now if possible. A crash or sharing conflict leaves the same
     // receipt and known names for the next recovery. Do not mask an unknown or unrestored state.
-    let recovered = recover_locked(home, dir, &folder, hook);
+    let recovered = work_state(&work).and_then(|state| match state {
+        WorkState::Local(marker) => recover_local(&work, marker, hook).map(|_| ()),
+        WorkState::Empty => Ok(()),
+        WorkState::Detached => Err(refused(MISSING_RECEIPT)),
+    });
     match (commit, recovered) {
         (Ok(()), Ok(_)) => Ok(true),
         (Err(e), Ok(_)) | (Ok(()), Err(e)) => Err(e),

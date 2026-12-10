@@ -10,7 +10,7 @@ use crate::config::{Paths, UpdatePrefs, UpdateTiming};
 use crate::github::SystemTokens;
 use crate::interval::now_secs;
 use crate::release::{Feed, Offer, Official, ReleaseError, VerifiedPair, Version};
-use crate::replacement::{self, VerifiedTray};
+use crate::replacement::{self, VerifiedTray, refused};
 use crate::update_clock::ClockState;
 
 /// Debug builds only: the next Install skips the network and the replacement and offers to restart into the tray that
@@ -102,7 +102,7 @@ pub(crate) struct Transactions(Arc<AtomicU8>);
 
 impl Transactions {
     fn enter(&self) -> Result<InTransaction<'_>, String> {
-        self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).map_err(|_| "app update cancelled during shutdown")?;
+        self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).map_err(|_| refused("app update cancelled during shutdown"))?;
         Ok(InTransaction(self))
     }
 
@@ -119,7 +119,14 @@ impl Drop for InTransaction<'_> {
 }
 
 trait Files {
+    #[cfg(test)]
     fn version(&self, dir: &Path) -> Result<Version, String>;
+    #[cfg(test)]
+    fn versions(&self, dir: &Path) -> Result<[Version; 2], String> {
+        self.version(dir).map(|v| [v; 2]).or_else(|e| replacement::mixed_versions(&e).ok_or(e))
+    }
+    #[cfg(not(test))]
+    fn versions(&self, dir: &Path) -> Result<[Version; 2], String>;
     fn recover(&self, loc: &Locations<'_>) -> Result<(), String>;
     fn install(&self, loc: &Locations<'_>, old: &Offer, pair: &VerifiedPair, authorize: &dyn Fn() -> Result<(), String>) -> Result<bool, String>;
 }
@@ -127,8 +134,13 @@ trait Files {
 struct Disk;
 
 impl Files for Disk {
+    #[cfg(test)]
     fn version(&self, dir: &Path) -> Result<Version, String> {
         replacement::installed_version(dir)
+    }
+
+    fn versions(&self, dir: &Path) -> Result<[Version; 2], String> {
+        replacement::installed_versions(dir)
     }
 
     fn recover(&self, loc: &Locations<'_>) -> Result<(), String> {
@@ -140,10 +152,15 @@ impl Files for Disk {
     }
 }
 
+struct Pending {
+    old: Offer,
+    pair: VerifiedPair,
+}
+
 pub(crate) struct Updates {
     feed: Box<dyn Feed>,
     files: Box<dyn Files>,
-    pending: Option<(Offer, VerifiedPair)>,
+    pending: Option<Box<Pending>>,
     pub transactions: Transactions,
     pub clock: Option<ClockState>,
     generation: u64,
@@ -174,7 +191,7 @@ impl Updates {
     }
 
     pub fn staged(&self) -> Option<Version> {
-        self.pending.as_ref().map(|(_, pair)| pair.version())
+        self.pending.as_ref().map(|p| p.pair.version())
     }
 
     /// What the last successful run installed for the tray to restart into, once.
@@ -200,8 +217,8 @@ impl Updates {
     }
 
     pub fn disk_status(&self, dir: &Path) -> Result<String, String> {
-        let version = self.files.version(dir)?;
-        Ok(format!("Installed on disk: {version}."))
+        let versions @ [tray, cli] = self.files.versions(dir)?;
+        Ok(if tray == cli { format!("Installed on disk: {tray}.") } else { replacement::mixed_status(&versions) })
     }
 
     pub fn run(
@@ -222,25 +239,25 @@ impl Updates {
             }
         }
         if self.isolated {
-            return Err("app release requests and installation are disabled for this test copy".into());
+            return Err(refused("app release requests and installation are disabled for this test copy"));
         }
         let authorize = || {
             if cancel.load(Ordering::Acquire) {
-                return Err("app update cancelled".into());
+                return Err(refused("app update cancelled"));
             }
             permission()?;
-            if cancel.load(Ordering::Acquire) { Err("app update cancelled".into()) } else { Ok(()) }
+            if cancel.load(Ordering::Acquire) { Err(refused("app update cancelled")) } else { Ok(()) }
         };
         let automatic = !matches!(request, Request::Manual(_));
         if automatic && (!prefs.enabled || (request == Request::Quit && prefs.timing != UpdateTiming::OnQuit)) {
             self.pending = None;
-            return Ok("Automatic installation is not enabled for this action.".into());
+            return Ok(refused("Automatic installation is not enabled for this action."));
         }
         loc.check()?;
         authorize()?;
         if request == Request::Quit {
-            let (old, pair) = self.pending.take().ok_or("no verified app update is waiting for Quit")?;
-            return self.commit(loc, &old, &pair, true, false, &authorize);
+            let pending = self.pending.take().ok_or("no verified app update is waiting for Quit")?;
+            return self.commit(loc, &pending, true, false, &authorize);
         }
         if request == Request::Scheduled {
             let mut state = ClockState::load(loc.home)?;
@@ -261,37 +278,64 @@ impl Updates {
         };
         let result = (|| {
             // Check-only is read-only, including when a previous install needs recovery.
-            if request != Request::Manual(Action::Check) {
+            let check_only = request == Request::Manual(Action::Check);
+            if !check_only {
                 let _guard = self.transactions.enter()?;
                 self.files.recover(loc)?;
             }
-            let installed = self.files.version(loc.dir)?;
+            let versions @ [tray, cli] = self.files.versions(loc.dir)?;
+            let mixed = tray != cli;
+            if mixed && request != Request::Manual(Action::Install) {
+                if !check_only {
+                    self.pending = None;
+                }
+                return Ok(replacement::mixed_status(&versions));
+            }
             authorize()?;
-            let offer = self.feed.check(installed, now, cancel).map_err(&mut failure)?;
+            // If one file is already at the latest tag, the other can still need that release.
+            let offer = self.feed.check(tray.min(cli), now, cancel).map_err(&mut failure)?;
             let Some(offer) = offer else {
                 self.pending = None;
-                return Ok(format!("Installed on disk: {installed}. No newer stable release."));
+                if mixed {
+                    return Err(replacement::mixed_install_error());
+                }
+                return Ok(format!("Installed on disk: {tray}. No newer stable release."));
             };
-            if self.pending.as_ref().is_some_and(|(old, p)| old.version != installed || !p.matches(&offer)) {
+            if self.pending.as_ref().is_some_and(|p| p.old.original_versions() != versions || !p.pair.matches(&offer)) {
                 self.pending = None;
             }
-            if request == Request::Manual(Action::Check) {
-                return Ok(format!("Installed on disk: {installed}. Available: {}.", offer.version));
+            if check_only {
+                return Ok(format!("Installed on disk: {tray}. Available: {}.", offer.version));
             }
             authorize()?;
-            let (old, pair) = if let Some(verified) = self.pending.take() {
+            let pending = if let Some(verified) = self.pending.take() {
                 verified
             } else {
-                let old = self.feed.originals(&offer, installed, finished_at(), cancel).map_err(&mut failure)?;
+                let mut original = |version| {
+                    if version == offer.version {
+                        return Ok(offer.clone());
+                    }
+                    if version > offer.version {
+                        return Err(replacement::mixed_install_error());
+                    }
+                    self.feed.originals(&offer, version, finished_at(), cancel).map_err(&mut failure)
+                };
+                let mut old = original(tray)?;
+                if mixed {
+                    authorize()?;
+                    old = old.with_cli_original(&original(cli)?);
+                    replacement::prove_originals(loc.dir, &mut old, versions)?;
+                }
                 authorize()?;
-                (old, self.feed.fetch(&offer, finished_at(), cancel).map_err(&mut failure)?)
+                let pair = self.feed.fetch(&offer, finished_at(), cancel).map_err(&mut failure)?;
+                Box::new(Pending { old, pair })
             };
             authorize()?;
             if request == Request::Scheduled && prefs.timing == UpdateTiming::OnQuit {
-                self.pending = Some((old, pair));
-                Ok(format!("Installed on disk: {installed}. Verified {} for the next clean Quit.", offer.version))
+                self.pending = Some(pending);
+                Ok(format!("Installed on disk: {tray}. Verified {} for the next clean Quit.", offer.version))
             } else {
-                self.commit(loc, &old, &pair, automatic, true, &authorize)
+                self.commit(loc, &pending, automatic, true, &authorize)
             }
         })();
         if request == Request::Scheduled {
@@ -317,8 +361,7 @@ impl Updates {
     fn commit(
         &mut self,
         loc: &Locations<'_>,
-        old: &Offer,
-        pair: &VerifiedPair,
+        pending: &Pending,
         automatic: bool,
         restart: bool,
         authorize: &dyn Fn() -> Result<(), String>,
@@ -334,6 +377,7 @@ impl Updates {
             }
             authorize()
         };
+        let Pending { old, pair } = pending;
         let version = pair.version();
         if self.files.install(loc, old, pair, &decide)? {
             if restart {
@@ -373,6 +417,8 @@ mod test_image;
 
 #[cfg(test)]
 mod tests {
+    mod issue_11;
+
     use super::*;
     use crate::release::Offer;
     use std::cell::Cell;

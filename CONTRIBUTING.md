@@ -101,15 +101,15 @@ Owner-run live check: in one PowerShell session set `$env:TSS_LIVE_RELEASE_BEARE
 **App updater tests.** Keep a throwaway folder for the two executables as well as separate settings and skills
 folders. Test release discovery with a fake transport and replacement with inert payloads. Do not start a program
 to discover its version or to verify installation: compare both files' bytes and test interruption, file-in-use and
-recovery instead. `TSS_NO_APP_UPDATES=1` disables release requests and installation during unrelated live runs;
+recovery instead. `TSS_NO_APP_UPDATES=1` disables release requests, installation and startup recovery during unrelated live runs;
 it is not a feed override. After a release build, `scripts\app-update-smoke.ps1 -Screenshot` exercises both
 guarded app buttons and saves and reloads local and portable preferences. `scripts\relaunch-smoke.ps1` builds the
 debug exes and tests the restart after an install with real trays on throwaway folders: a debug-only tray command
 fakes a verified install (nothing is downloaded or replaced), and the script checks that the old tray quits, the
 new one runs from the same folder with the same settings and reopens an open window, a wrong digest starts nothing,
 Quit stays quit, a sign-out holds the restart, and a sign-out, Quit or close during the handoff stops the new tray.
-It posts or sends Windows' sign-out messages itself; no real sign-out happens. The regular benchmark disables the
-updater; its idle and normal Quit rows do not measure a retained update or a slow filesystem transaction.
+It posts or sends Windows' sign-out messages itself; no real sign-out happens. The regular benchmark sets
+`TSS_NO_APP_UPDATES=1`, so it does not measure updater startup recovery, a retained update or a slow update transaction.
 
 ### Plugin checks and runner
 
@@ -433,7 +433,8 @@ the owner may change it). Destinations (Claude Code, Codex and custom folders, w
 its folder picker) took it to 2,092,032 bytes, an increase of 190,464 bytes (186 KiB) with no new dependency, and the
 owner raised the cap to 2.00 MiB (2,097,152 bytes). Moving the folder picker into a separate copy of the app took it to
 2,095,616 bytes, 1,536 bytes below the cap. Listing every copy a switched-off destination still holds took it to
-2,096,640 bytes, 512 bytes below the cap: the next change that adds code needs room made first or a budget decision.
+2,096,640 bytes, 512 bytes below the cap. The current tray measures 2,097,152 bytes, exactly at the cap.
+Make room before adding anything that grows the tray executable.
 The other rows are as first agreed.
 
 The recorded results and their test conditions are in [the user guide](docs/GUIDE.md#measured-cost).
@@ -456,8 +457,9 @@ The recorded results and their test conditions are in [the user guide](docs/GUID
 `Cargo.toml` and `.cargo\config.toml` set the release profile: `opt-level = "z"`, fat LTO, one codegen unit,
 `panic = "abort"`, stripped symbols and a static Visual C++ runtime. `build.rs` links the Universal C Runtime part from
 Windows (`ucrtbase.dll`, part of Windows 10 and 11), which saves about 75 KB per exe; no Visual C++ redistributable is
-needed, and `tests\cli.rs` checks that neither exe imports one. The tray budget is **2.00 MiB or less**. The tray
-measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in, 1.81 MiB (1,901,568 bytes) with it, 2,092,032 bytes
+needed, and `tests\cli.rs` checks that neither exe imports one. The tray measures **2.00 MiB (2,097,152 bytes)**,
+exactly at its cap; `tss.exe` measures **1.58 MiB (1,652,736 bytes)**. The tray previously measured
+1.70 MiB (1,781,760 bytes) before GitHub sign-in, 1.81 MiB (1,901,568 bytes) with it, 2,092,032 bytes
 with destinations, 2,095,616 bytes once the folder picker moved into a separate copy of the app and 2,096,640 bytes once
 a switched-off destination listed every copy it still holds. `tss.exe` went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in,
 to 1.57 MiB (1,647,616 bytes) with destinations and to 1,651,712 bytes with that listing. Earlier tray builds measured 1,287,680 bytes with

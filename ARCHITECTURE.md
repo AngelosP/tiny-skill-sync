@@ -728,9 +728,12 @@ tests in `tests\downtime.rs`.
 
 ### The app release schedule
 
-`release` asks the official latest stable release endpoint. When installing, it also reads the installed tag's
-official metadata: both existing files must match that tag, and **both** downloaded sizes and SHA-256 digests
-must match the new tag. The updater distinguishes the running build from the pair on disk.
+`release` asks the official latest stable release endpoint. When installing, each existing executable must match
+the role, version, size and SHA-256 digest of its exact official stable release. Both downloads must match the
+target release. The updater distinguishes the running build from the files on disk. Status and check report
+both versions when they differ and do not write anything. Only an explicit install can repair a mismatch,
+after replication has finished and only if the target is no older than either file. Scheduled and on-Quit
+installs do not repair a mixed pair.
 
 Each metadata request starts without a token. Only after GitHub limits it does the updater retry the same URL
 once, using the token saved in Windows Credential Manager or, if none is saved, `gh auth token`. The bearer is
@@ -748,9 +751,12 @@ Queued automatic work reloads the active preferences. A preference change revoke
 or timing file is a deferred instruction to install code.
 
 `replacement` coordinates writers at the executable folder, not the settings home, and rechecks the installed
-version and digests there. Staging, backups and the shared receipt use the installation volume. A separate
-witness in the initiating settings home corroborates recovery; a different home does not retire another
-updater's backups. Neither record authorizes a future install.
+versions and digests there. A mixed-pair install also rechecks the identities verified before download. Staging,
+backups and the shared receipt use the installation volume. A separate witness in the initiating settings home
+corroborates local recovery, which never installs a staged executable. If both live files are present, detached
+replica artifacts can be left in place and a fresh install can use work names scoped to the current folder's
+identity. A copied receipt is not replayed; invalid local evidence or an I/O error blocks the update. Neither
+record authorizes a future install or permits deleting an unproven backup.
 
 An on-Quit pair is held only in worker memory (at most two 8 MiB payloads). Explicit Quit drains current work and
 requires successful settings saves and an engine flush. Its two-second drain is a limit on starting new work,

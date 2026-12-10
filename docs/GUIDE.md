@@ -192,13 +192,18 @@ if none is saved, the GitHub CLI's (`gh auth token`). The token is only used for
 always anonymous.
 If the retry is unavailable or fails, the updater reports the original rate limit and installs nothing.
 
-Both standalone files must have the expected sizes and SHA-256 digests from GitHub before either is replaced.
-The installed pair must also match both digests in its own official release: a custom build, edited file, or tag
-without standalone digests is left alone. These
-checks detect changes; the programs are not publisher-signed. An unavailable share, access error or busy folder
-is a failure, not an update. A lock on a share protects one folder; it cannot lock another PC's separate OneDrive
-replica. Use a single writer and wait for both files to sync before using another PC. Live SMB and OneDrive
-replacement have not been verified.
+Both downloads must match the sizes and SHA-256 digests from GitHub before either program is replaced. Each
+installed program must also match its exact official release. If a synced folder has two different versions,
+wait for OneDrive to finish syncing, then choose **Install now** or run `tss update install`. That can bring both
+programs to the latest stable release if neither is already newer. Automatic installs, including installs on
+Quit, do not repair a mismatch. Status and check are read-only: they show both versions without replacing either
+program or changing leftover update files. Installs also leave leftover update files copied from another PC in place.
+A custom build, edited file, or release without the required digests is left alone.
+
+These checks detect changes; the programs are not publisher-signed. An unavailable share, access error or busy
+folder is a failure, not an update. A lock on a share protects one folder; it cannot lock another PC's separate
+OneDrive replica. Use a single writer and let OneDrive finish syncing the folder before using another PC. Live
+SMB and OneDrive replacement have not been verified.
 
 **First upgrade or manual recovery:** for 0.6.0 and older, quit the tray and close other copies of `tss` using this
 folder. Put **both** exes from the same official release ZIP in their place and start the tray yourself. Leave
@@ -969,13 +974,15 @@ updating and removing a skill, taking over a folder of yours, and **Show changes
 
 ## Measured cost
 
+The current release build measures **2,097,152 bytes (2.00 MiB)** for the tray, exactly at its size cap, and
+**1,652,736 bytes (1.58 MiB)** for `tss.exe`.
+
 The tray measured 1.70 MiB (1,781,760 bytes) before GitHub sign-in and 1.81 MiB (1,901,568 bytes) with it,
 an increase of 119,808 bytes (117 KiB). Destinations (Claude Code, Codex and custom folders) took it to
 2,092,032 bytes, a further 190,464 bytes (186 KiB), and moving the folder picker into a separate copy of the app took it
-to 2,095,616 bytes. Listing every copy a switched-off destination still holds took it to **2,096,640 bytes**, 512 bytes
-under the tray budget of 2.00 MiB (2,097,152 bytes) or less. The
-command line went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in, to
-1.57 MiB (1,647,616 bytes) with destinations and to **1,651,712 bytes** with that listing. An earlier mixed-sources tray build measured
+to 2,095,616 bytes. Listing every copy a switched-off destination still holds took it to 2,096,640 bytes, 512 bytes
+under the tray budget. The command line went from 1.42 MiB (1,486,848 bytes) to 1.44 MiB (1,515,008 bytes) with sign-in, to
+1.57 MiB (1,647,616 bytes) with destinations and to 1,651,712 bytes with that listing. An earlier mixed-sources tray build measured
 1,711,104 bytes (1.63 MiB).
 
 In three runs on the public fixture (three skills, five files), the tray icon appeared in 7.8 ms median in every
@@ -987,7 +994,8 @@ Windows counts CPU time in 15.6 ms ticks, so an unchanged poll can show zero to 
 (15.6 ms) in two runs and three ticks (46.9 ms) in the other. The polls read, wrote and changed no files. Eight
 seconds after a poll, the working set was 1.0 MiB and private memory was 2.9 MiB. The 9 threads and 345 handles
 were unchanged from before GitHub sign-in, within budgets of 10 and 350. Every budget row passed in all three runs.
-The benchmark suppressed release checks; it does not measure retaining an offered update or installing on a slow share.
+The regular benchmark disables the app updater, including its startup recovery. It does not measure that recovery
+path, retaining an offered update, or installing on a slow share.
 
 Measured with `scripts\bench.ps1` on a Ryzen 7 5800X3D with Windows 11, files in the cache, real installs of
 [anthropics/skills](https://github.com/anthropics/skills) (19 skills, 442 files) and

@@ -7,10 +7,11 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
 use crate::github::TokenProvider;
 use crate::interval::{add_months, format_utc, now_secs};
+use crate::replacement::OriginalIdentity;
 use crate::secret::Secret;
 use crate::win::http::{HttpError, Response, Url};
 use crate::win::{proc, release_hash};
@@ -27,8 +28,21 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
 const TOKEN_LOOKUP_BUDGET: Duration = proc::GH_TIMEOUT.saturating_add(Duration::from_secs(2));
 const END_OF_YEAR_9999: i64 = 253_402_300_799;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Version(u64, u64, u64);
+
+impl Ord for Version {
+    #[inline(never)]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0).then_with(|| self.1.cmp(&other.1)).then_with(|| self.2.cmp(&other.2))
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// The installed/printed form is `X.Y.Z`; the release tag must additionally start with a literal `v`.
 impl FromStr for Version {
@@ -39,10 +53,10 @@ impl FromStr for Version {
         let mut parts = s.split('.');
         let mut number = || {
             let s = parts.next().ok_or_else(invalid)?;
-            if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
+            if s.len() > 1 && s.starts_with('0') {
                 return Err(invalid());
             }
-            s.parse::<u64>().map_err(|_| invalid())
+            unsigned(s).ok_or_else(invalid)
         };
         let version = Self(number()?, number()?, number()?);
         if parts.next().is_some() { Err(invalid()) } else { Ok(version) }
@@ -64,13 +78,19 @@ struct Asset {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Offer {
     pub version: Version,
-    // Keep the digests bound to the tag that supplied them even if a caller changes the public display field.
+    // For a download offer, both assets come from this tag. For installed evidence, the
+    // tray comes from `version` and the CLI from `source_version`.
     source_version: Version,
     assets: [Asset; 2],
-    // This is an in-memory continuation of the metadata request, not a new network operation.
-    deadline: Instant,
-    // Installed-version evidence must never double as an offer to download older executables.
-    update: bool,
+    purpose: Purpose,
+}
+
+// Installed-version evidence must never double as an offer to download older executables.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Purpose {
+    Download(Instant),
+    Original,
+    Mixed(Box<OriginalIdentity>),
 }
 
 impl Offer {
@@ -78,6 +98,34 @@ impl Offer {
     pub(crate) fn expected(&self, index: usize) -> (usize, [u8; 32]) {
         let a = self.assets[index];
         (a.size, a.digest)
+    }
+
+    pub(crate) fn original_versions(&self) -> [Version; 2] {
+        [self.version, self.source_version]
+    }
+
+    /// Keep only the role-specific evidence from each tag, never an offer to download the pair.
+    pub(crate) fn with_cli_original(mut self, cli: &Self) -> Self {
+        self.version = self.source_version;
+        self.source_version = cli.source_version;
+        self.assets[1] = cli.assets[1];
+        self.purpose = Purpose::Original;
+        self
+    }
+
+    pub(crate) fn bind_originals(&mut self, identity: OriginalIdentity) {
+        self.purpose = Purpose::Mixed(Box::new(identity));
+    }
+
+    pub(crate) fn original_identity(&self) -> Option<&OriginalIdentity> {
+        if let Purpose::Mixed(identity) = &self.purpose { Some(identity) } else { None }
+    }
+
+    fn download_deadline(&self) -> Option<Instant> {
+        match self.purpose {
+            Purpose::Download(deadline) if self.version == self.source_version => Some(deadline),
+            _ => None,
+        }
     }
 }
 type VerifiedFile = (Vec<u8>, [u8; 32]);
@@ -128,8 +176,7 @@ impl Offer {
         Self {
             version,
             source_version: version,
-            deadline: Instant::now() + OPERATION_TIMEOUT,
-            update: true,
+            purpose: Purpose::Download(Instant::now() + OPERATION_TIMEOUT),
             assets: [tray, cli].map(|bytes| Asset { size: bytes.len(), digest: sha256(bytes) }),
         }
     }
@@ -150,6 +197,8 @@ pub struct ReleaseError {
     pub retry_at: Option<i64>,
 }
 
+#[cold]
+#[inline(never)]
 fn error(message: &str) -> ReleaseError {
     ReleaseError { message: message.to_string(), retry_at: None }
 }
@@ -277,14 +326,28 @@ fn http_error(e: HttpError) -> ReleaseError {
     })
 }
 
+#[inline(never)]
 fn one_header<'a>(r: &'a Response, name: &str) -> Result<Option<&'a str>, ReleaseError> {
     let mut values = r.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str());
     let first = values.next();
     if values.next().is_some() { Err(error("The update server sent conflicting response headers.")) } else { Ok(first) }
 }
 
+#[inline(never)]
+fn unsigned(s: &str) -> Option<u64> {
+    let mut value = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    (!s.is_empty()).then_some(value)
+}
+
 fn decimal(s: &str) -> Option<i64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { None } else { s.parse().ok() }
+    unsigned(s)?.try_into().ok()
 }
 
 /// HTTP dates include two older wire formats. Check the entire value; Windows' date parser accepts trailing junk.
@@ -295,8 +358,13 @@ fn http_date(s: &str, now: i64) -> Option<i64> {
     if s.len() > 40 || !s.is_ascii() {
         return None;
     }
-    let words: Vec<_> = s.split(' ').collect();
-    let (weekday, long_weekday, day, month, year, clock) = match words.as_slice() {
+    let mut words = [""; 6];
+    let mut len = 0;
+    for word in s.split(' ') {
+        *words.get_mut(len)? = word;
+        len += 1;
+    }
+    let (weekday, long_weekday, day, month, year, clock) = match &words[..len] {
         [w, d, m, y, t, "GMT"] => (w.strip_suffix(',')?, false, number(d, 2)?, *m, number(y, 4)?, *t),
         [w, date, t, "GMT"] => {
             let (d, rest) = date.split_once('-')?;
@@ -366,7 +434,6 @@ fn read(get: &Get<'_>, request: ReleaseRequest<'_>, limit: usize, work: &Attempt
     Ok((r, bytes))
 }
 
-#[derive(Deserialize)]
 struct WireRelease {
     tag_name: String,
     draft: bool,
@@ -374,7 +441,6 @@ struct WireRelease {
     assets: Vec<WireAsset>,
 }
 
-#[derive(Deserialize)]
 struct WireAsset {
     name: String,
     state: String,
@@ -383,42 +449,115 @@ struct WireAsset {
     browser_download_url: String,
 }
 
+// GitHub sends objects; share field dispatch between release and asset metadata.
+#[derive(Default)]
+struct WireFields {
+    text: [Option<String>; 3],
+    flags: [Option<bool>; 2],
+    size: Option<u64>,
+    digest: Option<Option<String>>,
+    assets: Option<Vec<WireAsset>>,
+}
+
+struct WireObject<'a>(&'a [&'static str]);
+
+impl<'de> Visitor<'de> for WireObject<'_> {
+    type Value = WireFields;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a release metadata object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = WireFields::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let Some(index) = self.0.iter().position(|name| *name == key) else {
+                map.next_value::<de::IgnoredAny>()?;
+                continue;
+            };
+            match (self.0.len(), index) {
+                (4, 0) | (5, 0..=2) => set_field(&mut map, &mut fields.text[index])?,
+                (4, 1..=2) => set_field(&mut map, &mut fields.flags[index - 1])?,
+                (4, 3) => set_field(&mut map, &mut fields.assets)?,
+                (5, 3) => set_field(&mut map, &mut fields.size)?,
+                _ => set_field(&mut map, &mut fields.digest)?,
+            }
+        }
+        Ok(fields)
+    }
+}
+
+fn set_field<'de, M: MapAccess<'de>, T: Deserialize<'de>>(map: &mut M, slot: &mut Option<T>) -> Result<(), M::Error> {
+    if slot.is_some() {
+        return Err(wire_field_error());
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+fn required<T, E: de::Error>(slot: Option<T>) -> Result<T, E> {
+    slot.ok_or_else(wire_field_error)
+}
+
+#[cold]
+#[inline(never)]
+fn wire_field_error<E: de::Error>() -> E {
+    E::custom("missing or duplicate release field")
+}
+
+impl<'de> Deserialize<'de> for WireRelease {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let WireFields { text: [tag, ..], flags: [draft, prerelease], assets, .. } =
+            de.deserialize_map(WireObject(&["tag_name", "draft", "prerelease", "assets"]))?;
+        Ok(Self { tag_name: required(tag)?, draft: required(draft)?, prerelease: required(prerelease)?, assets: required(assets)? })
+    }
+}
+
+impl<'de> Deserialize<'de> for WireAsset {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let WireFields { text: [name, state, address], size, digest, .. } =
+            de.deserialize_map(WireObject(&["name", "state", "browser_download_url", "size", "digest"]))?;
+        Ok(Self { name: required(name)?, state: required(state)?, size: required(size)?, digest: digest.flatten(), browser_download_url: required(address)? })
+    }
+}
+
 fn download_url(version: Version, index: usize) -> String {
     format!("{DOWNLOAD}/v{version}/{}", NAMES[index])
 }
 
+#[inline(never)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_digest(value: &str) -> Option<[u8; 32]> {
-    let hex = value.strip_prefix("sha256:")?;
-    if hex.len() != 64 || !hex.is_ascii() {
+    let hex = value.strip_prefix("sha256:")?.as_bytes();
+    if hex.len() != 64 {
         return None;
     }
     let mut out = [0; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        let digits = &hex[i * 2..i * 2 + 2];
-        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *b = u8::from_str_radix(digits, 16).ok()?;
+    for (byte, digits) in out.iter_mut().zip(hex.chunks_exact(2)) {
+        *byte = (hex_nibble(digits[0])? << 4) | hex_nibble(digits[1])?;
     }
     Some(out)
 }
 
-fn metadata_at<T>(
-    get: &Get<'_>,
-    tokens: &dyn TokenProvider,
-    url: &str,
-    work: &Attempt<'_>,
-    validate: impl FnOnce(WireRelease) -> Result<T, ReleaseError>,
-) -> Result<T, ReleaseError> {
-    let validate_body = |body: &[u8]| {
+#[inline(never)]
+fn metadata_response(get: &Get<'_>, tokens: &dyn TokenProvider, url: &str, work: &Attempt<'_>) -> Result<(WireRelease, Option<ReleaseError>), ReleaseError> {
+    let parse_body = |body: &[u8]| {
         let listing = serde_json::from_slice(body).map_err(|_| error("GitHub sent incomplete or invalid release details."))?;
         work.running()?;
-        validate(listing)
+        Ok(listing)
     };
     let url = MetadataUrl(Url::parse(url).expect("fixed HTTPS API and numeric version"));
     let (r, body) = read(get, ReleaseRequest::Metadata { url: &url, bearer: None }, MAX_METADATA, work)?;
     if r.status == 200 {
-        return validate_body(&body);
+        return Ok((parse_body(&body)?, None));
     }
     // Metadata redirects are never followed, not even to another API endpoint.
     let ResponseFailure { error: original, limited } = response_error(&r, (work.receipt_time)());
@@ -430,10 +569,24 @@ fn metadata_at<T>(
         // read checks the same attempt again before sending, including cancellation during lookup.
         read(get, ReleaseRequest::Metadata { url: &url, bearer: Some(&bearer) }, MAX_METADATA, work)
     };
-    match retry {
-        Ok((r, body)) if r.status == 200 => validate_body(&body).map_err(|_| original),
-        _ => Err(original),
+    let Ok((r, body)) = retry else { return Err(original) };
+    if r.status == 200 {
+        if let Ok(listing) = parse_body(&body) {
+            return Ok((listing, Some(original)));
+        }
     }
+    Err(original)
+}
+
+fn metadata_at<T>(
+    get: &Get<'_>,
+    tokens: &dyn TokenProvider,
+    url: &str,
+    work: &Attempt<'_>,
+    validate: impl FnOnce(WireRelease) -> Result<T, ReleaseError>,
+) -> Result<T, ReleaseError> {
+    let (listing, original) = metadata_response(get, tokens, url, work)?;
+    validate(listing).map_err(|e| original.unwrap_or(e))
 }
 
 fn check_at(
@@ -470,10 +623,11 @@ fn originals_at(
     clock: &dyn Fn() -> Instant,
     receipt_time: &dyn Fn() -> i64,
 ) -> Result<Offer, ReleaseError> {
-    if !offer.update || offer.version != offer.source_version || installed >= offer.version {
-        return Err(error("A newer update offer is needed to verify the installed release."));
-    }
-    let work = Attempt { deadline: offer.deadline, cancel, clock, receipt_time };
+    let deadline = offer
+        .download_deadline()
+        .filter(|_| installed < offer.version)
+        .ok_or_else(|| error("A newer update offer is needed to verify the installed release."))?;
+    let work = Attempt { deadline, cancel, clock, receipt_time };
     let tag = format!("v{installed}");
     metadata_at(get, tokens, &format!("{BY_TAG}/{tag}"), &work, |listing| {
         if listing.tag_name != tag || listing.prerelease || listing.draft {
@@ -498,7 +652,8 @@ fn checked_assets(listing: WireRelease, version: Version, update: bool, work: &A
     }
     let [Some(tray), Some(cli)] = found else { return Err(error("The release is missing one or both standalone executables.")) };
     work.running()?;
-    Ok(Offer { version, source_version: version, assets: [tray, cli], deadline: work.deadline, update })
+    let purpose = if update { Purpose::Download(work.deadline) } else { Purpose::Original };
+    Ok(Offer { version, source_version: version, assets: [tray, cli], purpose })
 }
 
 fn cdn_location(location: &str) -> Result<DownloadUrl, ReleaseError> {
@@ -515,8 +670,8 @@ fn cdn_location(location: &str) -> Result<DownloadUrl, ReleaseError> {
     let mut bytes = tail.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {
-            let mut nibble = || bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or_else(bad);
-            let decoded = (nibble()? << 4 | nibble()?) as u8;
+            let mut nibble = || bytes.next().and_then(hex_nibble).ok_or_else(bad);
+            let decoded = nibble()? << 4 | nibble()?;
             if decoded.is_ascii_control() || decoded == b'\\' {
                 return Err(bad());
             }
@@ -560,10 +715,8 @@ fn fetch_at(
     clock: &dyn Fn() -> Instant,
     receipt_time: &dyn Fn() -> i64,
 ) -> Result<VerifiedPair, ReleaseError> {
-    let work = Attempt { deadline: offer.deadline, cancel, clock, receipt_time };
-    if !offer.update || offer.version != offer.source_version {
-        return Err(error("The update offer no longer matches the release."));
-    }
+    let deadline = offer.download_deadline().ok_or_else(|| error("The update offer no longer matches the release."))?;
+    let work = Attempt { deadline, cancel, clock, receipt_time };
     let tray = fetch_file(get, offer, 0, &work)?;
     let cli = fetch_file(get, offer, 1, &work)?;
     work.running()?;
